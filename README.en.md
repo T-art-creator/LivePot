@@ -1,0 +1,108 @@
+# LivePot
+
+[中文](README.md) · **English**
+
+Paste a link, pick a quality, watch it in PotPlayer. Live rooms and videos, one tool.
+
+Windows · Python + tkinter · no cloud, no account system, everything stays on your machine.
+
+```
+link ──┬─ Huya             → signed stream URLs + ffmpeg remux → PotPlayer pipe
+       ├─ Bilibili/Douyu/Douyin/YouTube/Twitch → streamlink → PotPlayer
+       └─ Bilibili videos & bangumi, YouTube videos → yt-dlp caches to cache\ → PotPlayer opens the file
+```
+
+## Features
+
+| Capability | Notes |
+|---|---|
+| Live rooms | Huya, Bilibili, Douyu, Douyin, YouTube, Twitch (Kuaishou via yt-dlp fallback) |
+| Videos | Bilibili videos and bangumi, YouTube; separate audio/video tracks are muxed automatically |
+| Quality picker | Auto / Smart (picks from your bandwidth and hardware) / explicit tiers (1080P, 4K, 60fps…) |
+| Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
+| Seekable playback | Videos play from a local cache file, so the progress bar works |
+| Resume | Remembers where you stopped and picks up there next time |
+| Favorites | Save a room + preferred quality, one-click play, optional desktop shortcut |
+| Diagnostics | `--diagnose --out report.md` produces a redacted report you can paste into an issue |
+
+## Requirements
+
+| Component | Purpose |
+|---|---|
+| Python 3.10+ | runs the tool |
+| PotPlayer | the player |
+| ffmpeg / ffprobe | remuxing, muxing |
+
+```powershell
+pip install -r requirements.txt
+```
+
+Put `ffmpeg.exe` / `ffprobe.exe` next to the program in `tools\`, or pick them in the first-run dialog.
+PotPlayer is auto-detected from the usual install locations.
+
+## Usage
+
+```powershell
+python LivePot.pyw                                     # GUI
+python LivePot.pyw --url https://www.huya.com/660000 --quality 自动
+python LivePot.pyw --url https://www.bilibili.com/video/BV1GJ411x7h7 --quality 1080P
+python LivePot.pyw --url https://www.twitch.tv/someone --proxy
+python LivePot.pyw --diagnose --out report.md
+python LivePot.pyw --check-login
+```
+
+### Bilibili premium (大会员)
+
+The tool never asks for your password. It uses a browser session or a QR login:
+
+1. Click **扫码登录** in the GUI and confirm with the Bilibili mobile app — `cookies.txt` is written for you;
+2. or drop an exported `cookies.txt` (Netscape format) next to the program and click **选 cookies.txt**;
+3. click **验证登录** — you should see `已登录：<name>（Lv5），大会员有效`;
+4. fetch the quality list again; premium tiers now appear, e.g. `1080P · 60帧 · 高码率 · 8Mbps`.
+
+> Chromium-based browsers (Edge/Chrome 127+) encrypt cookies with app-bound keys, so direct browser
+> extraction usually fails. QR login or `cookies.txt` is the reliable path.
+
+## CLI flags
+
+| Flag | Meaning |
+|---|---|
+| `--url` | live room or video URL |
+| `--quality` | tier name, default `best`; accepts `smart`/`智能`, `1080P`, `蓝光4M`, `原画`… |
+| `--proxy` | use `127.0.0.1:7890` (overseas platforms) |
+| `--diagnose [--out FILE]` | write a redacted hardware/network report |
+| `--check-login` | check the Bilibili session and premium status (exit 0/3) |
+| `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
+
+## Videos: cache mode and resume
+
+PotPlayer cannot seek in a pipe (stdin) stream — there is no timeline to jump around in. Since 0.3.0
+LivePot lets yt-dlp merge the video into a file under `cache\` and then opens that file, so play/pause,
+scrubbing and speed control all behave normally.
+
+- Switch modes in the GUI (`点播：先下载 / 边下边播`) or with `--vod-mode`.
+- The cache file is named `platform_quality_hash.mp4`; replaying the same link and quality reuses it.
+- Resume needs no setup: PotPlayer remembers the position of each file it played
+  (`RememberPosition=1`, stored in the `[RememberFiles]` section of `PotPlayerMini64.ini`).
+  LivePot prints the saved position before opening and the new one after you close.
+- Close the player normally (the × button). Killing the process means PotPlayer never writes the position back.
+- Delete `cache\` whenever you want the disk space back.
+
+## Privacy
+
+- `cookies.txt` is a login credential; it stays on your machine and is git-ignored.
+- `run.log` is sanitized before writing: signed URL parameters (`wsSecret`, `anti_code`…) and cookie
+  values become `<redacted>`.
+- Diagnostics contain neither cookies nor playable signed URLs.
+- The tool reports nothing anywhere; it only talks to the platforms you ask it to play.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The Huya signing routine in `huya.py` is ported from
+[streamlink](https://github.com/streamlink/streamlink) (BSD-2-Clause); details are in the LICENSE file.
+ffmpeg and PotPlayer are not distributed by this project.
+
+## Disclaimer
+
+For personal viewing only. This project provides no content and does not bypass paywalls or copyright
+protection. Follow the terms of service of each platform.

@@ -1,0 +1,35 @@
+name: 功能建议 / Feature request
+description: 想要的新能力，或者体验上哪里别扭
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: 你想解决什么问题
+      description: 先说场景，再说方案。场景越具体越容易被实现
+      placeholder: 我常看的番剧一次更新三集，现在每集都要手动点一次，希望排队连着播
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望它怎么用
+      description: 描述交互即可，不必写实现
+    validations:
+      required: false
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 属于哪一块
+      options:
+        - 直播间播放
+        - 点播视频
+        - 画质 / 登录（大会员）
+        - 收藏与快捷方式
+        - 界面体验
+        - 其它
+    validations:
+      required: true

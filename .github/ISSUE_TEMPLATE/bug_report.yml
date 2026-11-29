@@ -1,0 +1,68 @@
+name: 问题反馈 / Bug report
+description: 播放失败、闪退、画质不对等问题，请用这个模板
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量填全，尤其是**诊断报告**——九成的播放问题看一眼报告就能定位。
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题现象
+      description: 你做了什么、期望什么、实际发生了什么
+      placeholder: 粘贴 B 站视频链接，点「用 PotPlayer 播放」，PotPlayer 窗口弹出但黑屏，日志显示 xxx
+    validations:
+      required: true
+
+  - type: input
+    id: url
+    attributes:
+      label: 出问题的链接（可脱敏）
+      description: 平台 + 链接类型即可，不必贴完整签名参数，例如「B站 BV1xx… 的 1080P 档」
+      placeholder: https://www.bilibili.com/video/BV1GJ411x7h7
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 播放模式
+      options:
+        - 直播间
+        - 点播视频（管道/实时）
+        - 点播视频（缓存后播放，可拖动）
+        - 收藏 / 快捷方式
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志（run.log 最后 30 行）
+      description: 程序目录下的 run.log，已自动脱敏，可直接贴
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: 诊断报告
+      description: |
+        运行下面命令，把生成的 report.md 内容贴进来：
+        `python LivePot.pyw --diagnose --out report.md`
+      render: markdown
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: LivePot 版本 / Windows 版本
+      placeholder: LivePot 0.3.0 / Windows 11 26100
+    validations:
+      required: true

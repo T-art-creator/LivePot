@@ -2,6 +2,21 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] — 2026-11-29
+
+### 新增
+- **点播缓存模式（默认）**：点播视频先用 `yt-dlp` 下载合并到 `cache\`，再用 PotPlayer 打开本地文件 —— **进度条可随意拖动、可暂停、可快进**。日志显示下载百分比。
+- **续播**：接入 PotPlayer 自带的「记住播放位置」（读取/显示 `PotPlayerMini64.ini` 的 `[RememberFiles]` 段），同一视频重开自动接着播。
+- **点播模式切换**：界面「点播：先下载（可拖进度条） / 边下边播（省时间）」，或命令行 `--vod-mode cache|pipe`。
+- `.github/ISSUE_TEMPLATE/`：Bug 报告、功能请求模板与 config；`README.en.md` 英文说明。
+
+### 变更
+- 点播默认不再走管道（管道是顺序流，物理上不能回拖）。
+
+### 修复
+- `yt-dlp --print` 会隐含 `--simulate`，导致「缓存」模式下 RC=0 却没有文件（去掉 `--print`，改用 `_ytdlp_info` 的元信息）。
+- 直播间没开播时报错更直白：`no playable streams` → 「主播未开播 / 已下播 / 房间号变了，请先在浏览器确认显示直播中」；取画质超时上限 60s → 90s 并给出超时说明。
+
 ## [0.2.0] — 2026-11-29
 
 ### 新增

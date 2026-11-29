@@ -8,7 +8,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 ```
 链接 ──┬─ 虎牙      → 自研签名取流 + ffmpeg 换封装 → PotPlayer 管道
        ├─ B站/斗鱼/抖音/YouTube/Twitch → streamlink → PotPlayer
-       └─ B站点播/番剧/YouTube 视频    → yt-dlp + ffmpeg 双输入合成
+       └─ B站点播/番剧/YouTube 视频    → yt-dlp 先缓存到 cache\ → PotPlayer 打开本地文件
 ```
 
 ---
@@ -18,7 +18,8 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 能力 | 说明 |
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
-| 点播视频 | B站视频与番剧、YouTube 视频；音视频分轨自动合成 |
+| 点播视频 | B站视频与番剧、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
+| 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
 | 收藏 | 保存主播链接与首选画质，一键播放，可生成桌面快捷方式 |
@@ -74,6 +75,9 @@ python LivePot.pyw --diagnose --out report.md
 
 # 检查 B 站登录态 / 大会员
 python LivePot.pyw --check-login
+
+# 点播模式：cache（默认，先下载可拖进度条）/ pipe（边下边播省时间）
+python LivePot.pyw --vod-mode cache
 ```
 
 ### B 站大会员
@@ -98,6 +102,19 @@ python LivePot.pyw --check-login
 | `--proxy` | 走 `127.0.0.1:7890`（海外平台） |
 | `--diagnose [--out 文件]` | 输出本机硬件/带宽诊断报告（脱敏） |
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
+| `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
+
+---
+
+## 点播与续播
+
+**为什么要先缓存**：PotPlayer 从管道（stdin）读的流是"无头无尾"的，拖动进度条没有意义。LivePot 0.3.0 起，点播默认先由 yt-dlp 把音视频合并下载到 `cache\`，再让 PotPlayer 打开这个本地文件 —— 于是**进度条、暂停、快进、倍速全都正常**。
+
+- 界面右上「点播：先下载（可拖进度条）／边下边播（省时间）」可切换，等价于 `--vod-mode`。
+- 缓存文件名 = `平台_画质_哈希.mp4`，同一链接+画质重复播放会复用同一个文件。
+- 续播不需要额外设置：PotPlayer 自己会记住每个文件播放到哪（`RememberPosition=1`，记录在 PotPlayer 目录的 `PotPlayerMini64.ini` 的 `[RememberFiles]`）。LivePot 每次播放前后都会读到并打印「上次看到 2:10」「看到 2:38，已记录」。
+- 注意：**要用播放器的正常关闭**（点 × 或退出）。强杀进程 / 直接关机，PotPlayer 来不及写回位置。
+- 缓存会占磁盘，想清理直接删 `cache\` 目录即可；删了之后续播记录里的缓存文件路径就失效了。
 
 ---
 
@@ -115,6 +132,8 @@ env_probe.py         独立硬件/网络探测脚本
 config.json          本机路径与 Cookie 配置（不入库）
 favorites.json       收藏列表（不入库）
 run.log              运行日志（自动脱敏，不入库）
+cache\               点播缓存文件（不入库，可随时删）
+.github\             Issue 模板与 Release 工作流
 ```
 
 ---

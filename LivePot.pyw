@@ -14,6 +14,7 @@
 所有数据（配置 / 收藏 / 日志 / cookie）都在本目录，不写入系统其它位置。
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -41,7 +42,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -708,10 +709,23 @@ def list_qualities(url, proxy=None):
     # 其他平台：streamlink --json
     cmd = [sys.executable, "-m", "streamlink", "--json"] + _streamlink_common(proxy, url) + [url]
     log(f"streamlink 取画质：{' '.join(cmd[:4])} …")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
-                          creationflags=NO_WINDOW)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90,
+                              creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("获取画质超时（90 秒）。可能是该直播间未开播，"
+                           "或网络到平台的连接不稳定。")
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
+        low = err.lower()
+        if "no playable streams" in low:
+            raise RuntimeError(
+                "这个直播间现在没有可播的流 —— 多半是主播未开播 / 已下播 / 房间号变了。\n"
+                "请先在浏览器里打开该链接，确认页面显示「直播中」再点获取画质。")
+        if "no plugin can handle url" in low:
+            raise RuntimeError(
+                "streamlink 不认识这个链接。请直接粘贴直播间或视频页地址"
+                "（例如 https://live.douyin.com/123456789）。")
         raise RuntimeError(f"streamlink 解析失败：{err[-600:]}")
 
     data = json.loads(proc.stdout)
@@ -841,6 +855,202 @@ def _ytdlp_format(height):
             f"b[vcodec!^=av01]{hv}")
 
 
+# ---------------------------------------------------------------------------
+# 点播：缓存到本地文件播放（进度条可拖、可续播）
+#
+# 管道（ffmpeg → stdin）永远不可寻址，进度条拖不动；PotPlayer 的命令行
+# /seek 与 IPC 消息实测都无效。唯一可靠做法是让它打开一个真实文件。
+# ---------------------------------------------------------------------------
+
+CACHE_DIR = BASE / "cache"
+
+
+def _cache_file(url, quality_name):
+    key = hashlib.md5(f"{url}|{quality_name}".encode("utf-8")).hexdigest()[:12]
+    plat = detect_platform(url) or "vod"
+    tag = re.sub(r"[^0-9A-Za-z]+", "", quality_name or "best") or "best"
+    return CACHE_DIR / f"{plat}_{tag}_{key}.mp4"
+
+
+def _pot_ini_path():
+    """PotPlayer 的 ini：优先程序目录，其次 %APPDATA%。"""
+    if POTPLAYER:
+        d = Path(POTPLAYER).parent
+        for name in ("PotPlayerMini64.ini", "PotPlayerMini.ini"):
+            p = d / name
+            if p.exists():
+                return p
+    d = Path(os.environ.get("APPDATA", "")) / "PotPlayerMini64"
+    for name in ("PotPlayerMini64.ini", "PotPlayerMini.ini"):
+        p = d / name
+        if p.exists():
+            return p
+    return None
+
+
+def _pot_positions():
+    """读 PotPlayer ini 的 [RememberFiles] 段，返回 {文件路径: 毫秒}。
+
+    PotPlayer 记住播放位置的数据长这样（每行一条）：
+        3=267290=E:\\夸克下载\\F-C.mp4
+    第一段是序号，第二段是毫秒数，第三段是完整路径（路径里可能有 =）。
+    """
+    out = {}
+    ini = _pot_ini_path()
+    if not ini:
+        return out
+    try:
+        raw = ini.read_bytes()
+    except OSError:
+        return out
+    text = None
+    for enc in ("utf-16", "utf-8", "mbcs"):
+        try:
+            text = raw.decode(enc)
+            break
+        except Exception:
+            continue
+    if not text:
+        return out
+    section = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip().lower()
+            continue
+        if section != "rememberfiles" or not s:
+            continue
+        parts = s.split("=", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            ms = int(float(parts[1].strip() or 0))
+        except ValueError:
+            continue
+        path = parts[2].strip()
+        if path:
+            out[path] = ms
+    return out
+
+
+def _pot_saved_ms(path):
+    try:
+        p = str(path)
+        pos = _pot_positions()
+        if p in pos:
+            return pos[p]
+        low = p.lower()
+        for k, v in pos.items():
+            if k.lower() == low:
+                return v
+    except Exception:
+        pass
+    return 0
+
+
+def _fmt_ms(ms):
+    s = max(0, int(ms // 1000))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def _download_vod(url, quality_name, proxy=None, dest=None):
+    """用 yt-dlp 合并下载到本地缓存文件，返回 Path。"""
+    dest = dest or _cache_file(url, quality_name or "best")
+    height = None
+    m = re.match(r"(\d+)[pP]", quality_name or "")
+    if m:
+        height = int(m.group(1))
+    total = None
+    try:
+        info = _ytdlp_info(url, proxy)
+        total = info.get("duration")
+    except Exception:
+        pass
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-u", "-m", "yt_dlp", "--no-warnings", "--newline",
+           "-S", "tbr", "-f", _ytdlp_format(height),
+           "-o", str(dest), url]
+    cmd += _ytdlp_cookie_args()
+    if proxy:
+        cmd += ["--proxy", proxy]
+    log(f"缓存到本地：{dest.name}（下载完成后进度条可自由拖动）")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=NO_WINDOW)
+    last = -10.0
+    tail = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line.startswith("PICKED:"):
+            log(f"实际选流：{line[7:].strip()}")
+            continue
+        if line.startswith("[download]"):
+            m = re.search(r"(\d+(?:\.\d+)?)%", line)
+            if m:
+                pct = float(m.group(1))
+                if pct - last >= 10:
+                    last = pct
+                    log(f"下载中 {pct:.0f}%")
+            continue
+        if line:
+            tail.append(line)
+            del tail[:-40]
+    rc = proc.wait()
+    if rc != 0 or not dest.exists() or dest.stat().st_size < 1024:
+        err = "\n".join(tail)[-600:]
+        hint = _cookie_error_hint(err)
+        if hint:
+            log(hint)
+        raise RuntimeError(f"下载失败（code={rc}）：{err}")
+    size_mb = dest.stat().st_size / 1048576
+    log(f"缓存完成：{dest.name}（{size_mb:.1f} MB"
+        + (f"，时长约 {_fmt_ms(total * 1000)}" if total else "") + "）")
+    return dest
+
+
+def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
+    """点播缓存模式：先落盘，再用 PotPlayer 打开文件（可拖可续播）。"""
+
+    def _run():
+        try:
+            dest = _download_vod(url, quality_name, proxy)
+        except Exception as exc:
+            log(f"缓存模式失败：{exc}")
+            if force:
+                if on_done:
+                    on_done()
+                _play_done.set()
+                return
+            log("改用管道直接播放（起播快，但不能拖动进度条）。")
+            try:
+                _play_ytdlp(url, proxy, on_done, quality_name)
+            except Exception as exc2:
+                log(f"管道播放也失败：{exc2}")
+                if on_done:
+                    on_done()
+                _play_done.set()
+            return
+
+        saved = _pot_saved_ms(dest)
+        if saved > 5000:
+            log(f"PotPlayer 记着上次看到 {_fmt_ms(saved)}，打开后会接着播。")
+        log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
+        player = subprocess.Popen([POTPLAYER, str(dest)],
+                                  cwd=str(Path(POTPLAYER).parent),
+                                  creationflags=NO_WINDOW)
+        player.wait()
+        pos = _pot_saved_ms(dest)
+        if pos > 5000:
+            log(f"看到 {_fmt_ms(pos)}，已记录，下次同档重播会继续。")
+        log("播放结束。")
+        if on_done:
+            on_done()
+        _play_done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return "vod-cache-file"
+
+
 def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     """yt-dlp 取直链。DASH（音视频分离）时用 ffmpeg 合成 mpegts 管道喂 PotPlayer。"""
     height = None
@@ -934,6 +1144,9 @@ def play(url, quality_name, proxy=None, on_done=None):
         log(f"智能选档：{why}")
 
     if is_vod(url):
+        mode = str(_load_config().get("vod_mode") or "cache").lower()
+        if mode == "cache":
+            return _play_vod_cache(url, quality_name, proxy, on_done)
         try:
             return _play_ytdlp(url, proxy, on_done, quality_name)
         except Exception as exc:
@@ -1107,7 +1320,20 @@ def cli_main():
     parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
     parser.add_argument("--check-login", action="store_true",
                         help="验证 B 站 Cookie 登录状态与大会员权限")
+    parser.add_argument("--vod-mode", choices=["cache", "pipe"],
+                        help="点播播放方式：cache=先下载到本地（可拖进度条、可续播）；"
+                             "pipe=边下边播（起播快、不能拖）")
     args = parser.parse_args()
+
+    if getattr(args, "vod_mode", None):
+        cfg = _load_config()
+        cfg["vod_mode"] = args.vod_mode
+        try:
+            CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+            print(f"点播模式已设为 {args.vod_mode}（写入 config.json）", flush=True)
+        except OSError as exc:
+            print(f"写 config.json 失败：{exc}", flush=True)
 
     if getattr(args, "check_login", False):
         r = bili_login_check()
@@ -1263,6 +1489,12 @@ def run_gui():
     check_login_btn.pack(side="left", padx=(6, 0))
     qr_btn = ttk.Button(opt, text="扫码登录")
     qr_btn.pack(side="left", padx=(6, 0))
+    ttk.Label(opt, text="点播：").pack(side="left", padx=(10, 0))
+    _vm = str(_load_config().get("vod_mode") or "cache")
+    vod_var = tk.StringVar(value="先下载（可拖进度条）" if _vm == "cache" else "边下边播（省时间）")
+    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=20, state="readonly",
+                           values=["先下载（可拖进度条）", "边下边播（省时间）"])
+    vod_box.pack(side="left", padx=(0, 6))
     diag_btn = ttk.Button(opt, text="检测本机配置")
     diag_btn.pack(side="right")
 
@@ -1357,6 +1589,20 @@ def run_gui():
         except Exception as exc:
             log(f"写 config.json 失败：{exc}")
         log(f"Cookie 来源：{v}（只读浏览器本地登录态，不接触账号密码）")
+
+    def _save_vod_mode(*_):
+        mode = "cache" if vod_var.get().startswith("先下载") else "pipe"
+        cfg = _load_config()
+        cfg["vod_mode"] = mode
+        try:
+            CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except Exception as exc:
+            log(f"写 config.json 失败：{exc}")
+        log("点播模式：" + ("先下载到本地（进度条可拖、可续播）"
+                            if mode == "cache" else "边下边播（起播快，不能拖）"))
+
+    vod_box.bind("<<ComboboxSelected>>", _save_vod_mode)
 
     def _check_login():
         def worker():

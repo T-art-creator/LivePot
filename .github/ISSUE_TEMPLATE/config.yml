@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题 / 先看文档
+    url: https://github.com/T-art-creator/LivePot/blob/main/使用说明.md
+    about: 安装、画质、扫码登录、常见报错都在这里，先翻一遍能省一次等待
+  - name: 下载最新版
+    url: https://github.com/T-art-creator/LivePot/releases
+    about: 已经打包好的 LivePot.exe，双击即用（仍需自备 ffmpeg 与 PotPlayer）
