@@ -1,0 +1,35 @@
+# 运行时数据与隐私文件（绝不入库）
+cookies.txt
+*_cookies.txt
+config.json
+favorites.json
+env.json
+run.log
+*_diag.md
+_login_qr.png
+_login_status.txt
+
+# 便携工具（各自下载，不进仓库）
+tools/
+ffmpeg.exe
+ffprobe.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 打包产物
+build/dist/
+build/build/
+*.spec
+dist/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini

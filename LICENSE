@@ -1,0 +1,38 @@
+MIT License
+
+Copyright (c) 2026 LivePot contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+第三方组件与算法来源
+
+1) streamlink (https://github.com/streamlink/streamlink)
+   许可证：BSD-2-Clause
+   本项目 huya.py 中的虎牙流地址签名算法（anti-code 计算）移植自 streamlink
+   的 huya 插件，遵循其 BSD-2-Clause 许可，仅保留必要的算法逻辑。
+   Copyright (c) 2011-2026 streamlink contributors.
+
+2) yt-dlp (https://github.com/yt-dlp/yt-dlp) — Unlicense
+3) ffmpeg (https://ffmpeg.org) — LGPL/GPL（本项目不打包，由用户自行安装）
+4) PotPlayer — 第三方免费播放器（本项目不打包，仅调用本机已安装副本）
+5) qrcode (https://github.com/lincolnloop/python-qrcode) — BSD
+6) Pillow (https://python-pillow.org) — HPND
+
+本项目不包含、不分发上述第三方程序的二进制文件；用户需自行安装。

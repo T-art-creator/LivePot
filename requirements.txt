@@ -1,0 +1,4 @@
+streamlink>=7.0.0
+yt-dlp>=2025.1.1
+qrcode>=7.4.2
+pillow>=10.0.0

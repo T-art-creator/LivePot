@@ -1,0 +1,47 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build single-file exe
+        run: |
+          powershell -ExecutionPolicy Bypass -File build\build_exe.ps1
+
+      - name: Smoke test (CLI help)
+        run: |
+          python -X utf8 LivePot.pyw --help
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LivePot-windows
+          path: build/dist/LivePot.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/dist/LivePot.exe
+          generate_release_notes: true

@@ -1,0 +1,1613 @@
+# -*- coding: utf-8 -*-
+"""LivePot — 把任意直播间 / 点播视频交给 PotPlayer 播放（窗口 + 命令行双模式）。
+
+用法：
+  双击 / 无参数        -> 打开图形窗口
+  python LivePot.pyw --url <链接> --quality <画质名> [--proxy]
+  python LivePot.pyw --diagnose [--out report.md]
+
+播放优先级（按任务书）：
+  1. 虎牙：复用旧方案验证过的签名取流 + ffmpeg 换封装管道喂 PotPlayer；
+  2. 其他平台：streamlink <url> <quality> --player "<PotPlayer>"；
+  3. 兜底：yt-dlp -g 取直链交给 PotPlayer；点播视频用 yt-dlp + ffmpeg 双输入合成。
+
+所有数据（配置 / 收藏 / 日志 / cookie）都在本目录，不写入系统其它位置。
+"""
+import argparse
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import huya
+
+try:
+    import bili_login
+except Exception:  # 缺 qrcode 等依赖时不影响其它功能
+    bili_login = None
+
+BASE = Path(__file__).resolve().parent
+FAV_FILE = BASE / "favorites.json"
+LOG_FILE = BASE / "run.log"
+CFG_FILE = BASE / "config.json"
+
+APP_NAME = "LivePot"
+APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
+VERSION = "0.2.0"
+
+# 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
+TOOLS_DIR = BASE / "tools"
+
+# 不硬编码任何个人路径：先看 config.json，再看 tools/ 目录，再看 PATH，最后看常见安装位置
+FFMPEG_NAMES = ["ffmpeg.exe", "ffmpeg"]
+POTPLAYER_CANDIDATES = [
+    str(TOOLS_DIR / "PotPlayerMini64.exe"),
+    r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
+    r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini.exe",
+    r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini64.exe",
+    r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe",
+    r"D:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
+]
+DEFAULT_PROXY = "http://127.0.0.1:7890"
+NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW，避免弹出黑框
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+
+# 需要走代理的海外平台域名
+NEED_PROXY_DOMAINS = ("twitch.tv", "youtube.com", "youtu.be")
+
+
+# ---------------------------------------------------------------------------
+# 路径检测
+# ---------------------------------------------------------------------------
+
+def _load_config():
+    if CFG_FILE.exists():
+        try:
+            return json.loads(CFG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def detect_potplayer():
+    cfg = _load_config()
+    v = cfg.get("potplayer")
+    if v and Path(v).is_file():
+        return v
+    for p in POTPLAYER_CANDIDATES:
+        if Path(p).is_file():
+            return p
+    # 兜底：注册表
+    try:
+        import winreg
+        for root, key in ((winreg.HKEY_CURRENT_USER, r"Software\DAUM\PotPlayer64"),
+                          (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\DAUM\PotPlayer64")):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    folder, _ = winreg.QueryValueEx(k, "ProgramFolder")
+                    exe = Path(folder) / "PotPlayerMini64.exe"
+                    if exe.is_file():
+                        return str(exe)
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _find_tool(names, extra_dirs=()):
+    """在 tools/、PATH 与常见位置里找一个可执行文件。"""
+    for d in (TOOLS_DIR, TOOLS_DIR / "bin"):
+        for n in names:
+            p = d / n
+            if p.is_file():
+                return str(p)
+    for n in names:
+        w = shutil.which(n)
+        if w:
+            return w
+    for d in extra_dirs:
+        for n in names:
+            try:
+                p = Path(d) / n
+                if p.is_file():
+                    return str(p)
+            except OSError:
+                continue
+    return None
+
+
+def detect_ffmpeg():
+    cfg = _load_config()
+    v = cfg.get("ffmpeg")
+    if v and Path(v).is_file():
+        return v
+    return _find_tool(FFMPEG_NAMES, extra_dirs=[r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin",
+                                                str(BASE), str(BASE / "bin")])
+
+
+def detect_ffprobe():
+    cfg = _load_config()
+    v = cfg.get("ffprobe")
+    if v and Path(v).is_file():
+        return v
+    ff = detect_ffmpeg()
+    if ff:
+        cand = Path(ff).with_name("ffprobe.exe")
+        if cand.is_file():
+            return str(cand)
+    return _find_tool(["ffprobe.exe", "ffprobe"], extra_dirs=[str(BASE), str(BASE / "bin")])
+
+
+def detect_pythonw():
+    """桌面快捷方式要用 pythonw（无控制台），找不到就用当前解释器。"""
+    cfg = _load_config()
+    v = cfg.get("pythonw")
+    if v and Path(v).is_file():
+        return v
+    cand = Path(sys.executable).with_name("pythonw.exe")
+    if cand.is_file():
+        return str(cand)
+    return sys.executable
+
+
+POTPLAYER = detect_potplayer()
+FFMPEG = detect_ffmpeg()
+FFPROBE = detect_ffprobe()
+PYTHONW = detect_pythonw()
+
+
+# ---------------------------------------------------------------------------
+# 日志
+# ---------------------------------------------------------------------------
+
+_log_lock = threading.Lock()
+_log_queue = queue.Queue()  # GUI 轮询用
+_print_to_stdout = False
+_play_done = threading.Event()  # 播放结束时置位（CLI 阻塞用）
+
+
+def _write_log(line):
+    try:
+        with _log_lock:
+            with LOG_FILE.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except OSError:
+        pass
+
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_SECRET_RE = re.compile(r"(?i)\b(sessdata|bili_jct|dedeuserid|wssecret\d*|wsse|anti_code|token)=([^&\s;]+)")
+
+
+def sanitize(text):
+    """日志脱敏：抹掉直链的签名参数与 cookie 值，避免日志泄露可播放地址。"""
+    def _url(m):
+        u = m.group(0)
+        parts = urllib.parse.urlsplit(u)
+        q = "?<redacted>" if parts.query else ""
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")) if not q else \
+            f"{parts.scheme}://{parts.netloc}{parts.path}?<redacted>"
+    try:
+        text = _URL_RE.sub(_url, text)
+        text = _SECRET_RE.sub(r"\1=<redacted>", text)
+    except Exception:
+        pass
+    return text
+
+
+def log(msg, to_stdout=None):
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {sanitize(msg)}"
+    _write_log(line)
+    _log_queue.put(line)
+    if (to_stdout is None and _print_to_stdout) or to_stdout:
+        print(line, flush=True)
+
+
+def drain_log():
+    """CLI 模式：把队列里积压的日志刷到 stdout。"""
+    while True:
+        try:
+            print(_log_queue.get_nowait(), flush=True)
+        except queue.Empty:
+            return
+
+
+# ---------------------------------------------------------------------------
+# 平台识别
+# ---------------------------------------------------------------------------
+
+def detect_platform(url):
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if "huya.com" in host:
+        return "huya"
+    if "douyu.com" in host:
+        return "douyu"
+    if "bilibili.com" in host or "b23.tv" in host:
+        return "bilibili"
+    if "douyin.com" in host:
+        return "douyin"
+    if "kuaishou.com" in host:
+        return "kuaishou"
+    if "twitch.tv" in host:
+        return "twitch"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    return "other"
+
+
+def normalize_url(url):
+    """把各平台分享页/关注页链接统一成插件能识别的标准直播间地址。
+
+    目前主要处理抖音：streamlink 的 douyin 插件只认 live.douyin.com/<web_rid>，
+    而用户从网页复制来的往往是 www.douyin.com/follow/live/<id>?anchor_id=… 这类地址。
+      - https://live.douyin.com/<id>                         -> 原样
+      - https://www.douyin.com/follow/live/<id>?anchor_id=…  -> https://live.douyin.com/<id>
+      - https://v.douyin.com/xxxx/（短链）                   -> 先解跳转再归一
+    """
+    if not url:
+        return url
+    p = urllib.parse.urlparse(url)
+    host = (p.netloc or "").lower()
+    if "douyin.com" not in host:
+        return url
+
+    if host.startswith("live.douyin.com"):
+        m = re.match(r"/+([0-9A-Za-z_]+)", p.path)
+        return f"https://live.douyin.com/{m.group(1)}" if m else url
+
+    if host.startswith("v.douyin.com"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                url = resp.geturl()
+            p = urllib.parse.urlparse(url)
+            host = (p.netloc or "").lower()
+            if host.startswith("live.douyin.com"):
+                m = re.match(r"/+([0-9A-Za-z_]+)", p.path)
+                return f"https://live.douyin.com/{m.group(1)}" if m else url
+        except Exception:
+            return url
+
+    m = re.search(r"/live/([0-9A-Za-z_]+)", p.path)
+    if m:
+        return f"https://live.douyin.com/{m.group(1)}"
+    return url
+
+
+def is_vod(url):
+    """判断是否为「点播视频」页。
+
+    streamlink 的插件大多只处理直播，B 站的视频页/番剧页它直接报
+    "No plugin can handle URL"，这类地址要交给 yt-dlp 处理。
+    """
+    p = urllib.parse.urlparse(url)
+    host = (p.netloc or "").lower()
+    path = p.path or ""
+    if "bilibili.com" in host or "b23.tv" in host:
+        return "/video/" in path or "/bangumi/" in path or "b23.tv" in host
+    if "youtube.com" in host or "youtu.be" in host:
+        return "/watch" in path or "/shorts/" in path or "youtu.be" in host
+    if "douyin.com" in host:
+        return "/video/" in path
+    return False
+
+
+def needs_proxy(url):
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    return any(d in host for d in NEED_PROXY_DOMAINS)
+
+
+# ---------------------------------------------------------------------------
+# 本机环境探测 + 智能画质（结合硬件与实测带宽）
+# ---------------------------------------------------------------------------
+
+ENV_FILE = BASE / "env.json"
+ENV_TTL = 6 * 3600          # 6 小时内复用上次探测结果
+_ENV_CACHE = {"t": 0.0, "data": None}
+
+# 没有码率信息时，按分辨率估算所需码率（kbps）
+RES_KBPS = {2160: 20000, 1440: 12000, 1080: 6000, 720: 2800, 480: 1200, 360: 700}
+
+HARDWARE_PS = (
+    "$c=Get-CimInstance Win32_Processor|Select-Object -First 1 Name,NumberOfCores,"
+    "NumberOfLogicalProcessors;"
+    "$m=Get-CimInstance Win32_ComputerSystem|Select-Object TotalPhysicalMemory;"
+    "$g=Get-CimInstance Win32_VideoController|Sort-Object AdapterRAM -Descending|"
+    "Select-Object -First 1 Name,AdapterRAM;"
+    "$s=Get-CimInstance Win32_VideoController|Where-Object {$_.CurrentHorizontalResolution}"
+    "|Select-Object -First 1 CurrentHorizontalResolution,CurrentVerticalResolution,"
+    "CurrentRefreshRate;"
+    "[pscustomobject]@{cpu=$c.Name;cores=$c.NumberOfCores;"
+    "threads=$c.NumberOfLogicalProcessors;"
+    "mem_gb=[math]::Round($m.TotalPhysicalMemory/1GB,1);gpu=$g.Name;"
+    "vram_gb=[math]::Round($g.AdapterRAM/1GB,1);width=$s.CurrentHorizontalResolution;"
+    "height=$s.CurrentVerticalResolution;hz=$s.CurrentRefreshRate}"
+)
+
+SPEED_URLS = [
+    ("清华镜像", "https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/win-64/repodata.json"),
+    ("B站CDN", "https://upos-sz-mirrorcos.bilivideo.com/"),
+    ("Cloudflare", "https://speed.cloudflare.com/__down?bytes=20000000"),
+]
+
+
+def _ps_json(script):
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            script + " | ConvertTo-Json -Compress -Depth 3"],
+                           capture_output=True, timeout=30, creationflags=NO_WINDOW)
+        txt = p.stdout.decode("utf-8", "replace").strip()
+        if not txt:
+            return None
+        v = json.loads(txt)
+        return (v[0] if v else None) if isinstance(v, list) else v
+    except Exception:
+        return None
+
+
+def measure_speed(budget=5.0):
+    """实测下载带宽（Mbps）：直连、绕开系统代理，多源取最快。"""
+    best = None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for name, url in SPEED_URLS:
+        try:
+            t0 = time.time()
+            got = 0
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with opener.open(req, timeout=8) as resp:
+                while time.time() - t0 < budget and got < 24 * 1024 * 1024:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+            dt = max(time.time() - t0, 0.001)
+            if got < 262144:
+                continue
+            mbps = got * 8 / dt / 1024 / 1024
+            if best is None or mbps > best["mbps"]:
+                best = {"source": name, "mbps": round(mbps, 1)}
+            if mbps >= 40:
+                break
+        except Exception:
+            continue
+    return best
+
+
+def _limits_from(hw, speed):
+    """由硬件与带宽推出：最高可用分辨率、可承受码率（留 40% 余量）。"""
+    cores = hw.get("cores") or 0
+    mem = hw.get("mem_gb") or 0
+    scr_h = hw.get("height") or 1080
+    max_h = 2160 if scr_h >= 2160 else (1440 if scr_h >= 1440 else 1080)
+    if cores and cores <= 2:
+        max_h = min(max_h, 1080)
+    if mem and mem < 8:
+        max_h = min(max_h, 1080)
+    mbps = (speed or {}).get("mbps")
+    return {"max_height": max_h,
+            "capacity_kbps": round(mbps * 1000 * 0.6) if mbps else None,
+            "measured_mbps": mbps}
+
+
+def probe_env(force=False, with_speed=True):
+    """探测硬件 + 带宽，缓存到 env.json（6 小时）。返回 dict。"""
+    now = time.time()
+    if not force and _ENV_CACHE["data"] and now - _ENV_CACHE["t"] < ENV_TTL:
+        return _ENV_CACHE["data"]
+    if not force and ENV_FILE.exists():
+        try:
+            d = json.loads(ENV_FILE.read_text(encoding="utf-8"))
+            if d and now - float(d.get("_ts", 0)) < ENV_TTL:
+                _ENV_CACHE.update(t=float(d.get("_ts", now)), data=d)
+                return d
+        except Exception:
+            pass
+    log("探测本机硬件与网络带宽（约 5~10 秒）…")
+    hw = _ps_json(HARDWARE_PS) or {}
+    speed = measure_speed() if with_speed else None
+    data = {"_ts": now, "hardware": hw, "speed": speed}
+    data["limits"] = _limits_from(hw, speed)
+    try:
+        ENV_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+    except Exception:
+        pass
+    _ENV_CACHE.update(t=now, data=data)
+    return data
+
+
+def env_summary(env=None):
+    env = env or probe_env()
+    hw = env.get("hardware") or {}
+    lim = env.get("limits") or {}
+    sp = env.get("speed") or {}
+    return {
+        "cpu": f"{hw.get('cpu') or '未知'}（{hw.get('cores') or '?'}核"
+               f"{hw.get('threads') or '?'}线程）",
+        "mem_gb": hw.get("mem_gb"),
+        "gpu": f"{hw.get('gpu') or '未知'}（显存 {hw.get('vram_gb') or '?'}G）",
+        "screen": f"{hw.get('width')}x{hw.get('height')} @{hw.get('hz')}Hz",
+        "bandwidth_mbps": sp.get("mbps"),
+        "bandwidth_src": sp.get("source"),
+        "max_height": lim.get("max_height"),
+        "capacity_kbps": lim.get("capacity_kbps"),
+    }
+
+
+def _pick_by_kbps(cands, limits):
+    """cands=[(name,kbps)]，挑带宽吃得下的最高档；都吃不下取最低档。"""
+    ordered = sorted(cands, key=lambda x: x[1], reverse=True)
+    if not ordered:
+        return None
+    cap = limits.get("capacity_kbps")
+    if not cap:
+        return ordered[0]
+    for name, kbps in ordered:
+        if kbps <= cap:
+            return name, kbps
+    return ordered[-1]
+
+
+def pick_smart(url, proxy=None):
+    """智能选档：结合实测带宽 + 屏幕/CPU 上限。返回 (画质名, 说明)。"""
+    env = probe_env()
+    lim = env.get("limits") or {}
+    platform = detect_platform(url)
+    mbps = lim.get("measured_mbps")
+
+    if is_vod(url):
+        try:
+            info = _ytdlp_info(url, proxy)
+            hs = sorted({int(f["height"]) for f in (info.get("formats") or [])
+                         if f.get("height") and f.get("vcodec") not in (None, "none")},
+                        reverse=True)
+            max_h = lim.get("max_height") or 1080
+            # 点播不是实时流：带宽够（≥40Mbps）且有 4K 档时，允许选 2160，
+            # 由显卡降采样到屏幕分辨率，比 1080P 更清晰（大会员 4K 档常带高码率）。
+            if mbps and mbps >= 40 and any(h >= 2160 for h in hs):
+                max_h = max(max_h, 2160)
+            cap = lim.get("capacity_kbps")
+            for h in hs:
+                if h > max_h:
+                    continue
+                if cap and RES_KBPS.get(h, 6000) > cap:
+                    continue
+                return f"{h}p", f"带宽 {mbps}Mbps、上限 {max_h}P → 选 {h}P"
+            if hs:
+                return f"{hs[-1]}p", "带宽偏低，已退到最低档"
+        except Exception as exc:
+            log(f"点播档位探测失败：{exc}")
+        return "best", "信息不足，用自适应 best"
+
+    if platform == "huya":
+        try:
+            quals, _ = huya.list_qualities(url)
+            # HDR 档需要 HEVC 编码参数，当前签名路径（codec=264）取不到，
+            # 智能选档时排除，避免选到播不了的档。
+            cands = [(q["name"], (q.get("bitrate") or 0) or 8000) for q in quals
+                     if "HDR" not in (q.get("name") or "").upper()]
+            pick = _pick_by_kbps(cands, lim)
+            if pick:
+                name, kbps = pick
+                return name, f"带宽 {mbps}Mbps → 选 {name}（约 {kbps}kbps）"
+        except Exception as exc:
+            log(f"虎牙码率探测失败：{exc}")
+        return "best", "取不到码率表，用原画/最高档"
+
+    return "best", "该平台没有码率信息，用自适应 best"
+
+
+def platform_name(platform):
+    return {
+        "huya": "虎牙", "douyu": "斗鱼", "bilibili": "B站",
+        "douyin": "抖音", "kuaishou": "快手", "twitch": "Twitch",
+        "youtube": "YouTube", "other": "其他",
+    }.get(platform, platform)
+
+
+# ---------------------------------------------------------------------------
+# 画质列表
+# ---------------------------------------------------------------------------
+
+def _cookie_cfg():
+    return (_load_config().get("cookies") or {})
+
+
+def _ytdlp_cookie_args():
+    """Cookie 来源：导出的 cookies.txt 优先，否则直读本机浏览器登录态。
+
+    只读浏览器本地 cookie 数据库或用户自己导出的文件，不接触账号密码。"""
+    cfg = _cookie_cfg()
+    f = cfg.get("file")
+    if f and Path(f).exists():
+        return ["--cookies", str(f)]
+    b = (cfg.get("browser") or "").strip()
+    if b:
+        return ["--cookies-from-browser", b]
+    return []
+
+
+def _netscape_cookies(url):
+    """从导出的 cookies.txt 取出与目标域名匹配的 cookie 对（供 streamlink 用）。"""
+    cfg = _cookie_cfg()
+    f = cfg.get("file")
+    if not f or not Path(f).exists() or not url:
+        return []
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    out = []
+    try:
+        for line in Path(f).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            domain, _flag, _path, _sec, _exp, name, value = parts[:7]
+            d = domain.lstrip(".").lower()
+            if host == d or host.endswith("." + d):
+                out.append((name, value))
+    except Exception:
+        return []
+    return out
+
+
+def _streamlink_common(proxy, url=None):
+    args = []
+    if proxy:
+        args += ["--http-proxy", proxy, "--https-proxy", proxy]
+    for name, value in _netscape_cookies(url or ""):
+        args += ["--http-cookie", f"{name}={value}"]
+    return args
+
+
+def _cookie_error_hint(err):
+    """浏览器 Cookie 读不出来时，给出可执行的替代做法。"""
+    text = (err or "").lower()
+    if "cookie database" in text or "could not copy" in text or "failed to decrypt" in text:
+        return ("读取浏览器 Cookie 失败（新版 Chrome/Edge 有加密保护或数据库被占用）。"
+                "请改用导出的 cookies.txt：在浏览器装「Get cookies.txt LOCALLY」扩展导出 B 站 cookie，"
+                "然后在工具里点「选 cookies.txt」选中该文件；或改用 Firefox 登录。")
+    return ""
+
+
+def _vod_label(height, f):
+    """点播档位标签：标出 60 帧 / HDR / 大会员高码率，一眼看出值不值得选。"""
+    try:
+        fps = float(f.get("fps") or 0)
+    except (TypeError, ValueError):
+        fps = 0.0
+    note = (f.get("format_note") or "").strip()
+    dr = (f.get("dynamic_range") or "").upper()
+    tbr = f.get("tbr") or f.get("vbr") or 0
+    bits = [f"{height}P"]
+    if fps >= 50:
+        bits.append("60帧")
+    elif fps >= 40:
+        bits.append(f"{int(fps)}帧")
+    if "DOLBY" in dr or "DV" in dr:
+        bits.append("杜比视界")
+    elif dr and dr not in ("SDR", "UNKNOWN"):
+        bits.append("HDR")
+    if note and (any(k in note for k in ("高码率", "大会员", "会员", "8K", "4K"))
+                 or "+" in note):
+        if note not in " ".join(bits):
+            bits.append(note)
+    head = " ".join(bits)
+    if tbr:
+        return f"{head} · {tbr / 1000:.1f}Mbps"
+    return head
+
+
+def _bili_cookie_header():
+    """把配置里的 B 站 cookie 拼成请求头（仅用于验证登录身份）。"""
+    pairs = _netscape_cookies("https://api.bilibili.com/")
+    return "; ".join(f"{k}={v}" for k, v in pairs)
+
+
+def bili_login_check():
+    """查询 B 站 nav 接口，返回登录状态与大会员信息。"""
+    hdr = _bili_cookie_header()
+    if not hdr:
+        return {"ok": False,
+                "msg": "没有可用的 cookies.txt。浏览器方式无法直接验证身份，"
+                       "建议导出 cookies.txt 后用「选 cookies.txt」。"}
+    req = urllib.request.Request(
+        "https://api.bilibili.com/x/web-interface/nav",
+        headers={"User-Agent": UA, "Referer": "https://www.bilibili.com/",
+                 "Cookie": hdr})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:
+        return {"ok": False, "msg": f"查询 B 站接口失败：{exc}"}
+    d = data.get("data") or {}
+    if not d.get("isLogin"):
+        return {"ok": False, "msg": "Cookie 无效或已过期（isLogin=false），请重新导出。"}
+    vip = d.get("vipStatus") == 1
+    label = (d.get("vip_label") or {})
+    lv = d.get("level")
+    if lv is None:
+        lv = ((d.get("level_info") or {}).get("current_level"))
+    return {"ok": True, "uname": d.get("uname") or "", "level": lv,
+            "vip": vip,
+            "vip_label": label.get("text") if isinstance(label, dict) else "",
+            "msg": f"已登录：{d.get('uname')}（Lv{lv if lv is not None else '?'}）"
+                   + ("，大会员有效" if vip else "，未检测到大会员")}
+
+
+def _ytdlp_info(url, proxy=None):
+    """用 yt-dlp 读取视频元信息（含格式列表），用于点播视频页。"""
+    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", url]
+    cmd += _ytdlp_cookie_args()
+    if proxy:
+        cmd += ["--proxy", proxy]
+    log("yt-dlp 读取视频信息 …")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240,
+                          creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        hint = _cookie_error_hint(err)
+        if hint:
+            log(hint)
+        raise RuntimeError(f"yt-dlp 解析失败：{err[-600:]}")
+    return json.loads(proc.stdout)
+
+
+def list_qualities(url, proxy=None):
+    """返回 (qualities, meta)。
+
+    qualities: [{"name", "label"}]，name 用于播放参数，label 用于显示。
+    首个元素固定为 best（自动）。"""
+    url = normalize_url(url)
+    platform = detect_platform(url)
+    best = {"name": "best", "label": "自动（best）"}
+    smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
+
+    if is_vod(url):
+        info = _ytdlp_info(url, proxy)
+        fmts = [f for f in (info.get("formats") or [])
+                if f.get("height") and f.get("vcodec") not in (None, "none")]
+        groups = {}
+        for f in fmts:
+            groups.setdefault(int(f["height"]), []).append(f)
+        items = [smart, best]
+        for h in sorted(groups, reverse=True):
+            best_f = max(groups[h],
+                         key=lambda f: f.get("tbr") or f.get("vbr") or 0)
+            items.append({"name": f"{h}p", "label": _vod_label(h, best_f)})
+        if len(items) <= 2:
+            raise RuntimeError("yt-dlp 没找到可用的视频格式（可能需要登录或该视频受限）。")
+        meta = {"platform": platform, "plugin": "yt-dlp",
+                "author": info.get("uploader") or info.get("channel") or "",
+                "title": info.get("title") or ""}
+        return items, meta
+
+    if platform == "huya":
+        quals, info = huya.list_qualities(url)
+        items = [smart, best]
+        for q in quals:
+            name = q["name"]
+            # sDisplayName 本身已是人可读档名（如 蓝光50M/超清/流畅/2K），
+            # 只额外标记原画档，避免再拼码率造成"0M/双M"之类的歧义。
+            label = f"{name}（原画）" if q["original"] else name
+            items.append({"name": name, "label": label})
+        meta = {"platform": "huya", "author": info.get("nick"),
+                "title": info.get("introduction")}
+        return items, meta
+
+    # 其他平台：streamlink --json
+    cmd = [sys.executable, "-m", "streamlink", "--json"] + _streamlink_common(proxy, url) + [url]
+    log(f"streamlink 取画质：{' '.join(cmd[:4])} …")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                          creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"streamlink 解析失败：{err[-600:]}")
+
+    data = json.loads(proc.stdout)
+    streams = data.get("streams", {})
+    names = list(streams.keys())
+    items = [smart, best]
+    dy_labels = {"full_hd1": "原画（full_hd1）", "hd1": "高清（hd1）",
+                 "sd2": "标清（sd2）", "sd1": "流畅（sd1）"}
+    for n in names:
+        if n in ("best", "worst"):
+            continue
+        label = dy_labels.get(n, n) if platform == "douyin" else n
+        items.append({"name": n, "label": label})
+    # 让 worst 也可见，但放到最后
+    items.append({"name": "worst", "label": "worst（最低）"})
+    meta = {"platform": platform, "plugin": data.get("plugin", ""),
+            "author": (data.get("metadata") or {}).get("author", ""),
+            "title": (data.get("metadata") or {}).get("title", "")}
+    return items, meta
+
+
+# ---------------------------------------------------------------------------
+# 播放
+# ---------------------------------------------------------------------------
+
+def _play_huya(url, quality_name, proxy, on_done=None):
+    """旧方案验证过的调用方式：签名取流 + ffmpeg 换封装喂 PotPlayer stdin。"""
+    if proxy:
+        log("提示：虎牙为国内平台，已忽略代理，走直连。")
+    try:
+        stream, info, quality = huya.resolve_url(url, quality_name)
+    except huya.OfflineError:
+        raise
+    except Exception as exc:
+        # 取流失败时逐档降级（HDR/特殊档常常取不到），保证「点了就能看」。
+        log(f"画质「{quality_name}」取流失败（{exc}），尝试自动降级…")
+        try:
+            quals, _ = huya.list_qualities(url)
+        except Exception:
+            raise exc
+        ordered = sorted(quals, key=lambda q: (q.get("bitrate") or 8000),
+                         reverse=True)
+        stream = None
+        for q in ordered:
+            if q["name"] == quality_name:
+                continue
+            try:
+                stream, info, quality = huya.resolve_url(url, q["name"])
+                log(f"已自动降级到「{q['name']}」。")
+                break
+            except Exception:
+                continue
+        if stream is None:
+            raise exc
+    flv_url = stream["url"]
+    log(f"虎牙线路 {stream['cdn']}，画质 {stream['quality']}，开始取流…")
+
+    def _run():
+        cmd = [
+            FFMPEG, "-hide_banner", "-loglevel", "warning",
+            "-rw_timeout", "20000000",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
+            "-fflags", "+genpts",
+            "-user_agent", UA, "-referer", url,
+            "-i", flv_url,
+            "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+            "-muxdelay", "0.2", "-muxpreload", "0.2",
+            "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
+        ]
+        transport = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL,
+                                     creationflags=NO_WINDOW)
+        player = subprocess.Popen([POTPLAYER, "-"], stdin=transport.stdout,
+                                  cwd=str(Path(POTPLAYER).parent),
+                                  creationflags=NO_WINDOW)
+        transport.stdout.close()
+        log(f"已拉起 PotPlayer（pid={player.pid}），经标准输入播放（只换封装不转码）。")
+        player.wait()
+        if transport.poll() is None:
+            transport.terminate()
+            try:
+                transport.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                transport.kill()
+        log("播放结束。")
+        if on_done:
+            on_done()
+        _play_done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return "huya-ffmpeg-pipe"
+
+
+def _play_streamlink(url, quality_name, proxy, on_done=None):
+    cmd = [sys.executable, "-m", "streamlink", url, quality_name,
+           "--player", POTPLAYER,
+           "--stream-segment-threads", "4", "--ringbuffer-size", "32M",
+           "--retry-open", "3", "--retry-streams", "2"]
+    cmd += _streamlink_common(proxy, url)
+    if proxy:
+        log(f"走代理 {proxy}。")
+    log(f"streamlink 启动：{' '.join(cmd[0:4])} {quality_name} …")
+    proc = subprocess.Popen(cmd, creationflags=NO_WINDOW)
+    log(f"streamlink pid={proc.pid}，播放期间保持存活。")
+    # 后台监控退出
+    def _watch():
+        proc.wait()
+        log(f"streamlink 退出（code={proc.returncode}）。")
+        if on_done:
+            on_done()
+        _play_done.set()
+    threading.Thread(target=_watch, daemon=True).start()
+    return "streamlink-player"
+
+
+def _ytdlp_format(height):
+    """选流格式：在管道可播的编码里取最高码率。
+
+    mpegts 能吃 H.264 和 HEVC，唯独 AV1 会被写成私有流播不了，所以
+    统一排除 av01 —— 这样大会员的「1080P 高码率 / 4K HDR」HEVC 档也能被选中，
+    而不是被 H.264 优先规则挡在 2.6Mbps 的普通 1080P 上。
+    音轨优先 AAC（杜比 ec-3 在管道里兼容性差）。
+    """
+    hv = f"[height<={height}]" if height else ""
+    return (f"bv*[vcodec!^=av01]{hv}+ba[acodec^=mp4a]/"
+            f"bv*[vcodec!^=av01]{hv}+ba/"
+            f"b[vcodec!^=av01]{hv}")
+
+
+def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
+    """yt-dlp 取直链。DASH（音视频分离）时用 ffmpeg 合成 mpegts 管道喂 PotPlayer。"""
+    height = None
+    m = re.match(r"(\d+)[pP]", quality_name or "")
+    if m:
+        height = int(m.group(1))
+    cmd = [sys.executable, "-m", "yt_dlp", "-g", "--no-warnings",
+           "-S", "tbr",
+           "--print", "PICKED:%(format_id)s %(height)sp %(vcodec)s %(tbr)skbps",
+           "-f", _ytdlp_format(height), url]
+    cmd += _ytdlp_cookie_args()
+    if proxy:
+        cmd += ["--proxy", proxy]
+    log("yt-dlp 取直链 …")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240,
+                          creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        hint = _cookie_error_hint(err)
+        if hint:
+            log(hint)
+        raise RuntimeError(f"yt-dlp 失败：{err[-600:]}")
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("PICKED:"):
+            log(f"实际选流：{line[7:].strip()}")
+    urls = [l.strip() for l in proc.stdout.splitlines() if l.strip().startswith("http")]
+    if not urls:
+        raise RuntimeError("yt-dlp 未返回直链。")
+
+    if len(urls) >= 2:
+        v_url, a_url = urls[0], urls[1]
+        origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(url))
+        log("音视频分离，用 ffmpeg 合成后经标准输入播放（只换封装不转码）。")
+
+        def _run():
+            cmd2 = [FFMPEG, "-hide_banner", "-loglevel", "warning",
+                    "-rw_timeout", "20000000",
+                    "-reconnect", "1", "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "5", "-fflags", "+genpts",
+                    "-user_agent", UA, "-referer", origin, "-re", "-i", v_url,
+                    "-user_agent", UA, "-referer", origin, "-re", "-i", a_url,
+                    "-map", "0:v:0", "-map", "1:a:0?", "-c", "copy",
+                    "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1"]
+            transport = subprocess.Popen(cmd2, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL,
+                                         creationflags=NO_WINDOW)
+            player = subprocess.Popen([POTPLAYER, "-"], stdin=transport.stdout,
+                                      cwd=str(Path(POTPLAYER).parent),
+                                      creationflags=NO_WINDOW)
+            transport.stdout.close()
+            log(f"已拉起 PotPlayer（pid={player.pid}），经标准输入播放。")
+            player.wait()
+            if transport.poll() is None:
+                transport.terminate()
+                try:
+                    transport.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    transport.kill()
+            log("播放结束。")
+            if on_done:
+                on_done()
+            _play_done.set()
+
+        threading.Thread(target=_run, daemon=True).start()
+        return "ytdlp-ffmpeg-mux"
+
+    direct = urls[0]
+    log("取到直链，交给 PotPlayer 播放。")
+    player = subprocess.Popen([POTPLAYER, direct], cwd=str(Path(POTPLAYER).parent),
+                              creationflags=NO_WINDOW)
+
+    def _watch():
+        player.wait()
+        _play_done.set()
+
+    threading.Thread(target=_watch, daemon=True).start()
+    return "ytdlp-direct"
+
+
+def play(url, quality_name, proxy=None, on_done=None):
+    """按优先级尝试播放，返回最终使用的路线字符串。失败抛异常。"""
+    if not POTPLAYER:
+        raise RuntimeError("未找到 PotPlayer，请确认安装路径或写入 config.json。")
+    url = normalize_url(url)
+    platform = detect_platform(url)
+    _play_done.clear()
+
+    if quality_name in ("smart", "智能"):
+        quality_name, why = pick_smart(url, proxy)
+        log(f"智能选档：{why}")
+
+    if is_vod(url):
+        try:
+            return _play_ytdlp(url, proxy, on_done, quality_name)
+        except Exception as exc:
+            log(f"yt-dlp 直链失败：{exc}，改用 streamlink 重试。")
+            return _play_streamlink(url, quality_name, proxy, on_done)
+
+    if platform == "huya":
+        try:
+            return _play_huya(url, quality_name, proxy, on_done)
+        except huya.OfflineError:
+            raise
+        except Exception as exc:
+            log(f"虎牙旧方案失败：{exc}，改用 streamlink 重试。")
+            try:
+                return _play_streamlink(url, quality_name, proxy, on_done)
+            except Exception as exc2:
+                log(f"streamlink 失败：{exc2}，改用 yt-dlp 兜底。")
+                return _play_ytdlp(url, proxy, on_done, quality_name)
+    else:
+        try:
+            return _play_streamlink(url, quality_name, proxy, on_done)
+        except Exception as exc:
+            log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
+            return _play_ytdlp(url, proxy, on_done, quality_name)
+
+
+# ---------------------------------------------------------------------------
+# 收藏
+# ---------------------------------------------------------------------------
+
+def load_favorites():
+    if FAV_FILE.exists():
+        try:
+            data = json.loads(FAV_FILE.read_text(encoding="utf-8"))
+            return data.get("favorites", [])
+        except Exception:
+            return []
+    return []
+
+
+def save_favorites(items):
+    FAV_FILE.write_text(json.dumps({"favorites": items}, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 桌面快捷方式
+# ---------------------------------------------------------------------------
+
+def _sanitize(name):
+    return re.sub(r'[\\/:*?"<>|]', "_", name).strip()
+
+
+def quality_display_name(q):
+    if q in ("best", "自动", "auto"):
+        return "自动画质"
+    if q in ("smart", "智能"):
+        return "智能画质"
+    return q
+
+
+def desktop_dir():
+    import ctypes
+    buf = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.shell32.SHGetFolderPathW(None, 0, None, 0, buf)
+    return buf.value or str(Path.home() / "Desktop")
+
+
+def create_shortcut(anchor_name, url, quality, proxy=False):
+    """在桌面生成「看<主播名>-<画质名>.lnk」。重名返回 None，否则返回 lnk 路径。"""
+    disp = quality_display_name(quality)
+    lnk_name = f"看{anchor_name}-{disp}.lnk"
+    desktop = Path(desktop_dir())
+    target = desktop / lnk_name
+    if target.exists():
+        return None  # 已存在，提示改名，绝不覆盖
+
+    args = f'-X utf8 "{BASE / "LiveToPotPlayer.pyw"}" --url "{url}" --quality "{quality}"'
+    if proxy:
+        args += " --proxy"
+
+    ps = (
+        f'$sh = New-Object -ComObject WScript.Shell; '
+        f'$s = $sh.CreateShortcut("{target}"); '
+        f'$s.TargetPath = "{PYTHONW}"; '
+        f'$s.Arguments = \'{args}\'; '
+        f'$s.WorkingDirectory = "{BASE}"; '
+        f'$s.IconLocation = "{POTPLAYER},0"; '
+        f'$s.Save()'
+    )
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                       capture_output=True, text=True, timeout=30,
+                       creationflags=NO_WINDOW)
+    if r.returncode != 0 or not target.exists():
+        raise RuntimeError(f"生成快捷方式失败：{(r.stderr or '')[-300:]}")
+    log(f"已生成快捷方式：{target}")
+    return str(target)
+
+
+# ---------------------------------------------------------------------------
+# 诊断报告（可直接贴 issue，全部脱敏）
+# ---------------------------------------------------------------------------
+
+def _mod_version(dist_name, module=None, attr="__version__"):
+    try:
+        from importlib.metadata import version as _v
+        return _v(dist_name)
+    except Exception:
+        pass
+    try:
+        import importlib
+        return getattr(importlib.import_module(module or dist_name), attr, "?")
+    except Exception:
+        return "未安装"
+
+
+def build_diagnostic_report(env=None, summary=None):
+    import platform
+
+    env = env or probe_env()
+    summary = summary or env_summary(env)
+    rows = [
+        f"# {APP_NAME} 诊断报告",
+        "",
+        f"- 版本：{VERSION}",
+        f"- 系统：{platform.platform()}  ({platform.machine()})",
+        f"- Python：{platform.python_version()}  可执行文件：{sys.executable}",
+        f"- PotPlayer：{POTPLAYER or '未找到'}",
+        f"- ffmpeg：{FFMPEG or '未找到'}",
+        f"- ffprobe：{FFPROBE or '未找到'}",
+        f"- streamlink：{_mod_version('streamlink')}",
+        f"- yt-dlp：{_mod_version('yt-dlp', 'yt_dlp.version')}",
+        f"- qrcode：{_mod_version('qrcode')}",
+        "",
+        "## 本机环境",
+    ]
+    for k, v in summary.items():
+        rows.append(f"- {k}: {v}")
+    rows += [
+        "",
+        f"## 建议画质上限",
+        f"- 最高分辨率：{summary.get('max_height')}P",
+        f"- 可承受码率：{summary.get('capacity_kbps')} kbps",
+        "",
+        "## B 站登录",
+        f"- {bili_login_check().get('msg')}",
+        "",
+        "<sub>本报告不含 Cookie 原文与带签名的播放地址，可直接粘贴到 issue。</sub>",
+    ]
+    return sanitize("\n".join(rows))
+
+
+# ---------------------------------------------------------------------------
+# 命令行模式
+# ---------------------------------------------------------------------------
+
+def cli_main():
+    global _print_to_stdout
+    _print_to_stdout = True
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} — 直播间 / 视频 一键 PotPlayer")
+    parser.add_argument("--url", help="直播间或视频链接")
+    parser.add_argument("--quality", default="best", help="画质名（默认 best/自动）")
+    parser.add_argument("--proxy", action="store_true", help="走代理 127.0.0.1:7890")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="打印本机硬件/带宽报告并退出")
+    parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
+    parser.add_argument("--check-login", action="store_true",
+                        help="验证 B 站 Cookie 登录状态与大会员权限")
+    args = parser.parse_args()
+
+    if getattr(args, "check_login", False):
+        r = bili_login_check()
+        print(r["msg"], flush=True)
+        sys.exit(0 if r.get("ok") else 3)
+
+    if args.diagnose:
+        env = probe_env(force=True)
+        s = env_summary(env)
+        report = build_diagnostic_report(env, s)
+        print(report, flush=True)
+        if args.out:
+            try:
+                Path(args.out).expanduser().write_text(report, encoding="utf-8")
+                print(f"\n报告已写入：{args.out}", flush=True)
+            except OSError as exc:
+                print(f"写报告失败：{exc}", flush=True)
+        return
+
+    if not args.url:
+        print("未提供 --url，打开图形窗口…", flush=True)
+        _print_to_stdout = False
+        run_gui()
+        return
+
+    proxy = DEFAULT_PROXY if args.proxy else None
+    platform = detect_platform(args.url)
+    log(f"命令行播放：平台={platform_name(platform)}，画质={args.quality}，"
+        f"代理={'开' if proxy else '关'}")
+    if needs_proxy(args.url) and not args.proxy:
+        log("提示：该平台为海外平台，建议加 --proxy 走代理。")
+
+    try:
+        route = play(args.url, args.quality, proxy)
+        log(f"已用路线：{route}。播放结束后进程自动退出。")
+    except huya.OfflineError as exc:
+        log(f"未开播：{exc}")
+        sys.exit(2)
+    except Exception as exc:
+        log(f"播放失败：{exc}")
+        sys.exit(1)
+
+    # 播放由后台线程/子进程承载；命令行阻塞直到播放结束（用户关闭播放器），Ctrl+C 可中断。
+    try:
+        while not _play_done.is_set():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        log("用户中断，退出。")
+
+
+# ---------------------------------------------------------------------------
+# 图形窗口
+# ---------------------------------------------------------------------------
+
+def refresh_paths():
+    """重新探测三个外部程序（首次配置后调用）。"""
+    global POTPLAYER, FFMPEG, FFPROBE, PYTHONW
+    POTPLAYER = detect_potplayer()
+    FFMPEG = detect_ffmpeg()
+    FFPROBE = detect_ffprobe()
+    PYTHONW = detect_pythonw()
+
+
+def first_run_setup():
+    """首次运行：缺 PotPlayer / ffmpeg 时引导用户选路径，写进 config.json。"""
+    from tkinter import filedialog, messagebox
+
+    cfg = _load_config()
+    changed = False
+    if not POTPLAYER:
+        messagebox.showinfo(
+            "首次运行 · 1/2",
+            "没有找到 PotPlayer。\n\n点确定后选择 PotPlayerMini64.exe\n"
+            "（一般在 C:\\Program Files\\DAUM\\PotPlayer\\ 下）。\n"
+            "不确定就先跳过，装好后再点「检测本机配置」。")
+        p = filedialog.askopenfilename(
+            title="选择 PotPlayerMini64.exe",
+            filetypes=[("PotPlayer", "PotPlayer*.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            cfg["potplayer"] = p
+            changed = True
+    if not FFMPEG:
+        messagebox.showinfo(
+            "首次运行 · 2/2",
+            "没有找到 ffmpeg。\n\n点确定后选择 ffmpeg.exe；\n"
+            "也可以把 ffmpeg.exe 放进本程序的 tools\\ 目录。\n"
+            "（ffmpeg 用于直播换封装，缺了虎牙直播无法播放。）")
+        p = filedialog.askopenfilename(
+            title="选择 ffmpeg.exe",
+            filetypes=[("ffmpeg", "ffmpeg.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            cfg["ffmpeg"] = p
+            changed = True
+    if changed:
+        try:
+            CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            refresh_paths()
+        except OSError:
+            pass
+
+
+def run_gui():
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+
+    root = tk.Tk()
+    root.title(APP_TITLE)
+    root.geometry("760x690")
+    root.minsize(700, 640)
+    first_run_setup()
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+    for kind in ("TLabel", "TRadiobutton", "TButton", "TEntry", "TCheckbutton"):
+        style.configure(kind, font=("Microsoft YaHei UI", 10))
+
+    # 状态提示
+    status_var = tk.StringVar(value=f"PotPlayer：{'已找到' if POTPLAYER else '未找到'}"
+                                    f"　ffmpeg：{'已找到' if FFMPEG else '未找到'}")
+
+    # --- 链接输入 ---
+    top = ttk.Frame(root, padding=(12, 10))
+    top.pack(fill="x")
+    ttk.Label(top, text="直播间链接：").pack(side="left")
+    url_var = tk.StringVar()
+    url_entry = ttk.Entry(top, textvariable=url_var)
+    url_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+    proxy_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(top, text="走代理（海外平台用）", variable=proxy_var).pack(side="left", padx=(0, 8))
+    fetch_btn = ttk.Button(top, text="获取画质")
+    fetch_btn.pack(side="left")
+
+    # --- 登录 Cookie / 本机配置 ---
+    opt = ttk.Frame(root, padding=(12, 0, 12, 6))
+    opt.pack(fill="x")
+    ttk.Label(opt, text="登录 Cookie（B站会员画质）：").pack(side="left")
+    _ck = (_load_config().get("cookies") or {})
+    _ck_init = "cookies.txt" if _ck.get("file") else (_ck.get("browser") or "不用")
+    cookie_var = tk.StringVar(value=_ck_init)
+    cookie_box = ttk.Combobox(opt, textvariable=cookie_var, width=12,
+                              state="readonly",
+                              values=["不用", "cookies.txt", "edge", "chrome",
+                                      "firefox", "brave", "opera"])
+    cookie_box.pack(side="left", padx=(0, 6))
+    ttk.Label(opt, text="（读浏览器已有登录态，不碰密码）",
+              foreground="#888", font=("Microsoft YaHei UI", 9)).pack(side="left")
+    pick_ck_btn = ttk.Button(opt, text="选 cookies.txt")
+    pick_ck_btn.pack(side="left", padx=(8, 0))
+    check_login_btn = ttk.Button(opt, text="验证登录")
+    check_login_btn.pack(side="left", padx=(6, 0))
+    qr_btn = ttk.Button(opt, text="扫码登录")
+    qr_btn.pack(side="left", padx=(6, 0))
+    diag_btn = ttk.Button(opt, text="检测本机配置")
+    diag_btn.pack(side="right")
+
+    # --- 画质列表 ---
+    qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=8)
+    qual_frame.pack(fill="x", padx=12, pady=(0, 8))
+    qual_list = tk.Listbox(qual_frame, height=5, selectmode="single",
+                           font=("Microsoft YaHei UI", 10))
+    qual_list.pack(fill="x")
+    quality_items = []  # [{"name","label"}]
+
+    # --- 播放 ---
+    play_frame = ttk.Frame(root, padding=(12, 0))
+    play_frame.pack(fill="x")
+    play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=22)
+    play_btn.pack(side="left", pady=(0, 8))
+    info_var = tk.StringVar(value="")
+    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=10)
+
+    # --- 收藏区 ---
+    fav_frame = ttk.LabelFrame(root, text="收藏", padding=8)
+    fav_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+    add_row = ttk.Frame(fav_frame)
+    add_row.pack(fill="x", pady=(0, 6))
+    ttk.Label(add_row, text="主播名：").pack(side="left")
+    anchor_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=anchor_var, width=16).pack(side="left", padx=(0, 6))
+    ttk.Label(add_row, text="首选画质：").pack(side="left")
+    fav_qual_var = tk.StringVar(value="best")
+    ttk.Entry(add_row, textvariable=fav_qual_var, width=12).pack(side="left", padx=(0, 6))
+    add_btn = ttk.Button(add_row, text="加收藏")
+    add_btn.pack(side="left")
+
+    fav_list = tk.Listbox(fav_frame, selectmode="single", font=("Microsoft YaHei UI", 10))
+    fav_list.pack(fill="both", expand=True, pady=(0, 6))
+
+    fav_btns = ttk.Frame(fav_frame)
+    fav_btns.pack(fill="x")
+    play_fav_btn = ttk.Button(fav_btns, text="一键播")
+    play_fav_btn.pack(side="left")
+    del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
+    del_fav_btn.pack(side="left", padx=8)
+    shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
+    shortcut_btn.pack(side="left")
+
+    # --- 日志区 ---
+    log_frame = ttk.LabelFrame(root, text="日志", padding=6)
+    log_frame.pack(fill="x", padx=12, pady=(0, 8))
+    log_text = tk.Text(log_frame, height=8, state="disabled", wrap="word",
+                       font=("Consolas", 9))
+    log_text.pack(fill="x")
+
+    ttk.Label(root, textvariable=status_var, foreground="#888",
+              font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=12, pady=(0, 4))
+
+    # --- 状态 ---
+    favorites = load_favorites()
+
+    def _selected_quality():
+        sel = qual_list.curselection()
+        if sel and 0 <= sel[0] < len(quality_items):
+            return quality_items[sel[0]]["name"]
+        return "best"
+
+    def _append_log(line):
+        log_text.config(state="normal")
+        log_text.insert("end", line + "\n")
+        log_text.see("end")
+        log_text.config(state="disabled")
+
+    def _poll_log():
+        try:
+            while True:
+                _append_log(_log_queue.get_nowait())
+        except queue.Empty:
+            pass
+        root.after(200, _poll_log)
+
+    def _save_cookie(*_):
+        cfg = _load_config()
+        c = cfg.get("cookies") or {}
+        v = cookie_var.get()
+        if v == "cookies.txt":
+            return  # 由「选 cookies.txt」按钮负责写 file
+        c["browser"] = "" if v == "不用" else v
+        c.pop("file", None)
+        cfg["cookies"] = c
+        try:
+            CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except Exception as exc:
+            log(f"写 config.json 失败：{exc}")
+        log(f"Cookie 来源：{v}（只读浏览器本地登录态，不接触账号密码）")
+
+    def _check_login():
+        def worker():
+            log("正在验证 B 站登录状态 …")
+            r = bili_login_check()
+            log(r["msg"])
+            if r.get("ok"):
+                log(f"大会员档位（1080P 高码率 / 4K / 杜比）已可用。")
+                root.after(0, lambda: messagebox.showinfo("B 站登录", r["msg"]))
+            else:
+                root.after(0, lambda: messagebox.showwarning("B 站登录", r["msg"]))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _qr_login():
+        if bili_login is None:
+            messagebox.showwarning("扫码登录", "缺少依赖：请先装 qrcode（pip install qrcode）。")
+            return
+
+        def worker():
+            log("正在生成登录二维码 …（用手机 B 站 App 扫码）")
+            r = bili_login.qr_login(log=lambda s: log(s), timeout=180)
+            if r.get("ok"):
+                cfg = _load_config()
+                c = cfg.get("cookies") or {}
+                c["file"] = r.get("cookie_file") or str(BASE / "cookies.txt")
+                c["browser"] = ""
+                cfg["cookies"] = c
+                try:
+                    CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception as exc:
+                    log(f"写 config.json 失败：{exc}")
+                root.after(0, lambda: cookie_var.set("cookies.txt"))
+                chk = bili_login_check()
+                log(chk["msg"])
+                root.after(0, lambda: messagebox.showinfo("扫码登录", chk["msg"]))
+                log("已就绪：点「获取画质」重新拉一次列表，会员档就会出现。")
+            else:
+                log(r.get("msg", "登录失败"))
+                root.after(0, lambda: messagebox.showwarning("扫码登录", r.get("msg", "登录失败")))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pick_cookie_file():
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="选择导出的 cookies.txt（Netscape 格式）",
+            filetypes=[("Cookie 文件", "*.txt"), ("所有文件", "*.*")])
+        if not p:
+            return
+        cfg = _load_config()
+        c = cfg.get("cookies") or {}
+        c["file"] = p
+        c["browser"] = ""
+        cfg["cookies"] = c
+        try:
+            CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+            cookie_var.set("cookies.txt")
+            log(f"已使用 Cookie 文件：{p}")
+        except Exception as exc:
+            log(f"写 config.json 失败：{exc}")
+
+    def _do_diagnose():
+        def worker():
+            try:
+                refresh_paths()
+                log(f"PotPlayer：{POTPLAYER or '未找到'}；ffmpeg：{FFMPEG or '未找到'}")
+                env = probe_env(force=True)
+                s = env_summary(env)
+                for k, v in s.items():
+                    log(f"  {k}: {v}")
+                log(f"建议上限：{s.get('max_height')}P，可承受码率 "
+                    f"{s.get('capacity_kbps')} kbps")
+                missing = [n for n, ok in (("PotPlayer", bool(POTPLAYER)),
+                                           ("ffmpeg", bool(FFMPEG))) if not ok]
+                tail = ("\n\n缺少：" + "、".join(missing) + "\n点确定后可选择它们的位置。"
+                        if missing else "")
+                root.after(0, lambda: messagebox.showinfo(
+                    "本机环境",
+                    f"CPU：{s['cpu']}\n内存：{s['mem_gb']} GB\nGPU：{s['gpu']}\n"
+                    f"屏幕：{s['screen']}\n实测带宽：{s['bandwidth_mbps']} Mbps\n"
+                    f"建议最高：{s['max_height']}P{tail}"))
+                if missing:
+                    root.after(0, lambda: first_run_setup())
+            except Exception as exc:
+                log(f"检测失败：{exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _do_fetch():
+        raw = url_var.get().strip()
+        url = normalize_url(raw)
+        if url and url != raw:
+            url_var.set(url)
+            log(f"已把链接归一化为：{url}")
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接。")
+            return
+        proxy = DEFAULT_PROXY if proxy_var.get() else None
+        fetch_btn.config(state="disabled")
+        info_var.set("正在获取画质…")
+
+        def worker():
+            try:
+                items, meta = list_qualities(url, proxy)
+                root.after(0, lambda: _on_qualities(items, meta))
+            except Exception as exc:
+                root.after(0, lambda: _on_fetch_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_qualities(items, meta):
+        fetch_btn.config(state="normal")
+        quality_items.clear()
+        qual_list.delete(0, "end")
+        for it in items:
+            quality_items.append(it)
+            qual_list.insert("end", it["label"])
+        qual_list.selection_set(0)
+        author = meta.get("author") or ""
+        title = meta.get("title") or ""
+        platform = platform_name(meta.get("platform", detect_platform(url_var.get())))
+        info_var.set(f"{platform}{(' · ' + author) if author else ''}")
+        log(f"获取到 {len(items) - 1} 档画质（平台={platform}，主播={author or '未知'}）。")
+        if needs_proxy(url_var.get()) and not proxy_var.get():
+            messagebox.showinfo("代理提醒", "检测到海外平台（Twitch/YouTube），建议勾选「走代理」。")
+
+    def _on_fetch_error(err):
+        fetch_btn.config(state="normal")
+        info_var.set("获取画质失败")
+        log(f"获取画质失败：{err}")
+        messagebox.showerror("获取画质失败", err)
+
+    def _do_play(url=None, quality=None):
+        url = (url or url_var.get()).strip()
+        quality = quality or _selected_quality()
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接或选择收藏。")
+            return
+        proxy = DEFAULT_PROXY if proxy_var.get() else None
+        if needs_proxy(url) and not proxy_var.get():
+            if not messagebox.askyesno("代理提醒", "该平台为海外平台，建议走代理。是否现在启用代理？"):
+                pass  # 用户坚持直连
+            else:
+                proxy = DEFAULT_PROXY
+
+        log(f"开始播放：{url}，画质={quality}，代理={'开' if proxy else '关'}")
+
+        def worker():
+            try:
+                route = play(url, quality, proxy)
+                log(f"已用播放路线：{route}")
+            except huya.OfflineError as exc:
+                log(f"未开播：{exc}")
+                root.after(0, lambda: messagebox.showinfo("未开播", str(exc)))
+            except Exception as exc:
+                log(f"播放失败：{exc}")
+                root.after(0, lambda: messagebox.showerror("播放失败", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --- 收藏操作 ---
+    def _refresh_fav_list():
+        fav_list.delete(0, "end")
+        for it in favorites:
+            proxy_mark = " · 代理" if it.get("proxy") else ""
+            fav_list.insert("end",
+                            f"{it.get('name','')} | {quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}")
+
+    def _add_favorite():
+        name = anchor_var.get().strip()
+        url = normalize_url(url_var.get().strip())
+        quality = fav_qual_var.get().strip() or _selected_quality() or "best"
+        if not name:
+            messagebox.showwarning("提示", "请填主播名。")
+            return
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接。")
+            return
+        favorites.append({"name": name, "url": url, "quality": quality,
+                          "proxy": bool(proxy_var.get())})
+        save_favorites(favorites)
+        _refresh_fav_list()
+        anchor_var.set("")
+        log(f"已收藏：{name}（画质 {quality}）。")
+
+    def _selected_favorite():
+        sel = fav_list.curselection()
+        if sel and 0 <= sel[0] < len(favorites):
+            return favorites[sel[0]]
+        return None
+
+    def _play_favorite():
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏。")
+            return
+        proxy_var.set(bool(fav.get("proxy")))
+        url_var.set(fav["url"])
+        _do_play(fav["url"], fav.get("quality", "best"))
+
+    def _del_favorite():
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏。")
+            return
+        favorites.remove(fav)
+        save_favorites(favorites)
+        _refresh_fav_list()
+        log(f"已删除收藏：{fav.get('name')}。")
+
+    def _make_shortcut():
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏，再从该收藏生成快捷方式。")
+            return
+        try:
+            result = create_shortcut(fav.get("name", ""), fav["url"],
+                                     fav.get("quality", "best"), fav.get("proxy", False))
+            if result is None:
+                messagebox.showwarning("重名", "桌面已有同名快捷方式，请先改主播名或删除旧的，"
+                                             "本工具不会覆盖已有快捷方式。")
+            else:
+                messagebox.showinfo("完成", f"已生成：\n{result}")
+        except Exception as exc:
+            messagebox.showerror("失败", str(exc))
+
+    # 绑定
+    fetch_btn.config(command=_do_fetch)
+    play_btn.config(command=_do_play)
+    cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
+    pick_ck_btn.config(command=_pick_cookie_file)
+    check_login_btn.config(command=_check_login)
+    qr_btn.config(command=_qr_login)
+    diag_btn.config(command=_do_diagnose)
+    add_btn.config(command=_add_favorite)
+    play_fav_btn.config(command=_play_favorite)
+    del_fav_btn.config(command=_del_favorite)
+    shortcut_btn.config(command=_make_shortcut)
+    url_entry.bind("<Return>", lambda e: _do_fetch())
+
+    _refresh_fav_list()
+    log(f"工具启动。PotPlayer={'OK' if POTPLAYER else '缺失'}，ffmpeg={'OK' if FFMPEG else '缺失'}。")
+    root.after(200, _poll_log)
+    root.mainloop()
+
+
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    # 命令行带参数走 CLI；双击（无参数）走 GUI
+    if len(sys.argv) > 1:
+        cli_main()
+    else:
+        run_gui()
