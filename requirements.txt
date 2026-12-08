@@ -2,3 +2,5 @@ streamlink>=7.0.0
 yt-dlp>=2025.1.1
 qrcode>=7.4.2
 pillow>=10.0.0
+# 抖音视频解析要用本机浏览器抓接口（不用 playwright install，直接复用已装的 Edge/Chrome）
+playwright>=1.40.0
