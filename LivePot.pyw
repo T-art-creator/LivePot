@@ -15,15 +15,18 @@
 """
 import argparse
 import hashlib
+import http.server
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -35,6 +38,11 @@ try:
 except Exception:  # 缺 qrcode 等依赖时不影响其它功能
     bili_login = None
 
+try:
+    import douyin as douyin_mod
+except Exception:  # 缺 playwright 时其余功能照常
+    douyin_mod = None
+
 BASE = Path(__file__).resolve().parent
 FAV_FILE = BASE / "favorites.json"
 LOG_FILE = BASE / "run.log"
@@ -42,7 +50,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -259,6 +267,17 @@ def normalize_url(url):
         return url
     p = urllib.parse.urlparse(url)
     host = (p.netloc or "").lower()
+
+    # 用户常常只复制到链接的后半截（没有 https://www.douyin.com/ 前缀），
+    # 例如：HQ4kd?from_tab_name=main&modal_id=7716164623619181878
+    if not host:
+        m = (re.search(r"modal_id=(\d{8,})", url)
+             or re.search(r"(?:^|[/?&])video/(\d{8,})", url)
+             or re.search(r"(\d{15,})", url))
+        if m:
+            return f"https://www.douyin.com/video/{m.group(1)}"
+        return url
+
     if "douyin.com" not in host:
         return url
 
@@ -299,7 +318,7 @@ def is_vod(url):
     if "youtube.com" in host or "youtu.be" in host:
         return "/watch" in path or "/shorts/" in path or "youtu.be" in host
     if "douyin.com" in host:
-        return "/video/" in path
+        return "/video/" in path or "/share/video/" in path
     return False
 
 
@@ -467,11 +486,21 @@ def pick_smart(url, proxy=None):
     mbps = lim.get("measured_mbps")
 
     if is_vod(url):
+        hs = []
         try:
-            info = _ytdlp_info(url, proxy)
-            hs = sorted({int(f["height"]) for f in (info.get("formats") or [])
-                         if f.get("height") and f.get("vcodec") not in (None, "none")},
-                        reverse=True)
+            if platform == "douyin" and douyin_mod is not None:
+                # 抖音走浏览器接口，顺带能拿到真实档位；yt-dlp 那条路要 cookie，别白试
+                info = douyin_mod.fetch(url)
+                hs = sorted({min(i["width"], i["height"]) for i in info["items"]
+                             if i.get("width") and i.get("height")}, reverse=True)
+            else:
+                info = _ytdlp_info(url, proxy)
+                hs = sorted({int(f["height"]) for f in (info.get("formats") or [])
+                             if f.get("height") and f.get("vcodec") not in (None, "none")},
+                            reverse=True)
+        except Exception as exc:
+            log(f"点播档位探测失败：{exc}")
+        if hs:
             max_h = lim.get("max_height") or 1080
             # 点播不是实时流：带宽够（≥40Mbps）且有 4K 档时，允许选 2160，
             # 由显卡降采样到屏幕分辨率，比 1080P 更清晰（大会员 4K 档常带高码率）。
@@ -483,11 +512,8 @@ def pick_smart(url, proxy=None):
                     continue
                 if cap and RES_KBPS.get(h, 6000) > cap:
                     continue
-                return f"{h}p", f"带宽 {mbps}Mbps、上限 {max_h}P → 选 {h}P"
-            if hs:
-                return f"{hs[-1]}p", "带宽偏低，已退到最低档"
-        except Exception as exc:
-            log(f"点播档位探测失败：{exc}")
+                return f"{h}P", f"带宽 {mbps}Mbps、上限 {max_h}P → 选 {h}P"
+            return f"{hs[-1]}P", "带宽偏低，已退到最低档"
         return "best", "信息不足，用自适应 best"
 
     if platform == "huya":
@@ -675,6 +701,12 @@ def list_qualities(url, proxy=None):
     smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
 
     if is_vod(url):
+        # 抖音视频用浏览器抓接口（不需要 cookie），比 yt-dlp 更可靠
+        if platform == "douyin" and douyin_mod is not None:
+            try:
+                return douyin_mod.qualities(url)
+            except Exception as exc:
+                log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         info = _ytdlp_info(url, proxy)
         fmts = [f for f in (info.get("formats") or [])
                 if f.get("height") and f.get("vcodec") not in (None, "none")]
@@ -864,6 +896,95 @@ def _ytdlp_format(height):
 
 CACHE_DIR = BASE / "cache"
 
+# ---------------------------------------------------------------------------
+# 本地流代理：把需要 UA/Referer 的直链包一层 http://127.0.0.1:PORT/p?u=…
+# PotPlayer 直接播这个地址即可 —— 它自己会发 Range 请求，所以进度条能拖，
+# 也不用先下载完整文件（抖音长视频动辄几个 G）。
+# ---------------------------------------------------------------------------
+
+_PROXY_SRV = {"srv": None, "port": 0}
+_PROXY_LOCK = threading.Lock()
+# 上游请求要绕开系统代理（FlClash 等），否则 127.0.0.1 的请求也会被转发出去卡住
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):  # noqa: N802
+        qs = urllib.parse.urlparse(self.path).query
+        target = (urllib.parse.parse_qs(qs).get("u") or [""])[0]
+        if not target:
+            self.send_error(400, "missing u")
+            return
+        headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/",
+                   "Accept": "*/*"}
+        rng = self.headers.get("Range")
+        if rng:
+            headers["Range"] = rng
+        try:
+            req = urllib.request.Request(target, headers=headers)
+            resp = _NO_PROXY_OPENER.open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            try:
+                self.send_response(exc.code)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except Exception:
+                pass
+            return
+        except Exception:
+            try:
+                self.send_error(502, "upstream")
+            except Exception:
+                pass
+            return
+
+        try:
+            self.send_response(getattr(resp, "status", 200))
+            for h in ("Content-Type", "Content-Length", "Content-Range"):
+                v = resp.headers.get(h)
+                if v:
+                    self.send_header(h, v)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def log_message(self, *args):  # 静音，避免刷屏
+        pass
+
+
+def _stream_proxy_base():
+    """启动（幂等）本地代理，返回 http://127.0.0.1:PORT。"""
+    with _PROXY_LOCK:
+        srv = _PROXY_SRV.get("srv")
+        if srv is None:
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                  _StreamProxyHandler)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            _PROXY_SRV["srv"] = srv
+            _PROXY_SRV["port"] = srv.server_address[1]
+            log(f"本地流代理已启动：http://127.0.0.1:{_PROXY_SRV['port']}")
+        return f"http://127.0.0.1:{_PROXY_SRV['port']}"
+
+
+def _proxied(url):
+    return _stream_proxy_base() + "/p?" + urllib.parse.urlencode({"u": url})
+
 
 def _cache_file(url, quality_name):
     key = hashlib.md5(f"{url}|{quality_name}".encode("utf-8")).hexdigest()[:12]
@@ -1051,6 +1172,106 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
     return "vod-cache-file"
 
 
+def _download_douyin(play_url, dest, duration_ms=0):
+    """用 ffmpeg 把抖音直链下载到本地文件（抖音 CDN 校验 UA/Referer，ffmpeg 代持）。"""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.stem + ".part" + dest.suffix)
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-rw_timeout", "20000000",
+           "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+           "-user_agent", UA, "-referer", "https://www.douyin.com/",
+           "-i", play_url, "-c", "copy", "-movflags", "+faststart",
+           "-progress", "pipe:1", "-y", str(tmp)]
+    log("开始缓存抖音视频 …")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, creationflags=NO_WINDOW)
+    total = float(duration_ms) / 1000.0 if duration_ms else 0.0
+    if total <= 1 or total > 3600:  # 抖音的 duration 字段单位不稳定，离谱值就只显示已缓存时长
+        total = 0.0
+    step = 20
+    last = -step
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line.startswith("out_time="):
+                continue
+            t = line.split("=", 1)[1]
+            try:
+                h, m, s = t.split(":")
+                sec = int(h) * 3600 + int(m) * 60 + float(s)
+            except ValueError:
+                continue
+            pct = (sec / total * 100) if total else 0
+            if pct - last >= step:
+                last = pct
+                log(f"缓存中 {pct:.0f}%（已 {_fmt_ms(sec * 1000)}"
+                    + (f" / {_fmt_ms(total * 1000)}" if total else "") + "）")
+        proc.wait(timeout=600)
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+        raise
+    err = ""
+    try:
+        err = (proc.stderr.read() or "").strip()
+    except Exception:
+        pass
+    if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 50_000:
+        raise RuntimeError(f"下载失败（code={proc.returncode}）：{err[-400:]}")
+    if dest.exists():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    tmp.replace(dest)
+    size_mb = dest.stat().st_size / 1024 / 1024
+    log(f"缓存完成：{dest.name}（{size_mb:.1f} MB）")
+    return dest
+
+
+def _play_douyin(url, quality_name, proxy=None, on_done=None):
+    """抖音视频：浏览器抓直链 → 本地流代理 → PotPlayer（可拖进度条、不用等下载）。"""
+
+    def _run():
+        try:
+            play_url, meta, label = douyin_mod.resolve(url, quality_name or "best")
+            log(f"抖音视频：{meta.get('title') or '(无标题)'}｜{meta.get('author') or ''}"
+                f"｜选中 {label}")
+        except Exception as exc:
+            log(f"抖音解析失败：{exc}")
+            if on_done:
+                on_done()
+            _play_done.set()
+            return
+
+        try:
+            local = _proxied(play_url)
+        except Exception as exc:
+            log(f"本地流代理启动失败：{exc}，改为直接播放直链。")
+            local = play_url
+        log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
+        started = time.time()
+        player = subprocess.Popen([POTPLAYER, local],
+                                  cwd=str(Path(POTPLAYER).parent),
+                                  creationflags=NO_WINDOW)
+        player.wait()
+        if time.time() - started < 5:
+            log("PotPlayer 很快就退出了：直链可能已过期，重新点一次播放即可（每次都会重新取链）。")
+        log("播放结束。")
+        if on_done:
+            on_done()
+        _play_done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return "douyin-proxy"
+
+
 def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     """yt-dlp 取直链。DASH（音视频分离）时用 ffmpeg 合成 mpegts 管道喂 PotPlayer。"""
     height = None
@@ -1144,6 +1365,11 @@ def play(url, quality_name, proxy=None, on_done=None):
         log(f"智能选档：{why}")
 
     if is_vod(url):
+        if platform == "douyin" and douyin_mod is not None:
+            try:
+                return _play_douyin(url, quality_name, proxy, on_done)
+            except Exception as exc:
+                log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         mode = str(_load_config().get("vod_mode") or "cache").lower()
         if mode == "cache":
             return _play_vod_cache(url, quality_name, proxy, on_done)

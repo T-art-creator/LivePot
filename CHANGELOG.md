@@ -2,6 +2,21 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] — 2026-12-08
+
+### 新增
+- **抖音视频（点播）支持**：`douyin.py` 用 Playwright 驱动本机已装的 Edge / Chrome 打开视频页，拿到 `aweme/v1/web/aweme/detail` 的完整档位表 —— **不需要登录、不需要 cookie**（yt-dlp 那条路会直接报 `Fresh cookies (not necessarily logged in) are needed`）。
+- **本地流代理（可拖进度条、不用等下载）**：直链需要 `User-Agent`/`Referer` 才能拉，而 PotPlayer 命令行传不了请求头；工具在 `127.0.0.1` 起一个支持 `Range` 的小代理，把直链包成 `http://127.0.0.1:<port>/p?u=…` 交给 PotPlayer，拖进度条时由 PotPlayer 发 `Range`、代理原样转发（实测 `206` + `Content-Range: bytes 0-1023/3060286755`）。
+- **抖音画质档**：按分辨率去重显示（`1080P · 2.5Mbps` / `720P · 1.8Mbps` / `540P …`），智能画质也走同一份档位表。
+
+### 变更
+- `requirements.txt` 增加 `playwright>=1.40.0`（**不需要** `playwright install`，直接复用本机浏览器）。
+- `normalize_url` 支持用户只复制到链接后半截的情况（`HQ4kd?…&modal_id=7716164623619181878` → `https://www.douyin.com/video/7716164623619181878`）。
+
+### 修复
+- 抖音视频地址以前会被当成直播交给 streamlink，报 `No playable streams found` 并卡在「正在获取画质…」。
+- 本地代理的上游请求绕开系统代理（`ProxyHandler({})`），避免 FlClash 之类的 TUN/系统代理把 `127.0.0.1` 的请求也转发出去导致卡死。
+
 ## [0.3.0] — 2026-11-29
 
 ### 新增

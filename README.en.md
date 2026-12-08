@@ -18,6 +18,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 |---|---|
 | Live rooms | Huya, Bilibili, Douyu, Douyin, YouTube, Twitch (Kuaishou via yt-dlp fallback) |
 | Videos | Bilibili videos and bangumi, YouTube; separate audio/video tracks are muxed automatically |
+| Douyin videos | Paste `www.douyin.com/video/<id>` or a leftover `modal_id=…` fragment; tiers are read by driving your local Edge (no cookies), then played through a tiny local proxy so the progress bar is draggable |
 | Quality picker | Auto / Smart (picks from your bandwidth and hardware) / explicit tiers (1080P, 4K, 60fps…) |
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
 | Seekable playback | Videos play from a local cache file, so the progress bar works |

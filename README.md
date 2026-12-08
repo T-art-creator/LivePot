@@ -19,6 +19,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
 | 点播视频 | B站视频与番剧、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
+| 抖音视频 | 直接粘 `www.douyin.com/video/<id>` 或带 `modal_id=` 的残缺链接；用本机浏览器抓真实档位，**不需要 cookie**，本地代理播放，进度条可拖动 |
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
@@ -125,6 +126,7 @@ LivePot.pyw          主程序（GUI + CLI 入口）
 LivePot.py           同上（无 .pyw 的平台用这个）
 LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
+douyin.py            抖音视频解析（Playwright 驱动本机 Edge 抓档位）
 bili_login.py        B 站扫码登录，写 cookies.txt
 env_probe.py         独立硬件/网络探测脚本
 使用说明.md           中文使用手册
