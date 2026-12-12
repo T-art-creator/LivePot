@@ -26,6 +26,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 收藏 | 保存主播链接与首选画质，一键播放，可生成桌面快捷方式 |
 | 智能画质 | 首次使用探测 CPU/内存/GPU/屏幕/带宽，写入 `env.json` 缓存 6 小时 |
 | 诊断报告 | `--diagnose --out report.md` 生成脱敏报告，直接贴 issue |
+| 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
 
 > 截图 / 演示 GIF 待补：`docs/screenshots/main.png`、`docs/screenshots/demo.gif`
 
@@ -79,6 +80,9 @@ python LivePot.pyw --check-login
 
 # 点播模式：cache（默认，先下载可拖进度条）/ pipe（边下边播省时间）
 python LivePot.pyw --vod-mode cache
+
+# 开启实时翻译（英→中）独立双语字幕窗
+python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 ```
 
 ### B 站大会员
@@ -104,6 +108,7 @@ python LivePot.pyw --vod-mode cache
 | `--diagnose [--out 文件]` | 输出本机硬件/带宽诊断报告（脱敏） |
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
 | `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
+| `--translate` | 开启实时英译中字幕（独立置顶无边框字幕窗；直播延迟约 3~6 秒，抖音视频约 4~8 秒） |
 
 ---
 
@@ -127,6 +132,8 @@ LivePot.py           同上（无 .pyw 的平台用这个）
 LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
 douyin.py            抖音视频解析（Playwright 驱动本机 Edge 抓档位）
+asr_engine.py        实时语音转写与四级英译中引擎（faster-whisper + Ollama/API/Argos）
+caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透）
 bili_login.py        B 站扫码登录，写 cookies.txt
 env_probe.py         独立硬件/网络探测脚本
 使用说明.md           中文使用手册

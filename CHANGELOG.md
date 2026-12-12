@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] — 2026-12-12
+
+### 新增
+- **实时翻译（英→中，Phase 1）**：直播与点播通用（B站 / 抖音 / 虎牙 / YouTube / Twitch 等），不改动既有四条播放路线，以独立第二路 `ffmpeg -vn -ac 1 -ar 16000 -f s16le pipe:1` 拉取音频，经能量 VAD 分句（静音 400ms 断句、最短 0.6s、最长 12s 强制切）→ `faster-whisper`（`language="en"`，默认 `small.en`，`device="auto"` 并在 CUDA 不可用/缺库时单行警告自动回退 `cpu/int8`）→ 四级翻译后端回退 → 独立置顶无边框字幕窗上屏。
+- **四级翻译后端回退**：`ollama`（本地 `127.0.0.1:11434`，绕过系统代理）→ `http`（OpenAI 兼容 API，失败重试 2 次）→ `argos`（`argostranslate` 离线英→中，内置镜像索引拉取与本地分句器，完全脱离外网分句依赖）→ `none`（仅英文字幕），日志明确打印 `翻译后端：<实际档位>`。
+- **独立双语字幕窗（`caption_window.py`）**：`overrideredirect(True)` + `-topmost` + 半透明黑底，上排英文小字灰、下排中文大字白，支持拖动、滚轮/按钮调字号、透明度设置与 Windows 点击穿透（`WS_EX_TRANSPARENT`）。
+- **GUI 与 CLI 入口**：主界面新增勾选框「实时翻译（英→中）」、按钮「翻译设置…」与「停止字幕」，配置保存在 `config.json` 的 `translate` 块（默认 `enabled=false`）；CLI 新增 `--translate`。
+- **媒体地址共享接口**：`LivePot.pyw` 新增带锁模块级 `_LAST_MEDIA_INFO` 与 `get_last_media()`，保留 `play()` 返回 `route` 字符串不变；抖音翻译复用 `_proxied()` 本地代理，虎牙翻译前重新 `resolve_url()` 避免签名过期。
+
+### 变更
+- `requirements.txt` 追加可选依赖 `faster-whisper>=1.0.0`、`numpy`、`argostranslate`（缺失时不阻断主播放，仅在日志/状态栏提示安装命令）。
+
 ## [0.4.1] — 2026-12-12
 
 ### 修复
