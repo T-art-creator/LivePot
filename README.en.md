@@ -25,6 +25,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Resume | Remembers where you stopped and picks up there next time |
 | Favorites | Save a room + preferred quality, one-click play, optional desktop shortcut |
 | Diagnostics | `--diagnose --out report.md` produces a redacted report you can paste into an issue |
+| Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
 
 ## Requirements
 
@@ -50,6 +51,7 @@ python LivePot.pyw --url https://www.bilibili.com/video/BV1GJ411x7h7 --quality 1
 python LivePot.pyw --url https://www.twitch.tv/someone --proxy
 python LivePot.pyw --diagnose --out report.md
 python LivePot.pyw --check-login
+python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 ```
 
 ### Bilibili premium (大会员)
@@ -74,6 +76,7 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--diagnose [--out FILE]` | write a redacted hardware/network report |
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
 | `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
+| `--translate` | enable real-time English-to-Chinese captions in a topmost borderless overlay window |
 
 ## Videos: cache mode and resume
 

@@ -4,3 +4,8 @@ qrcode>=7.4.2
 pillow>=10.0.0
 # 抖音视频解析要用本机浏览器抓接口（不用 playwright install，直接复用已装的 Edge/Chrome）
 playwright>=1.40.0
+# 实时翻译（英→中，可选；缺省时主播放功能照常）
+faster-whisper>=1.0.0
+numpy
+# 离线英译中回退后端（可选；装不上或无网络时自动降级为仅英文字幕）
+argostranslate

@@ -43,6 +43,16 @@ try:
 except Exception:  # 缺 playwright 时其余功能照常
     douyin_mod = None
 
+try:
+    import asr_engine
+except Exception:  # 缺 faster-whisper/numpy 时不影响主播放
+    asr_engine = None
+
+try:
+    import caption_window
+except Exception:
+    caption_window = None
+
 BASE = Path(__file__).resolve().parent
 FAV_FILE = BASE / "favorites.json"
 LOG_FILE = BASE / "run.log"
@@ -50,7 +60,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -183,6 +193,64 @@ _log_lock = threading.Lock()
 _log_queue = queue.Queue()  # GUI 轮询用
 _print_to_stdout = False
 _play_done = threading.Event()  # 播放结束时置位（CLI 阻塞用）
+
+# 最近一次播放的媒体信息（供实时翻译线程读取，不改动 play() 返回值）
+_LAST_MEDIA_LOCK = threading.Lock()
+_LAST_MEDIA_INFO = {}
+_media_ready = threading.Event()
+
+
+def _set_last_media(stream_url, proxy, platform, quality, route, is_vod_flag,
+                    source_url="", headers=None):
+    with _LAST_MEDIA_LOCK:
+        _LAST_MEDIA_INFO.clear()
+        _LAST_MEDIA_INFO.update({
+            "stream_url": stream_url,
+            "proxy": proxy,
+            "platform": platform,
+            "quality": quality,
+            "route": route,
+            "is_vod": bool(is_vod_flag),
+            "source_url": source_url,
+            "headers": dict(headers) if headers else {},
+            "ts": time.time(),
+        })
+    _media_ready.set()
+
+
+def get_last_media():
+    """线程安全读取最近一次播放的媒体信息副本。"""
+    with _LAST_MEDIA_LOCK:
+        return dict(_LAST_MEDIA_INFO)
+
+
+def _translate_cfg():
+    cfg = _load_config()
+    raw = cfg.get("translate") if isinstance(cfg.get("translate"), dict) else {}
+    if asr_engine is not None:
+        return asr_engine.merge_translate_cfg(raw)
+    base = {
+        "enabled": False,
+        "model": "small.en",
+        "device": "auto",
+        "translator": "ollama",
+        "ollama_url": "http://127.0.0.1:11434",
+        "ollama_model": "qwen2.5:7b-instruct",
+        "api_base": "",
+        "api_key": "",
+        "api_model": "gpt-4o-mini",
+        "font_size": 28,
+        "opacity": 0.85,
+        "lower_quality_audio": False,
+    }
+    base.update({k: v for k, v in raw.items() if v is not None})
+    return base
+
+
+def _save_translate_cfg(tcfg):
+    cfg = _load_config()
+    cfg["translate"] = dict(tcfg)
+    CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _write_log(line):
@@ -815,6 +883,16 @@ def _play_huya(url, quality_name, proxy, on_done=None):
         if stream is None:
             raise exc
     flv_url = stream["url"]
+    _set_last_media(
+        stream_url=flv_url,
+        proxy=None,
+        platform="huya",
+        quality=stream["quality"],
+        route="huya-ffmpeg-pipe",
+        is_vod_flag=False,
+        source_url=url,
+        headers={"User-Agent": UA, "Referer": url},
+    )
     log(f"虎牙线路 {stream['cdn']}，画质 {stream['quality']}，开始取流…")
 
     def _run():
@@ -863,6 +941,15 @@ def _play_streamlink(url, quality_name, proxy, on_done=None):
         log(f"走代理 {proxy}。")
     log(f"streamlink 启动：{' '.join(cmd[0:4])} {quality_name} …")
     proc = subprocess.Popen(cmd, creationflags=NO_WINDOW)
+    _set_last_media(
+        stream_url="",
+        proxy=proxy,
+        platform=detect_platform(url),
+        quality=quality_name,
+        route="streamlink-player",
+        is_vod_flag=False,
+        source_url=url,
+    )
     log(f"streamlink pid={proc.pid}，播放期间保持存活。")
     # 后台监控退出
     def _watch():
@@ -1157,6 +1244,15 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
         saved = _pot_saved_ms(dest)
         if saved > 5000:
             log(f"PotPlayer 记着上次看到 {_fmt_ms(saved)}，打开后会接着播。")
+        _set_last_media(
+            stream_url=str(dest),
+            proxy=None,
+            platform=detect_platform(url),
+            quality=quality_name,
+            route="vod-cache-file",
+            is_vod_flag=True,
+            source_url=url,
+        )
         log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
         player = subprocess.Popen([POTPLAYER, str(dest)],
                                   cwd=str(Path(POTPLAYER).parent),
@@ -1257,6 +1353,15 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None):
         except Exception as exc:
             log(f"本地流代理启动失败：{exc}，改为直接播放直链。")
             local = play_url
+        _set_last_media(
+            stream_url=local,
+            proxy=None,
+            platform="douyin",
+            quality=label or quality_name or "best",
+            route="douyin-proxy",
+            is_vod_flag=True,
+            source_url=url,
+        )
         log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
         started = time.time()
         player = subprocess.Popen([POTPLAYER, local],
@@ -1306,6 +1411,16 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     if len(urls) >= 2:
         v_url, a_url = urls[0], urls[1]
         origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(url))
+        _set_last_media(
+            stream_url=a_url,
+            proxy=proxy,
+            platform=detect_platform(url),
+            quality=quality_name or "best",
+            route="ytdlp-ffmpeg-mux",
+            is_vod_flag=is_vod(url),
+            source_url=url,
+            headers={"User-Agent": UA, "Referer": origin},
+        )
         log("音视频分离，用 ffmpeg 合成后经标准输入播放（只换封装不转码）。")
 
         def _run():
@@ -1342,6 +1457,15 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
         return "ytdlp-ffmpeg-mux"
 
     direct = urls[0]
+    _set_last_media(
+        stream_url=direct,
+        proxy=proxy,
+        platform=detect_platform(url),
+        quality=quality_name or "best",
+        route="ytdlp-direct",
+        is_vod_flag=is_vod(url),
+        source_url=url,
+    )
     log("取到直链，交给 PotPlayer 播放。")
     player = subprocess.Popen([POTPLAYER, direct], cwd=str(Path(POTPLAYER).parent),
                               creationflags=NO_WINDOW)
@@ -1361,6 +1485,7 @@ def play(url, quality_name, proxy=None, on_done=None):
     url = normalize_url(url)
     platform = detect_platform(url)
     _play_done.clear()
+    _media_ready.clear()
 
     if quality_name in ("smart", "智能"):
         quality_name, why = pick_smart(url, proxy)
@@ -1399,6 +1524,162 @@ def play(url, quality_name, proxy=None, on_done=None):
         except Exception as exc:
             log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
             return _play_ytdlp(url, proxy, on_done, quality_name)
+
+
+def resolve_caption_source(media_info=None, tcfg=None):
+    """按平台策略解析独立第二路音频流地址（复用既有取流/代理逻辑，不动主播放链路）。
+
+    - 抖音（直播/视频）：必须走本地流代理 _proxied()
+    - 虎牙：签名直链有时效，起翻译前重新 resolve 一次
+    - streamlink 路线（B站/抖音/Twitch/YouTube 直播）：通过 streamlink --json 取直链与请求头
+    - 点播缓存 / yt-dlp：直接复用本地文件或音轨直链，并标记 realtime=True
+    """
+    info = dict(media_info) if media_info else get_last_media()
+    if not info:
+        raise RuntimeError("尚未获取到播放地址。")
+    tcfg = tcfg or _translate_cfg()
+    lower_q = bool(tcfg.get("lower_quality_audio"))
+    platform = info.get("platform") or ""
+    route = info.get("route") or ""
+    source_url = info.get("source_url") or ""
+    stream_url = info.get("stream_url") or ""
+    proxy = info.get("proxy")
+    quality = info.get("quality") or "best"
+    headers = dict(info.get("headers") or {})
+    is_vod_flag = bool(info.get("is_vod"))
+
+    if platform == "huya" and source_url and not is_vod_flag:
+        q_target = quality
+        if lower_q:
+            try:
+                quals, _ = huya.list_qualities(source_url)
+                valid = [q for q in quals if "hdr" not in (q.get("name") or "").lower()]
+                if valid:
+                    valid.sort(key=lambda q: q.get("bitrate") or 999999)
+                    q_target = valid[0]["name"]
+            except Exception:
+                pass
+        stream, _hi, _q = huya.resolve_url(source_url, q_target)
+        return {
+            "stream_url": stream["url"],
+            "proxy": None,
+            "headers": {"User-Agent": UA, "Referer": source_url},
+            "realtime": False,
+        }
+
+    if route == "douyin-proxy":
+        u = stream_url
+        if u and "127.0.0.1" not in u and "localhost" not in u:
+            u = _proxied(u)
+        return {
+            "stream_url": u,
+            "proxy": None,
+            "headers": {},
+            "realtime": True,
+        }
+
+    if route == "vod-cache-file":
+        return {
+            "stream_url": stream_url,
+            "proxy": None,
+            "headers": {},
+            "realtime": True,
+        }
+
+    if route == "streamlink-player" and source_url:
+        q_target = "worst" if lower_q else (quality or "best")
+        cmd = ([sys.executable, "-m", "streamlink", "--json"]
+               + _streamlink_common(proxy, source_url) + [source_url])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
+                              creationflags=NO_WINDOW)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[-300:]
+            raise RuntimeError(f"streamlink 取字幕流失败：{err}")
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or {}
+        if not streams:
+            raise RuntimeError("streamlink 未返回可用直播流。")
+        chosen = streams.get(q_target) or streams.get("best") or next(iter(streams.values()))
+        direct = chosen.get("url") or ""
+        if not direct:
+            raise RuntimeError("streamlink 流对象中缺少 url。")
+        s_headers = dict(chosen.get("headers") or {})
+        use_proxy = proxy if needs_proxy(source_url) else None
+        if platform == "douyin":
+            direct = _proxied(direct)
+            s_headers = {}
+            use_proxy = None
+        return {
+            "stream_url": direct,
+            "proxy": use_proxy,
+            "headers": s_headers,
+            "realtime": False,
+        }
+
+    if platform == "douyin" and stream_url and "127.0.0.1" not in stream_url:
+        stream_url = _proxied(stream_url)
+        proxy = None
+        headers = {}
+
+    return {
+        "stream_url": stream_url,
+        "proxy": proxy,
+        "headers": headers,
+        "realtime": is_vod_flag,
+    }
+
+
+def start_live_caption(on_caption=None, on_status=None, tcfg=None,
+                       wait_timeout=180.0, stop_flag=None):
+    """等待 _media_ready 就绪后启动 asr_engine 字幕流水线，返回 CaptionController 或 None。"""
+    if asr_engine is None:
+        msg = "未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）"
+        log(msg)
+        if on_status:
+            on_status(msg)
+        return None
+    if not FFMPEG:
+        msg = "未找到 ffmpeg，无法开启实时翻译（播放照常进行）"
+        log(msg)
+        if on_status:
+            on_status(msg)
+        return None
+
+    deadline = time.monotonic() + float(wait_timeout)
+    while not _media_ready.is_set():
+        if _play_done.is_set() or (stop_flag and stop_flag.is_set()):
+            return None
+        if time.monotonic() > deadline:
+            log("等待播放地址超时，未启动实时字幕。")
+            if on_status:
+                on_status("等待播放地址超时")
+            return None
+        _media_ready.wait(timeout=0.3)
+
+    if _play_done.is_set() or (stop_flag and stop_flag.is_set()):
+        return None
+
+    media = get_last_media()
+    if not media:
+        return None
+
+    tcfg = tcfg or _translate_cfg()
+
+    def _resolve():
+        return resolve_caption_source(media, tcfg)
+
+    return asr_engine.start_caption(
+        url=media.get("stream_url") or media.get("source_url") or "",
+        proxy=media.get("proxy"),
+        cfg=tcfg,
+        on_caption=on_caption,
+        on_status=on_status,
+        log_fn=log,
+        resolve_fn=_resolve,
+        realtime=bool(media.get("is_vod")),
+        headers=media.get("headers") or {},
+        ffmpeg_path=FFMPEG,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1551,6 +1832,8 @@ def cli_main():
     parser.add_argument("--vod-mode", choices=["cache", "pipe"],
                         help="点播播放方式：cache=先下载到本地（可拖进度条、可续播）；"
                              "pipe=边下边播（起播快、不能拖）")
+    parser.add_argument("--translate", action="store_true",
+                        help="开启实时英译中字幕（独立置顶字幕窗）")
     args = parser.parse_args()
 
     if getattr(args, "vod_mode", None):
@@ -1605,6 +1888,88 @@ def cli_main():
         sys.exit(1)
 
     # 播放由后台线程/子进程承载；命令行阻塞直到播放结束（用户关闭播放器），Ctrl+C 可中断。
+    if getattr(args, "translate", False):
+        if asr_engine is None:
+            log("未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）")
+        else:
+            tcfg = _translate_cfg()
+            cap_state = {"ctrl": None, "stop": threading.Event()}
+
+            def _cli_stop_caption():
+                cap_state["stop"].set()
+                ctrl = cap_state.get("ctrl")
+                cap_state["ctrl"] = None
+                if ctrl is not None:
+                    try:
+                        ctrl.stop()
+                    except Exception:
+                        pass
+
+            if caption_window is not None:
+                win = caption_window.CaptionWindow(
+                    parent=None,
+                    font_size=tcfg.get("font_size", 28),
+                    opacity=tcfg.get("opacity", 0.85),
+                    on_close=_cli_stop_caption,
+                )
+
+                def _on_cap(en, zh, meta):
+                    win.show(en, zh)
+                    log(f"[字幕#{meta['index']}] EN: {en}"
+                        + (f" | ZH: {zh}" if zh else "")
+                        + f" (ASR {meta['asr_ms']:.0f}ms, 翻译 {meta['trans_ms']:.0f}ms, 总 {meta['total_ms']:.0f}ms)")
+
+                def _boot():
+                    ctrl = start_live_caption(
+                        on_caption=_on_cap,
+                        on_status=win.set_status,
+                        tcfg=tcfg,
+                        stop_flag=cap_state["stop"],
+                    )
+                    if cap_state["stop"].is_set() and ctrl is not None:
+                        ctrl.stop()
+                    else:
+                        cap_state["ctrl"] = ctrl
+
+                threading.Thread(target=_boot, daemon=True).start()
+
+                def _poll_done():
+                    if _play_done.is_set() or cap_state["stop"].is_set():
+                        _cli_stop_caption()
+                        win.close()
+                        return
+                    win.win.after(300, _poll_done)
+
+                win.win.after(300, _poll_done)
+                try:
+                    win.mainloop()
+                except KeyboardInterrupt:
+                    log("用户中断，退出。")
+                finally:
+                    _cli_stop_caption()
+                    win.close()
+                # 若字幕窗先被关掉，继续等到主播放结束
+                try:
+                    while not _play_done.is_set():
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    log("用户中断，退出。")
+                return
+            else:
+                def _on_cap_cli(en, zh, meta):
+                    log(f"[字幕#{meta['index']}] EN: {en}" + (f" | ZH: {zh}" if zh else ""))
+
+                ctrl = start_live_caption(on_caption=_on_cap_cli, tcfg=tcfg, stop_flag=cap_state["stop"])
+                cap_state["ctrl"] = ctrl
+                try:
+                    while not _play_done.is_set():
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    log("用户中断，退出。")
+                finally:
+                    _cli_stop_caption()
+                return
+
     try:
         while not _play_done.is_set():
             time.sleep(0.5)
@@ -1734,13 +2099,21 @@ def run_gui():
     qual_list.pack(fill="x")
     quality_items = []  # [{"name","label"}]
 
-    # --- 播放 ---
+    # --- 播放与实时翻译 ---
     play_frame = ttk.Frame(root, padding=(12, 0))
     play_frame.pack(fill="x")
     play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=22)
     play_btn.pack(side="left", pady=(0, 8))
+    _tcfg_init = _translate_cfg()
+    translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
+    translate_chk = ttk.Checkbutton(play_frame, text="实时翻译（英→中）", variable=translate_var)
+    translate_chk.pack(side="left", padx=(10, 4), pady=(0, 8))
+    translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
+    translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    stop_cap_btn = ttk.Button(play_frame, text="停止字幕")
+    stop_cap_btn.pack(side="left", padx=(0, 6), pady=(0, 8))
     info_var = tk.StringVar(value="")
-    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=10)
+    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=6)
 
     # --- 收藏区 ---
     fav_frame = ttk.LabelFrame(root, text="收藏", padding=8)
@@ -1781,6 +2154,190 @@ def run_gui():
 
     # --- 状态 ---
     favorites = load_favorites()
+    caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
+
+    def _stop_caption(silent=False, sync=False):
+        caption_state["stop"].set()
+        ctrl = caption_state.get("ctrl")
+        win = caption_state.get("win")
+        caption_state["ctrl"] = None
+        caption_state["win"] = None
+        if ctrl is not None:
+            if sync:
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+            else:
+                threading.Thread(target=ctrl.stop, daemon=True).start()
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+        if not silent and (ctrl is not None or win is not None):
+            log("实时翻译字幕已停止。")
+
+    def _save_translate_toggle():
+        enabled = bool(translate_var.get())
+        tcfg = _translate_cfg()
+        tcfg["enabled"] = enabled
+        try:
+            _save_translate_cfg(tcfg)
+        except Exception as exc:
+            log(f"写 config.json 失败：{exc}")
+        if not enabled:
+            _stop_caption()
+        else:
+            log("已开启实时翻译（英→中）：直播延迟约 3~6 秒，抖音视频约 4~8 秒。")
+
+    def _open_translate_settings():
+        tcfg = _translate_cfg()
+        dlg = tk.Toplevel(root)
+        dlg.title("实时翻译设置（英→中）")
+        dlg.geometry("480x410")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        row = 0
+        def _add_row(label, widget_fn):
+            nonlocal row
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
+            w = widget_fn(frm)
+            w.grid(row=row, column=1, sticky="ew", pady=4)
+            row += 1
+            return w
+
+        frm.columnconfigure(1, weight=1)
+
+        model_var = tk.StringVar(value=str(tcfg.get("model") or "small.en"))
+        _add_row("ASR 模型：", lambda p: ttk.Combobox(
+            p, textvariable=model_var, state="readonly",
+            values=["tiny.en", "base.en", "small.en", "medium.en"]))
+
+        device_var = tk.StringVar(value=str(tcfg.get("device") or "auto"))
+        _add_row("计算设备：", lambda p: ttk.Combobox(
+            p, textvariable=device_var, state="readonly",
+            values=["auto", "cpu", "cuda"]))
+
+        backend_var = tk.StringVar(value=str(tcfg.get("translator") or "ollama"))
+        _add_row("翻译后端：", lambda p: ttk.Combobox(
+            p, textvariable=backend_var, state="readonly",
+            values=["ollama", "http", "argos", "none"]))
+
+        ollama_url_var = tk.StringVar(value=str(tcfg.get("ollama_url") or "http://127.0.0.1:11434"))
+        _add_row("Ollama 地址：", lambda p: ttk.Entry(p, textvariable=ollama_url_var))
+
+        ollama_model_var = tk.StringVar(value=str(tcfg.get("ollama_model") or "qwen2.5:7b-instruct"))
+        _add_row("Ollama 模型：", lambda p: ttk.Entry(p, textvariable=ollama_model_var))
+
+        api_base_var = tk.StringVar(value=str(tcfg.get("api_base") or ""))
+        _add_row("API Base：", lambda p: ttk.Entry(p, textvariable=api_base_var))
+
+        api_key_var = tk.StringVar(value=str(tcfg.get("api_key") or ""))
+        _add_row("API Key：", lambda p: ttk.Entry(p, textvariable=api_key_var, show="*"))
+
+        api_model_var = tk.StringVar(value=str(tcfg.get("api_model") or "gpt-4o-mini"))
+        _add_row("API 模型：", lambda p: ttk.Entry(p, textvariable=api_model_var))
+
+        font_var = tk.IntVar(value=int(tcfg.get("font_size") or 28))
+        _add_row("中文字号（px）：", lambda p: ttk.Spinbox(p, from_=14, to=64, textvariable=font_var))
+
+        opacity_var = tk.DoubleVar(value=float(tcfg.get("opacity") or 0.85))
+        _add_row("窗体透明度（0.3~1.0）：", lambda p: ttk.Entry(p, textvariable=opacity_var))
+
+        lower_q_var = tk.BooleanVar(value=bool(tcfg.get("lower_quality_audio", False)))
+        ttk.Checkbutton(frm, text="翻译时降档拉音频（高码率直播省带宽）",
+                        variable=lower_q_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 4))
+        row += 1
+
+        ttk.Label(frm, text="回退顺序：ollama → http(API) → argos(离线) → 仅英文字幕",
+                  foreground="#777", font=("Microsoft YaHei UI", 9)).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        row += 1
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=row, column=0, columnspan=2, sticky="e")
+
+        def _save():
+            try:
+                fpx = max(14, min(64, int(font_var.get())))
+            except Exception:
+                fpx = 28
+            try:
+                op = max(0.25, min(1.0, float(opacity_var.get())))
+            except Exception:
+                op = 0.85
+            new_cfg = _translate_cfg()
+            new_cfg.update({
+                "enabled": bool(translate_var.get()),
+                "model": model_var.get().strip() or "small.en",
+                "device": device_var.get().strip() or "auto",
+                "translator": backend_var.get().strip() or "ollama",
+                "ollama_url": ollama_url_var.get().strip() or "http://127.0.0.1:11434",
+                "ollama_model": ollama_model_var.get().strip() or "qwen2.5:7b-instruct",
+                "api_base": api_base_var.get().strip(),
+                "api_key": api_key_var.get().strip(),
+                "api_model": api_model_var.get().strip() or "gpt-4o-mini",
+                "font_size": fpx,
+                "opacity": round(op, 2),
+                "lower_quality_audio": bool(lower_q_var.get()),
+            })
+            try:
+                _save_translate_cfg(new_cfg)
+                log(f"翻译设置已保存：模型={new_cfg['model']}，设备={new_cfg['device']}，后端={new_cfg['translator']}")
+                if caption_state.get("win") is not None:
+                    caption_state["win"].set_font(fpx)
+                    caption_state["win"].set_opacity(op)
+            except Exception as exc:
+                messagebox.showerror("保存失败", str(exc))
+                return
+            dlg.destroy()
+
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="保存", command=_save).pack(side="right")
+
+    def _start_caption_for_gui():
+        _stop_caption(silent=True)
+        if asr_engine is None:
+            msg = "未安装 faster-whisper，请执行：pip install faster-whisper（播放照常）"
+            log(msg)
+            status_var.set(msg)
+            return
+        if caption_window is None:
+            log("字幕窗口模块不可用。")
+            return
+        tcfg = _translate_cfg()
+        stop_ev = threading.Event()
+        caption_state["stop"] = stop_ev
+        win = caption_window.CaptionWindow(
+            parent=root,
+            font_size=tcfg.get("font_size", 28),
+            opacity=tcfg.get("opacity", 0.85),
+            on_close=lambda: _stop_caption(silent=False),
+        )
+        caption_state["win"] = win
+
+        def _on_cap(en, zh, meta):
+            win.show(en, zh)
+
+        def _boot():
+            ctrl = start_live_caption(
+                on_caption=_on_cap,
+                on_status=win.set_status,
+                tcfg=tcfg,
+                stop_flag=stop_ev,
+            )
+            if stop_ev.is_set() and ctrl is not None:
+                ctrl.stop()
+            else:
+                caption_state["ctrl"] = ctrl
+
+        threading.Thread(target=_boot, daemon=True).start()
 
     def _selected_quality():
         sel = qual_list.curselection()
@@ -1980,11 +2537,16 @@ def run_gui():
                 proxy = DEFAULT_PROXY
 
         log(f"开始播放：{url}，画质={quality}，代理={'开' if proxy else '关'}")
+        want_translate = bool(translate_var.get())
+        _stop_caption(silent=True)
 
         def worker():
             try:
-                route = play(url, quality, proxy)
+                route = play(url, quality, proxy,
+                             on_done=lambda: root.after(0, lambda: _stop_caption(silent=True)))
                 log(f"已用播放路线：{route}")
+                if want_translate:
+                    root.after(0, _start_caption_for_gui)
             except huya.OfflineError as exc:
                 log(f"未开播：{exc}")
                 root.after(0, lambda: messagebox.showinfo("未开播", str(exc)))
@@ -2063,6 +2625,9 @@ def run_gui():
     # 绑定
     fetch_btn.config(command=_do_fetch)
     play_btn.config(command=_do_play)
+    translate_chk.config(command=_save_translate_toggle)
+    translate_cfg_btn.config(command=_open_translate_settings)
+    stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
     cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
     pick_ck_btn.config(command=_pick_cookie_file)
     check_login_btn.config(command=_check_login)
@@ -2073,6 +2638,12 @@ def run_gui():
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
     url_entry.bind("<Return>", lambda e: _do_fetch())
+
+    def _on_main_close():
+        _stop_caption(silent=True, sync=True)
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_main_close)
 
     _refresh_fav_list()
     log(f"工具启动。PotPlayer={'OK' if POTPLAYER else '缺失'}，ffmpeg={'OK' if FFMPEG else '缺失'}。")
