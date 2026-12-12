@@ -92,6 +92,13 @@ scrubbing and speed control all behave normally.
 - Close the player normally (the × button). Killing the process means PotPlayer never writes the position back.
 - Delete `cache\` whenever you want the disk space back.
 
+## Real-time EN→ZH captions & zero-code Ollama setup
+
+- Check **实时翻译（英→中）** in the GUI or pass `--translate` on the CLI to open a topmost borderless bilingual overlay window (works across live streams and videos).
+- Translation uses a **4-tier automatic fallback**: `ollama` (local) → `http` (OpenAI-compatible API) → `argos` (offline CPU fallback) → `none` (English-only).
+- **Zero-code Ollama integration**: Ollama is not required out of the box (offline `argos` works automatically). If you install Ollama later and pull a model (e.g. `ollama pull qwen2.5:7b-instruct`), **no code changes are needed** — simply enter your `ollama_url` (default `http://127.0.0.1:11434`) in **翻译设置…** and click **测试后端** to verify automatic detection.
+- **Stability guards (0.5.1+)**: 45-second watchdogs for quality fetching and stalled VOD downloads, 20-second translator init cap with local `cache/argos_ready.json` readiness cache, and single-instance old-process detection on GUI startup.
+
 ## Privacy
 
 - `cookies.txt` is a login credential; it stays on your machine and is git-ignored.

@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.5.1] — 2026-12-12
+
+### 修复
+- **翻译器初始化挂起修复（P0）**：`Translator` 新增 **20 秒初始化总超时**（超时自动降级至下一级/仅英文并写日志）、初始化过程实时推送 `on_status` 进度文案；引入 `cache/argos_ready.json` 本地就绪缓存并改用 `ctranslate2 + sentencepiece` 零联网直载已装模型，冷/热初始化耗时从 `8.92s`（未装包时 >2 分钟）降至 **`0.85~1.05s`**，同时避免拉起 `torch/stanza/spacy` 省下数百 MB 内存。
+- **`CaptionController.stop()` / `AudioTap.stop()` 硬超时兜底**：`stop()` 全程受全局时间预算约束，先终止 `ffmpeg` 解锁读线程再按剩余预算回收工作线程，实测停机耗时 **`16.0 ms`**，杜绝关闭拖死或僵尸子进程。
+- **streamlink 非零退出码可见提示**：`_play_streamlink` 统一捕获 `stdout/stderr` 尾部并在非零退出时经 `on_error` 弹出 GUI 警告，不再静默失败。
+
+### 新增
+- **45 秒双看门狗**：新增 `list_qualities_with_timeout(..., timeout=45.0)` 防止取画质无限转圈；`_download_vod()` 新增 45 秒无进度输出看门狗，卡死自动中止并回退/提示。
+- **单实例与旧进程守卫**：GUI 启动时通过 `cache/livepot_gui.pid` 与 `Win32_Process` 检测残留旧窗口（如旧版 `pythonw.exe`），弹窗询问是否一键关闭旧进程并继续启动当前版本。
+- **「翻译设置…」后端自检 UI**：新增「当前生效后端：…」实时状态行与「测试后端」按钮（一键试译并展示耗时与译文），并明确零改码接入 Ollama 说明。
+
 ## [0.5.0] — 2026-12-12
 
 ### 新增

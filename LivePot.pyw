@@ -14,6 +14,7 @@
 所有数据（配置 / 收藏 / 日志 / cookie）都在本目录，不写入系统其它位置。
 """
 import argparse
+import atexit
 import hashlib
 import http.server
 import json
@@ -60,7 +61,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -812,10 +813,10 @@ def list_qualities(url, proxy=None):
     cmd = [sys.executable, "-m", "streamlink", "--json"] + _streamlink_common(proxy, url) + [url]
     log(f"streamlink 取画质：{' '.join(cmd[:4])} …")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90,
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
                               creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
-        raise RuntimeError("获取画质超时（90 秒）。可能是该直播间未开播，"
+        raise RuntimeError("获取画质超时（45 秒）。可能是该直播间未开播，"
                            "或网络到平台的连接不稳定。")
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -847,6 +848,31 @@ def list_qualities(url, proxy=None):
             "author": (data.get("metadata") or {}).get("author", ""),
             "title": (data.get("metadata") or {}).get("title", "")}
     return items, meta
+
+
+def list_qualities_with_timeout(url, proxy=None, timeout=45.0):
+    """带外层看门狗的取画质封装（默认 45 秒），防止抖音/虎牙/yt-dlp/streamlink 无限转圈。"""
+    box = {"res": None, "err": None}
+    done = threading.Event()
+
+    def _run():
+        try:
+            box["res"] = list_qualities(url, proxy)
+        except Exception as exc:
+            box["err"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_run, name="LivePot-Fetch-Watchdog", daemon=True)
+    t.start()
+    if not done.wait(timeout=float(timeout)):
+        raise TimeoutError(
+            f"获取画质超时（{int(timeout)} 秒）。可能是直播间未开播、网络波动或页面加载卡住，"
+            "建议重试、切换代理状态或换一条线路。"
+        )
+    if box["err"] is not None:
+        raise box["err"]
+    return box["res"]
 
 
 # ---------------------------------------------------------------------------
@@ -931,7 +957,7 @@ def _play_huya(url, quality_name, proxy, on_done=None):
     return "huya-ffmpeg-pipe"
 
 
-def _play_streamlink(url, quality_name, proxy, on_done=None):
+def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None):
     cmd = [sys.executable, "-m", "streamlink", url, quality_name,
            "--player", POTPLAYER,
            "--stream-segment-threads", "4", "--ringbuffer-size", "32M",
@@ -940,7 +966,9 @@ def _play_streamlink(url, quality_name, proxy, on_done=None):
     if proxy:
         log(f"走代理 {proxy}。")
     log(f"streamlink 启动：{' '.join(cmd[0:4])} {quality_name} …")
-    proc = subprocess.Popen(cmd, creationflags=NO_WINDOW)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=NO_WINDOW)
     _set_last_media(
         stream_url="",
         proxy=proxy,
@@ -951,10 +979,34 @@ def _play_streamlink(url, quality_name, proxy, on_done=None):
         source_url=url,
     )
     log(f"streamlink pid={proc.pid}，播放期间保持存活。")
+    err_tail = []
+
+    def _drain_out():
+        try:
+            for line in proc.stdout:
+                s = line.strip()
+                if s:
+                    err_tail.append(s)
+                    del err_tail[:-12]
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain_out, daemon=True).start()
+
     # 后台监控退出
     def _watch():
         proc.wait()
-        log(f"streamlink 退出（code={proc.returncode}）。")
+        rc = proc.returncode
+        log(f"streamlink 退出（code={rc}）。")
+        if rc not in (0, None):
+            detail = "\n".join(err_tail[-5:])
+            if detail:
+                log(f"streamlink 错误输出：{detail[-400:]}")
+            if on_error:
+                msg = f"streamlink 异常退出（exit code={rc}）。"
+                if detail:
+                    msg += f"\n\n{detail[-400:]}"
+                on_error(msg)
         if on_done:
             on_done()
         _play_done.set()
@@ -1163,8 +1215,8 @@ def _fmt_ms(ms):
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
-def _download_vod(url, quality_name, proxy=None, dest=None):
-    """用 yt-dlp 合并下载到本地缓存文件，返回 Path。"""
+def _download_vod(url, quality_name, proxy=None, dest=None, stall_timeout=45.0):
+    """用 yt-dlp 合并下载到本地缓存文件，返回 Path（内置 45 秒无输出看门狗）。"""
     dest = dest or _cache_file(url, quality_name or "best")
     height = None
     m = re.match(r"(\d+)[pP]", quality_name or "")
@@ -1187,25 +1239,54 @@ def _download_vod(url, quality_name, proxy=None, dest=None):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace",
                             creationflags=NO_WINDOW)
+    last_out = [time.monotonic()]
+    stalled = [False]
+    done_ev = threading.Event()
+
+    def _watchdog():
+        lim = max(5.0, float(stall_timeout))
+        while not done_ev.wait(timeout=1.0):
+            if proc.poll() is not None:
+                return
+            if time.monotonic() - last_out[0] >= lim:
+                stalled[0] = True
+                log(f"点播下载超过 {int(lim)} 秒无进度输出，看门狗已自动中止。")
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
+
+    threading.Thread(target=_watchdog, name="LivePot-VOD-Watchdog", daemon=True).start()
     last = -10.0
     tail = []
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line.startswith("PICKED:"):
-            log(f"实际选流：{line[7:].strip()}")
-            continue
-        if line.startswith("[download]"):
-            m = re.search(r"(\d+(?:\.\d+)?)%", line)
-            if m:
-                pct = float(m.group(1))
-                if pct - last >= 10:
-                    last = pct
-                    log(f"下载中 {pct:.0f}%")
-            continue
-        if line:
-            tail.append(line)
-            del tail[:-40]
-    rc = proc.wait()
+    try:
+        for line in proc.stdout:
+            last_out[0] = time.monotonic()
+            line = line.rstrip()
+            if line.startswith("PICKED:"):
+                log(f"实际选流：{line[7:].strip()}")
+                continue
+            if line.startswith("[download]"):
+                m = re.search(r"(\d+(?:\.\d+)?)%", line)
+                if m:
+                    pct = float(m.group(1))
+                    if pct - last >= 10:
+                        last = pct
+                        log(f"下载中 {pct:.0f}%")
+                continue
+            if line:
+                tail.append(line)
+                del tail[:-40]
+        rc = proc.wait()
+    finally:
+        done_ev.set()
+    if stalled[0]:
+        raise TimeoutError(f"点播下载超过 {int(stall_timeout)} 秒无输出，已中止（可重试或改用边下边播）。")
     if rc != 0 or not dest.exists() or dest.stat().st_size < 1024:
         err = "\n".join(tail)[-600:]
         hint = _cookie_error_hint(err)
@@ -1218,7 +1299,7 @@ def _download_vod(url, quality_name, proxy=None, dest=None):
     return dest
 
 
-def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
+def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None):
     """点播缓存模式：先落盘，再用 PotPlayer 打开文件（可拖可续播）。"""
 
     def _run():
@@ -1227,6 +1308,8 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
         except Exception as exc:
             log(f"缓存模式失败：{exc}")
             if force:
+                if on_error:
+                    on_error(f"点播缓存失败：{exc}")
                 if on_done:
                     on_done()
                 _play_done.set()
@@ -1236,6 +1319,8 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False):
                 _play_ytdlp(url, proxy, on_done, quality_name)
             except Exception as exc2:
                 log(f"管道播放也失败：{exc2}")
+                if on_error:
+                    on_error(f"点播缓存与管道播放均失败：\n缓存：{exc}\n管道：{exc2}")
                 if on_done:
                     on_done()
                 _play_done.set()
@@ -1333,7 +1418,7 @@ def _download_douyin(play_url, dest, duration_ms=0):
     return dest
 
 
-def _play_douyin(url, quality_name, proxy=None, on_done=None):
+def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
     """抖音视频：浏览器抓直链 → 本地流代理 → PotPlayer（可拖进度条、不用等下载）。"""
 
     def _run():
@@ -1343,6 +1428,8 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None):
                 f"｜选中 {label}")
         except Exception as exc:
             log(f"抖音解析失败：{exc}")
+            if on_error:
+                on_error(f"抖音视频解析失败：{exc}")
             if on_done:
                 on_done()
             _play_done.set()
@@ -1478,7 +1565,7 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     return "ytdlp-direct"
 
 
-def play(url, quality_name, proxy=None, on_done=None):
+def play(url, quality_name, proxy=None, on_done=None, on_error=None):
     """按优先级尝试播放，返回最终使用的路线字符串。失败抛异常。"""
     if not POTPLAYER:
         raise RuntimeError("未找到 PotPlayer，请确认安装路径或写入 config.json。")
@@ -1494,17 +1581,17 @@ def play(url, quality_name, proxy=None, on_done=None):
     if is_vod(url):
         if platform == "douyin" and douyin_mod is not None:
             try:
-                return _play_douyin(url, quality_name, proxy, on_done)
+                return _play_douyin(url, quality_name, proxy, on_done, on_error=on_error)
             except Exception as exc:
                 log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         mode = str(_load_config().get("vod_mode") or "cache").lower()
         if mode == "cache":
-            return _play_vod_cache(url, quality_name, proxy, on_done)
+            return _play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error)
         try:
             return _play_ytdlp(url, proxy, on_done, quality_name)
         except Exception as exc:
             log(f"yt-dlp 直链失败：{exc}，改用 streamlink 重试。")
-            return _play_streamlink(url, quality_name, proxy, on_done)
+            return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
 
     if platform == "huya":
         try:
@@ -1514,13 +1601,13 @@ def play(url, quality_name, proxy=None, on_done=None):
         except Exception as exc:
             log(f"虎牙旧方案失败：{exc}，改用 streamlink 重试。")
             try:
-                return _play_streamlink(url, quality_name, proxy, on_done)
+                return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
             except Exception as exc2:
                 log(f"streamlink 失败：{exc2}，改用 yt-dlp 兜底。")
                 return _play_ytdlp(url, proxy, on_done, quality_name)
     else:
         try:
-            return _play_streamlink(url, quality_name, proxy, on_done)
+            return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
         except Exception as exc:
             log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
             return _play_ytdlp(url, proxy, on_done, quality_name)
@@ -2028,6 +2115,144 @@ def first_run_setup():
             pass
 
 
+# ---------------------------------------------------------------------------
+# 单实例 / 旧进程检测（消灭旧 pythonw.exe 窗口残留陷阱）
+# ---------------------------------------------------------------------------
+
+_GUI_PID_FILE = CACHE_DIR / "livepot_gui.pid"
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _find_other_gui_instances():
+    """查找已运行的其他 LivePot GUI 进程，返回 [{"pid", "version", "cmd"}]。"""
+    found = {}
+    my_pid = os.getpid()
+    # 1) 读 PID 锁文件
+    if _GUI_PID_FILE.exists():
+        try:
+            info = json.loads(_GUI_PID_FILE.read_text(encoding="utf-8"))
+            pid = int(info.get("pid") or 0)
+            if pid and pid != my_pid and _pid_alive(pid):
+                found[pid] = {
+                    "pid": pid,
+                    "version": str(info.get("version") or "未知版本"),
+                    "cmd": str(info.get("cmd") or "LivePot.pyw"),
+                }
+        except Exception:
+            pass
+    # 2) Windows 兜底扫描：找旧版未写 pid 文件的 pythonw.exe/python.exe GUI 进程
+    if os.name == "nt":
+        try:
+            ps = (
+                "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" "
+                "| Where-Object { $_.CommandLine -match 'LivePot\\.pyw|LiveToPotPlayer\\.pyw' "
+                "-and $_.CommandLine -notmatch '--url|--diagnose|--check-login|--help' } "
+                "| ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=6,
+                creationflags=NO_WINDOW,
+            )
+            for line in (proc.stdout or "").splitlines():
+                if "|" not in line:
+                    continue
+                p_str, cmdline = line.split("|", 1)
+                try:
+                    pid = int(p_str.strip())
+                except ValueError:
+                    continue
+                if pid == my_pid or pid in found:
+                    continue
+                found[pid] = {
+                    "pid": pid,
+                    "version": "旧版本或未知",
+                    "cmd": cmdline.strip()[:120],
+                }
+        except Exception:
+            pass
+    return list(found.values())
+
+
+def _terminate_pid(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=5, creationflags=NO_WINDOW,
+            )
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 15)
+        return True
+    except OSError:
+        return False
+
+
+def _write_gui_pid():
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _GUI_PID_FILE.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "version": VERSION,
+                "cmd": " ".join(sys.argv),
+                "ts": time.time(),
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _clear_gui_pid():
+    try:
+        if _GUI_PID_FILE.exists():
+            data = json.loads(_GUI_PID_FILE.read_text(encoding="utf-8"))
+            if int(data.get("pid") or 0) == os.getpid():
+                _GUI_PID_FILE.unlink()
+    except Exception:
+        pass
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -2036,6 +2261,27 @@ def run_gui():
     root.title(APP_TITLE)
     root.geometry("760x690")
     root.minsize(700, 640)
+
+    # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
+    others = _find_other_gui_instances()
+    if others:
+        desc = "\n".join(f"  - PID={o['pid']}（版本：{o['version']}）" for o in others[:5])
+        replace = messagebox.askyesno(
+            "检测到已有 LivePot 正在运行",
+            f"检测到以下 LivePot 窗口仍在运行：\n{desc}\n\n"
+            f"点击「是」将关闭旧进程并继续启动当前版本（v{VERSION}）；\n"
+            "点击「否」将退出本次启动，保留原有窗口。",
+            parent=root,
+        )
+        if not replace:
+            root.destroy()
+            return
+        for o in others:
+            _terminate_pid(o["pid"])
+            log(f"已关闭旧 LivePot 进程（PID={o['pid']}，版本={o['version']}）。")
+    _write_gui_pid()
+    atexit.register(_clear_gui_pid)
+
     first_run_setup()
 
     style = ttk.Style(root)
@@ -2195,7 +2441,7 @@ def run_gui():
         tcfg = _translate_cfg()
         dlg = tk.Toplevel(root)
         dlg.title("实时翻译设置（英→中）")
-        dlg.geometry("480x410")
+        dlg.geometry("510x495")
         dlg.resizable(False, False)
         dlg.transient(root)
         dlg.grab_set()
@@ -2255,15 +2501,25 @@ def run_gui():
                         variable=lower_q_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 4))
         row += 1
 
-        ttk.Label(frm, text="回退顺序：ollama → http(API) → argos(离线) → 仅英文字幕",
-                  foreground="#777", font=("Microsoft YaHei UI", 9)).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        # 当前生效后端状态行 + 「测试后端」按钮
+        status_row = ttk.Frame(frm)
+        status_row.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 4))
+        active_backend_var = tk.StringVar(value="当前生效后端：检测中…")
+        ttk.Label(status_row, textvariable=active_backend_var, foreground="#1E6FD9",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", fill="x", expand=True)
+        test_btn = ttk.Button(status_row, text="测试后端")
+        test_btn.pack(side="right")
         row += 1
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=row, column=0, columnspan=2, sticky="e")
+        ttk.Label(
+            frm,
+            text="回退顺序：ollama → http(API) → argos(离线) → 仅英文字幕\n"
+                 "零改码接入 Ollama：装好 Ollama 并拉取模型后，填好上方地址点「测试后端」即可自动命中。",
+            foreground="#777", font=("Microsoft YaHei UI", 9),
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        row += 1
 
-        def _save():
+        def _collect_cfg():
             try:
                 fpx = max(14, min(64, int(font_var.get())))
             except Exception:
@@ -2272,8 +2528,8 @@ def run_gui():
                 op = max(0.25, min(1.0, float(opacity_var.get())))
             except Exception:
                 op = 0.85
-            new_cfg = _translate_cfg()
-            new_cfg.update({
+            out = _translate_cfg()
+            out.update({
                 "enabled": bool(translate_var.get()),
                 "model": model_var.get().strip() or "small.en",
                 "device": device_var.get().strip() or "auto",
@@ -2287,12 +2543,51 @@ def run_gui():
                 "opacity": round(op, 2),
                 "lower_quality_audio": bool(lower_q_var.get()),
             })
+            return out
+
+        def _run_backend_test(show_popup=True):
+            if asr_engine is None:
+                active_backend_var.set("当前生效后端：未安装 faster-whisper/asr_engine")
+                if show_popup:
+                    messagebox.showwarning("测试后端", "未检测到 asr_engine 依赖。", parent=dlg)
+                return
+            probe_cfg = _collect_cfg()
+            test_btn.config(state="disabled")
+            active_backend_var.set("当前生效后端：正在检测…")
+
+            def _worker():
+                res = asr_engine.test_translator_backend(probe_cfg, timeout=15.0)
+                def _done():
+                    if not dlg.winfo_exists():
+                        return
+                    test_btn.config(state="normal")
+                    b = res.get("backend", "none")
+                    det = res.get("detail") or ""
+                    active_backend_var.set(f"当前生效后端：{b}" + (f"（{det}）" if det else ""))
+                    log(f"翻译后端检测：{res.get('msg')}")
+                    if show_popup:
+                        if res.get("ok"):
+                            messagebox.showinfo("翻译后端测试成功", res.get("msg"), parent=dlg)
+                        else:
+                            messagebox.showwarning("翻译后端测试结果", res.get("msg"), parent=dlg)
+                root.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        test_btn.config(command=lambda: _run_backend_test(show_popup=True))
+        dlg.after(100, lambda: _run_backend_test(show_popup=False))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=row, column=0, columnspan=2, sticky="e")
+
+        def _save():
+            new_cfg = _collect_cfg()
             try:
                 _save_translate_cfg(new_cfg)
                 log(f"翻译设置已保存：模型={new_cfg['model']}，设备={new_cfg['device']}，后端={new_cfg['translator']}")
                 if caption_state.get("win") is not None:
-                    caption_state["win"].set_font(fpx)
-                    caption_state["win"].set_opacity(op)
+                    caption_state["win"].set_font(new_cfg["font_size"])
+                    caption_state["win"].set_opacity(new_cfg["opacity"])
             except Exception as exc:
                 messagebox.showerror("保存失败", str(exc))
                 return
@@ -2494,7 +2789,7 @@ def run_gui():
 
         def worker():
             try:
-                items, meta = list_qualities(url, proxy)
+                items, meta = list_qualities_with_timeout(url, proxy, timeout=45.0)
                 root.after(0, lambda: _on_qualities(items, meta))
             except Exception as exc:
                 root.after(0, lambda: _on_fetch_error(str(exc)))
@@ -2542,8 +2837,11 @@ def run_gui():
 
         def worker():
             try:
-                route = play(url, quality, proxy,
-                             on_done=lambda: root.after(0, lambda: _stop_caption(silent=True)))
+                route = play(
+                    url, quality, proxy,
+                    on_done=lambda: root.after(0, lambda: _stop_caption(silent=True)),
+                    on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
+                )
                 log(f"已用播放路线：{route}")
                 if want_translate:
                     root.after(0, _start_caption_for_gui)
@@ -2641,6 +2939,7 @@ def run_gui():
 
     def _on_main_close():
         _stop_caption(silent=True, sync=True)
+        _clear_gui_pid()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", _on_main_close)

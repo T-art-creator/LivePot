@@ -5,6 +5,8 @@ config.json
 favorites.json
 env.json
 run.log
+history.json
+cache/
 *_diag.md
 _login_qr.png
 _login_status.txt

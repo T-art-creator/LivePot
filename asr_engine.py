@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-"""LivePot 实时语音识别与英译中引擎（Phase 1）。
+"""LivePot 实时语音识别与英译中引擎（Phase 1 · 0.5.1 稳定性加固）。
 
 架构：
   AudioTap (ffmpeg 独立第二路拉流 -> 16kHz mono s16le PCM)
       -> Segmenter (能量 VAD：静音 400ms 断句 / 最短 0.6s / 最长 12s 强制切)
       -> Transcriber (faster-whisper, language="en", 默认 small.en, CUDA 不可用自动回退 CPU int8)
-      -> Translator (四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> 仅英文)
+      -> Translator (四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> 仅英文；20s 总超时 + 本地就绪缓存)
       -> on_caption(en, zh, meta)
 
 设计约束：
-- 绝不阻断主播放链路：任何依赖缺失、拉流失败、翻译异常只写日志/状态提示并安全降级。
+- 绝不阻断主播放链路：任何依赖缺失、拉流失败、翻译初始化超时或异常只写日志/状态提示并安全降级。
 - 绕开系统代理：访问 127.0.0.1（本地流代理 / Ollama）时强制禁用环境代理，防止 Clash TUN 环路卡死。
-- 严格资源回收：stop() 时必须终止 ffmpeg 子进程并回收所有工作线程，不留僵尸进程。
+- 严格资源回收：AudioTap.stop() 与 CaptionController.stop() 全程带总超时兜底，不留僵尸进程。
 """
 import collections
 import json
@@ -19,17 +19,23 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+from pathlib import Path
 
 import numpy as np
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CACHE_DIR = BASE_DIR / "cache"
 
 DEFAULT_TRANSLATE_CFG = {
     "enabled": False,
@@ -121,6 +127,19 @@ def _clean_en_text(text):
     return t
 
 
+def _clean_zh_text(raw, en_text=""):
+    cleaned = re.sub(r"[\ue000-\uf8ff\ufffd]+", "", raw or "")
+    cleaned = cleaned.replace("\u2581", " ")
+    # 抑制 NMT 解码偶发的重复循环（同一 1~4 字片段连续重复 4 次以上）
+    cleaned = re.sub(r"(.{1,4}?)\1{3,}", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if en_text:
+        max_len = max(60, int(len(en_text) * 2.5))
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip() + "…"
+    return cleaned
+
+
 # ---------------------------------------------------------------------------
 # 1. AudioTap：独立第二路 ffmpeg 拉音频 PCM (16kHz mono s16le)
 # ---------------------------------------------------------------------------
@@ -197,17 +216,30 @@ class AudioTap:
         except Exception:
             return b""
 
-    def read_stderr_tail(self, limit=400):
+    def read_stderr_tail(self, limit=400, timeout=0.8):
+        """非阻塞上限读 stderr 尾部，避免异常子进程未关管道导致卡死。"""
         proc = self.proc
         if proc is None or proc.stderr is None:
             return ""
-        try:
-            data = proc.stderr.read()
-            if isinstance(data, bytes):
-                return data.decode("utf-8", errors="replace").strip()[-limit:]
-            return str(data).strip()[-limit:]
-        except Exception:
+        # 仅在进程已退出时直接读，否则跳过避免阻塞
+        if proc.poll() is None:
             return ""
+        out = [""]
+
+        def _read():
+            try:
+                data = proc.stderr.read()
+                if isinstance(data, bytes):
+                    out[0] = data.decode("utf-8", errors="replace").strip()[-limit:]
+                else:
+                    out[0] = str(data).strip()[-limit:]
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        return out[0]
 
     @property
     def pid(self):
@@ -217,27 +249,32 @@ class AudioTap:
     def returncode(self):
         return self.proc.poll() if self.proc else None
 
-    def stop(self):
+    def stop(self, timeout=3.0):
+        """带硬超时回收 ffmpeg 子进程，绝不无限等待。"""
         with self._lock:
             self._stopped = True
             proc = self.proc
             self.proc = None
         if proc is None:
             return
+        deadline = time.monotonic() + max(0.5, float(timeout))
         try:
             if proc.poll() is None:
                 proc.terminate()
+                wait1 = max(0.2, min(1.5, deadline - time.monotonic()))
                 try:
-                    proc.wait(timeout=3)
+                    proc.wait(timeout=wait1)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    wait2 = max(0.2, deadline - time.monotonic())
                     try:
-                        proc.wait(timeout=2)
-                    except Exception:
+                        proc.wait(timeout=wait2)
+                    except subprocess.TimeoutExpired:
                         pass
         except Exception:
             try:
-                proc.kill()
+                if proc.poll() is None:
+                    proc.kill()
             except Exception:
                 pass
         for stream in (proc.stdout, proc.stderr):
@@ -310,7 +347,6 @@ class Segmenter:
                     self._frames.append(f32)
                     self._preroll.clear()
                 else:
-                    # 缓慢追踪静音底噪
                     self._noise_floor = 0.92 * self._noise_floor + 0.08 * min(rms, 0.03)
                     self._preroll.append(f32)
             else:
@@ -331,7 +367,6 @@ class Segmenter:
                     self._silence_count = 0
                 # 条件 2：静音达到 400ms
                 elif self._silence_count >= self.silence_frames_limit:
-                    # 去掉尾端多余静音，保留 2 帧自然尾音
                     trim = max(0, self._silence_count - 2)
                     kept = self._frames[:-trim] if trim > 0 else self._frames
                     if len(kept) >= self.min_frames:
@@ -462,18 +497,61 @@ class Transcriber:
 
 # ---------------------------------------------------------------------------
 # 4. Translator：四级回退（ollama -> http -> argos -> 仅英文）
+#    0.5.1 加固：总超时 20s + on_status 进度提示 + cache/argos_ready.json 零联网直载
 # ---------------------------------------------------------------------------
+
+class _DirectArgosEngine:
+    """直接用 ctranslate2 + sentencepiece 跑已安装的 argos en->zh 模型（~0.35s 冷启动，不拉起 torch/stanza）。"""
+
+    def __init__(self, model_dir, sp_model_path):
+        import ctranslate2
+        import sentencepiece as spm
+
+        self.model_dir = str(model_dir)
+        self.sp_model_path = str(sp_model_path)
+        self._sp = spm.SentencePieceProcessor(model_file=self.sp_model_path)
+        self._ct2 = ctranslate2.Translator(self.model_dir, device="cpu", compute_type="int8")
+
+    def translate(self, text):
+        parts = [
+            p.strip()
+            for p in re.split(r"(?<=[.!?])\s+", (text or "").strip())
+            if p.strip()
+        ]
+        if not parts:
+            return ""
+        batch = [self._sp.encode(p, out_type=str) for p in parts]
+        results = self._ct2.translate_batch(
+            batch,
+            beam_size=2,
+            max_decoding_length=256,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=4,
+        )
+        out_parts = []
+        for res in results:
+            if res.hypotheses:
+                toks = res.hypotheses[0]
+                out_parts.append("".join(toks).replace("\u2581", " ").strip())
+        return " ".join(p for p in out_parts if p).strip()
+
 
 class Translator:
     """英→中翻译器，四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> none(仅英文)。"""
 
-    def __init__(self, cfg=None, log_fn=None, custom_fn=None):
+    def __init__(self, cfg=None, log_fn=None, status_fn=None, custom_fn=None,
+                 init_timeout=20.0, cache_dir=None):
         self.cfg = merge_translate_cfg(cfg)
         self.log = log_fn or (lambda msg: None)
+        self.status = status_fn or (lambda msg: None)
         self._custom_fn = custom_fn
+        self.init_timeout = max(2.0, float(init_timeout))
+        self.cache_dir = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
+        self.argos_ready_file = self.cache_dir / "argos_ready.json"
+
         self.backend = "none"
         self.backend_detail = ""
-        self._argos_translator = None
+        self._argos_engine = None
         self._initialized = False
         self._lock = threading.Lock()
 
@@ -482,12 +560,27 @@ class Translator:
             return _NO_PROXY_OPENER
         return urllib.request.build_opener()
 
-    def _probe_ollama(self):
+    def _fast_tcp_check(self, url, timeout=0.5):
+        """先做短超时 TCP 连通检测，避免 Windows loopback 拒连拖慢 2 秒以上。"""
+        try:
+            u = urllib.parse.urlparse(url)
+            host = u.hostname or "127.0.0.1"
+            port = u.port or (443 if u.scheme == "https" else 80)
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
+    def _probe_ollama(self, deadline=None):
         base = (self.cfg.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
         model = (self.cfg.get("ollama_model") or "qwen2.5:7b-instruct").strip()
+        self.status("正在检测本地 Ollama 服务…")
+        if _is_local_url(base) and not self._fast_tcp_check(base, timeout=0.45):
+            return False
+        rem = 1.8 if deadline is None else max(0.3, min(1.8, deadline - time.monotonic()))
         try:
             req = urllib.request.Request(f"{base}/api/tags", method="GET")
-            with self._opener_for(base).open(req, timeout=2.0) as resp:
+            with self._opener_for(base).open(req, timeout=rem) as resp:
                 if getattr(resp, "status", 200) != 200:
                     return False
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -504,7 +597,7 @@ class Translator:
         except Exception:
             return False
 
-    def _probe_http(self):
+    def _probe_http(self, deadline=None):
         base = (self.cfg.get("api_base") or "").strip()
         key = (self.cfg.get("api_key") or "").strip()
         if base and key:
@@ -513,148 +606,234 @@ class Translator:
             return True
         return False
 
-    def _probe_argos(self):
-        try:
-            import argostranslate.package as argos_pkg
-            import argostranslate.settings as argos_st
-            import argostranslate.translate as argos_tr
-        except Exception as exc:
-            self.log(f"argostranslate 不可用（{exc}），尝试下一级。")
-            return False
+    def _argos_packages_dirs(self):
+        dirs = [Path.home() / ".local" / "share" / "argos-translate" / "packages"]
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            dirs.append(Path(local_app) / "argos-translate" / "packages")
+        env_dir = os.environ.get("ARGOS_PACKAGES_DIR")
+        if env_dir:
+            dirs.insert(0, Path(env_dir))
+        return dirs
 
-        def _attach_offline_sentencizer(tr_obj):
-            class _SimpleEnSentencizer:
-                def split_sentences(self, text):
-                    parts = [
-                        p.strip()
-                        for p in re.split(r"(?<=[.!?])\s+", (text or "").strip())
-                        if p.strip()
-                    ]
-                    return parts or ([text.strip()] if (text or "").strip() else [])
-
-            sbd = _SimpleEnSentencizer()
-            for obj in (tr_obj, getattr(tr_obj, "underlying", None)):
-                if obj is not None and hasattr(obj, "sentencizer"):
-                    obj.sentencizer = sbd
-            return tr_obj
-
-        def _find_en_zh():
-            langs = argos_tr.get_installed_languages()
-            en = next((l for l in langs if l.code == "en"), None)
-            zh = next((l for l in langs if l.code in ("zh", "zt")), None)
-            if en and zh:
-                tr = en.get_translation(zh)
-                if tr is not None:
-                    return _attach_offline_sentencizer(tr)
+    def _read_argos_ready_cache(self):
+        if not self.argos_ready_file.exists():
             return None
+        try:
+            data = json.loads(self.argos_ready_file.read_text(encoding="utf-8"))
+            if not data.get("installed"):
+                return None
+            mdir = Path(data.get("model_dir") or "")
+            sp = Path(data.get("sp_model") or "")
+            if (mdir / "model.bin").is_file() and sp.is_file():
+                return mdir, sp
+        except Exception:
+            pass
+        return None
 
-        def _fetch_bytes(url, timeout=30):
+    def _write_argos_ready_cache(self, pkg_dir, model_dir, sp_model):
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "installed": True,
+                "package_dir": str(pkg_dir),
+                "model_dir": str(model_dir),
+                "sp_model": str(sp_model),
+                "ts": time.time(),
+            }
+            self.argos_ready_file.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _find_local_argos_model(self):
+        """优先读 cache/argos_ready.json，其次扫描本地 argos packages 目录（零联网）。"""
+        cached = self._read_argos_ready_cache()
+        if cached is not None:
+            return cached
+
+        for root in self._argos_packages_dirs():
+            if not root.is_dir():
+                continue
+            try:
+                children = sorted(root.iterdir(), reverse=True)
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir():
+                    continue
+                meta_p = child / "metadata.json"
+                mdir = child / "model"
+                sp = child / "sentencepiece.model"
+                if not ((mdir / "model.bin").is_file() and sp.is_file()):
+                    continue
+                is_en_zh = "en_zh" in child.name.lower()
+                if meta_p.is_file():
+                    try:
+                        m = json.loads(meta_p.read_text(encoding="utf-8"))
+                        is_en_zh = (m.get("from_code") == "en" and m.get("to_code") in ("zh", "zt"))
+                    except Exception:
+                        pass
+                if is_en_zh:
+                    self._write_argos_ready_cache(child, mdir, sp)
+                    return mdir, sp
+        return None
+
+    def _download_argos_en_zh(self, deadline):
+        """首次无本地包时受控下载并解压安装（严格受 deadline 约束，不递归）。"""
+        def _rem(cap):
+            if deadline is None:
+                return cap
+            left = deadline - time.monotonic()
+            if left <= 0.5:
+                raise TimeoutError("翻译模型初始化超时")
+            return min(cap, left)
+
+        def _fetch_bytes(url, cap):
             last_err = None
-            openers = [urllib.request.build_opener(), _NO_PROXY_OPENER]
-            for op in openers:
+            for op in (urllib.request.build_opener(), _NO_PROXY_OPENER):
+                t = _rem(cap)
                 try:
                     req = urllib.request.Request(url, headers={"User-Agent": UA})
-                    with op.open(req, timeout=timeout) as resp:
+                    with op.open(req, timeout=t) as resp:
                         return resp.read()
-                except Exception as e:
-                    last_err = e
+                except Exception as exc:
+                    last_err = exc
             raise last_err
 
+        self.status("正在准备离线翻译模型（首次约需 1 分钟）…")
+        self.log("argos 首次运行：正在下载离线英→中翻译包（约 70MB）…")
+        index_urls = [
+            "https://cdn.jsdelivr.net/gh/argosopentech/argospm-index@main/index.json",
+            "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json",
+        ]
+        raw_index = None
+        for iu in index_urls:
+            try:
+                raw_index = _fetch_bytes(iu, cap=8.0)
+                break
+            except Exception:
+                continue
+        if not raw_index:
+            raise RuntimeError("argos 索引拉取失败")
+        items = json.loads(raw_index.decode("utf-8", errors="replace"))
+        cands = [x for x in items if x.get("from_code") == "en" and x.get("to_code") == "zh"]
+        if not cands:
+            raise RuntimeError("argos 索引中未找到 en->zh 语言包")
+        links = cands[-1].get("links") or []
+        model_bytes = None
+        for link in links:
+            try:
+                model_bytes = _fetch_bytes(link, cap=max(5.0, _rem(15.0)))
+                break
+            except Exception:
+                continue
+        if not model_bytes:
+            raise RuntimeError("argos 语言包下载失败或超时")
+
+        pkg_root = self._argos_packages_dirs()[0]
+        pkg_root.mkdir(parents=True, exist_ok=True)
+        tmp_path = Path(tempfile.gettempdir()) / f"livepot_argos_en_zh_{os.getpid()}.argosmodel"
         try:
-            tr = _find_en_zh()
-            if tr is None:
-                import tempfile
-                from pathlib import Path as _Path
-                self.log("argos 首次运行：正在下载离线英→中翻译包（约 50~100MB）…")
-                # 绕开 argostranslate 1.11.0 索引失败时无限递归的 bug，受控拉取索引
-                index_urls = [
-                    "https://cdn.jsdelivr.net/gh/argosopentech/argospm-index@main/index.json",
-                    str(getattr(argos_st, "remote_package_index", "")),
-                ]
-                raw_index = None
-                for iu in index_urls:
-                    if not iu:
-                        continue
-                    try:
-                        raw_index = _fetch_bytes(iu, timeout=15)
-                        break
-                    except Exception:
-                        continue
-                if not raw_index:
-                    self.log("argos 索引拉取失败，降级为仅英文字幕。")
-                    return False
-                items = json.loads(raw_index.decode("utf-8", errors="replace"))
-                cands = [x for x in items if x.get("from_code") == "en" and x.get("to_code") == "zh"]
-                if not cands:
-                    self.log("argos 索引中未找到 en->zh 语言包，降级为仅英文字幕。")
-                    return False
-                links = cands[-1].get("links") or []
-                model_bytes = None
-                for link in links:
-                    try:
-                        model_bytes = _fetch_bytes(link, timeout=90)
-                        break
-                    except Exception:
-                        continue
-                if not model_bytes:
-                    self.log("argos 语言包下载失败，降级为仅英文字幕。")
-                    return False
-                tmp_path = _Path(tempfile.gettempdir()) / f"livepot_argos_en_zh_{os.getpid()}.argosmodel"
-                try:
-                    tmp_path.write_bytes(model_bytes)
-                    argos_pkg.install_from_path(tmp_path)
-                finally:
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-                tr = _find_en_zh()
-            if tr is None:
+            tmp_path.write_bytes(model_bytes)
+            with zipfile.ZipFile(tmp_path, "r") as zf:
+                zf.extractall(pkg_root)
+        finally:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        return self._find_local_argos_model()
+
+    def _probe_argos(self, deadline=None):
+        self.status("正在加载离线翻译模型（argos）…")
+        try:
+            import ctranslate2  # noqa: F401
+            import sentencepiece  # noqa: F401
+        except Exception as exc:
+            self.log(f"argos 所需依赖（ctranslate2/sentencepiece）不可用（{exc}），尝试下一级。")
+            return False
+
+        try:
+            found = self._find_local_argos_model()
+            if found is None:
+                found = self._download_argos_en_zh(deadline)
+            if found is None:
                 return False
-            self._argos_translator = tr
+            mdir, sp = found
+            self._argos_engine = _DirectArgosEngine(mdir, sp)
             self.backend = "argos"
-            self.backend_detail = "argostranslate en->zh (offline)"
+            self.backend_detail = "argos en->zh (offline)"
             return True
         except Exception as exc:
             self.log(f"argos 离线翻译初始化失败（{exc}），降级为仅英文字幕。")
             return False
+
+    def _run_probe_sequence(self, deadline):
+        if self._custom_fn is not None:
+            self.backend = "custom"
+            self.backend_detail = "custom"
+            self.log("翻译后端：custom")
+            return
+
+        pref = (self.cfg.get("translator") or "ollama").strip().lower()
+        if pref in ("none", "off", "en"):
+            self.backend = "none"
+            self.backend_detail = "仅英文字幕"
+            self.log("翻译后端：none（仅英文字幕）")
+            return
+
+        order_map = {
+            "ollama": ("ollama", "http", "argos"),
+            "auto": ("ollama", "http", "argos"),
+            "http": ("http", "argos"),
+            "argos": ("argos",),
+        }
+        order = order_map.get(pref, ("ollama", "http", "argos"))
+        probes = {
+            "ollama": self._probe_ollama,
+            "http": self._probe_http,
+            "argos": self._probe_argos,
+        }
+        for name in order:
+            if time.monotonic() >= deadline:
+                self.log(f"警告：翻译器初始化超过 {self.init_timeout:.0f} 秒，跳过剩余后端。")
+                break
+            if probes[name](deadline=deadline):
+                self.log(f"翻译后端：{self.backend}（{self.backend_detail}）")
+                return
+
+        self.backend = "none"
+        self.backend_detail = "仅英文字幕"
+        self.log("翻译后端：none（仅英文字幕；可安装 Ollama、填写 API Key 或安装 argostranslate 开启中文翻译）")
 
     def init_backend(self):
         with self._lock:
             if self._initialized:
                 return self.backend
             self._initialized = True
-            if self._custom_fn is not None:
-                self.backend = "custom"
-                self.backend_detail = "custom"
-                self.log("翻译后端：custom")
-                return self.backend
+            done = threading.Event()
+            deadline = time.monotonic() + self.init_timeout
 
-            pref = (self.cfg.get("translator") or "ollama").strip().lower()
-            if pref in ("none", "off", "en"):
+            def _worker():
+                try:
+                    self._run_probe_sequence(deadline)
+                except Exception as exc:
+                    self.log(f"翻译后端初始化异常（{exc}），降级为仅英文字幕。")
+                    self.backend = "none"
+                    self.backend_detail = "仅英文字幕"
+                finally:
+                    done.set()
+
+            t = threading.Thread(target=_worker, name="LivePot-Translator-Init", daemon=True)
+            t.start()
+            if not done.wait(timeout=self.init_timeout):
                 self.backend = "none"
-                self.log("翻译后端：none（仅英文字幕）")
-                return self.backend
-
-            order_map = {
-                "ollama": ("ollama", "http", "argos"),
-                "auto": ("ollama", "http", "argos"),
-                "http": ("http", "argos"),
-                "argos": ("argos",),
-            }
-            order = order_map.get(pref, ("ollama", "http", "argos"))
-            probes = {
-                "ollama": self._probe_ollama,
-                "http": self._probe_http,
-                "argos": self._probe_argos,
-            }
-            for name in order:
-                if probes[name]():
-                    self.log(f"翻译后端：{self.backend}（{self.backend_detail}）")
-                    return self.backend
-
-            self.backend = "none"
-            self.log("翻译后端：none（仅英文字幕；可安装 Ollama、填写 API Key 或安装 argostranslate 开启中文翻译）")
+                self.backend_detail = f"初始化超时（>{self.init_timeout:.0f}s），已降级仅英文"
+                self.log(f"警告：翻译器初始化超时（>{self.init_timeout:.0f} 秒），自动降级为仅英文字幕。")
+                self.status("翻译初始化超时，当前仅显示英文字幕")
             return self.backend
 
     def _call_ollama(self, text):
@@ -719,19 +898,10 @@ class Translator:
         return ""
 
     def _call_argos(self, text):
-        if self._argos_translator is None:
+        if self._argos_engine is None:
             return ""
-        raw = self._argos_translator.translate(text) or ""
-        # 过滤 argos 偶发在残缺短语尾端输出的私用区/替代字符
-        cleaned = re.sub(r"[\ue000-\uf8ff\ufffd]+", "", raw)
-        # 抑制 NMT 解码偶发的重复循环（同一 1~4 字片段连续重复 4 次以上）
-        cleaned = re.sub(r"(.{1,4}?)\1{3,}", r"\1", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        # 极端膨胀保护（正常英译中字数通常不超过英文字符数的 2.5 倍）
-        max_len = max(60, int(len(text) * 2.5))
-        if len(cleaned) > max_len:
-            cleaned = cleaned[:max_len].rstrip() + "…"
-        return cleaned
+        raw = self._argos_engine.translate(text) or ""
+        return _clean_zh_text(raw, en_text=text)
 
     def translate(self, en_text):
         """翻译英文到中文，返回 (zh_text, trans_elapsed_sec)。失败回落空串（仅展示英文）。"""
@@ -756,6 +926,41 @@ class Translator:
             return "", time.monotonic() - t0
 
 
+def test_translator_backend(cfg=None, timeout=15.0, sample_en="Hello, live translation is ready."):
+    """一次性探测当前配置命中的翻译后端并实测一句翻译，供 GUI「测试后端」按钮调用。"""
+    logs = []
+    t0 = time.monotonic()
+    tr = Translator(
+        cfg=cfg,
+        log_fn=lambda m: logs.append(m),
+        init_timeout=timeout,
+    )
+    backend = tr.init_backend()
+    init_ms = (time.monotonic() - t0) * 1000.0
+    zh = ""
+    trans_ms = 0.0
+    if backend != "none":
+        zh, dt = tr.translate(sample_en)
+        trans_ms = dt * 1000.0
+    ok = (backend != "none" and bool(zh))
+    if ok:
+        msg = f"命中 {backend}（{tr.backend_detail}），初始化 {init_ms:.0f}ms，试译 {trans_ms:.0f}ms：「{zh}」"
+    elif backend == "none":
+        msg = f"当前降级为仅英文字幕（{tr.backend_detail or '未检测到 Ollama / API Key / argos 模型'}），耗时 {init_ms:.0f}ms"
+    else:
+        msg = f"命中 {backend} 但试译返回空串（请检查服务地址/Key/模型名），耗时 {init_ms:.0f}ms"
+    return {
+        "ok": ok,
+        "backend": backend,
+        "detail": tr.backend_detail,
+        "init_ms": round(init_ms, 1),
+        "trans_ms": round(trans_ms, 1),
+        "sample_zh": zh,
+        "msg": msg,
+        "logs": logs,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 5. CaptionController & start_caption：总控与生命周期管理
 # ---------------------------------------------------------------------------
@@ -765,7 +970,8 @@ class CaptionController:
 
     def __init__(self, url, proxy=None, cfg=None, on_caption=None, on_status=None,
                  log_fn=None, resolve_fn=None, realtime=False, headers=None,
-                 ffmpeg_path=None, translator_override=None, retry_delay=30.0):
+                 ffmpeg_path=None, translator_override=None, retry_delay=30.0,
+                 translator_init_timeout=20.0):
         self.url = url
         self.proxy = proxy
         self.cfg = merge_translate_cfg(cfg)
@@ -795,7 +1001,9 @@ class CaptionController:
         self.translator = Translator(
             cfg=self.cfg,
             log_fn=self.log,
+            status_fn=self.on_status,
             custom_fn=translator_override,
+            init_timeout=translator_init_timeout,
         )
         self._stats_lock = threading.Lock()
         self._stats = {
@@ -868,7 +1076,6 @@ class CaptionController:
             try:
                 self._seg_queue.put(item, timeout=0.5)
             except queue.Full:
-                # 队列满说明算力跟不上：丢弃最旧一条保实时性
                 try:
                     self._seg_queue.get_nowait()
                 except queue.Empty:
@@ -879,7 +1086,7 @@ class CaptionController:
                     pass
 
     def _reader_loop(self):
-        # 直播模式下等 ASR 与翻译器加载完成后再贴着直播前沿拉流，避免首句在队列积压 5~10 秒
+        # 直播模式下等 ASR 与翻译器加载完成后再贴着直播前沿拉流，避免首句在队列积压
         if not self.realtime:
             while not self._model_ready.is_set() and not self._stop_event.is_set():
                 self._model_ready.wait(timeout=0.2)
@@ -938,7 +1145,7 @@ class CaptionController:
                         self._enqueue_segments(tail)
                     err_tail = tap.read_stderr_tail()
                     rc = tap.returncode
-                    tap.stop()
+                    tap.stop(timeout=2.5)
                     with self._tap_lock:
                         if self._tap is tap:
                             self._tap = None
@@ -946,7 +1153,6 @@ class CaptionController:
                 if self._stop_event.is_set():
                     break
 
-                # 点播正常读到 EOF（且已拿到有效音频）则自然结束，不再重连
                 if realtime and got_bytes > 32000 and (rc in (0, None)):
                     self.log("点播音频流已播完，字幕等待最后一句完成。")
                     self.on_status("字幕已完成")
@@ -964,7 +1170,7 @@ class CaptionController:
                     break
         finally:
             try:
-                self._seg_queue.put(None, timeout=1.0)
+                self._seg_queue.put_nowait(None)
             except Exception:
                 pass
 
@@ -978,9 +1184,14 @@ class CaptionController:
             self.log(f"实时翻译启动失败：{exc}")
             self.on_status(str(exc))
             self._stop_event.set()
+            self._model_ready.set()
             with self._tap_lock:
                 if self._tap is not None:
-                    self._tap.stop()
+                    self._tap.stop(timeout=2.0)
+            return
+
+        if self._stop_event.is_set():
+            self._model_ready.set()
             return
 
         backend = self.translator.init_backend()
@@ -1041,13 +1252,16 @@ class CaptionController:
                     self._stats["errors"] += 1
                 self.log(f"字幕处理出错：{exc}")
 
-    def stop(self):
+    def stop(self, timeout=5.0):
+        """带全局总超时兜底的停机逻辑：先杀 ffmpeg 解锁读线程，再在预算内回收工作线程。"""
+        deadline = time.monotonic() + max(1.0, float(timeout))
         self._stop_event.set()
+        self._model_ready.set()
         with self._tap_lock:
             tap = self._tap
             self._tap = None
         if tap is not None:
-            tap.stop()
+            tap.stop(timeout=min(2.5, max(0.5, deadline - time.monotonic())))
         try:
             self._seg_queue.put_nowait(None)
         except queue.Full:
@@ -1057,15 +1271,17 @@ class CaptionController:
             except Exception:
                 pass
         cur = threading.current_thread()
-        for t in self._threads:
+        for t in list(self._threads):
             if t is not cur and t.is_alive():
-                t.join(timeout=4.0)
+                rem = max(0.1, deadline - time.monotonic())
+                t.join(timeout=rem)
         self._threads = []
 
 
 def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
                   log_fn=None, resolve_fn=None, realtime=False, headers=None,
-                  ffmpeg_path=None, translator_override=None, retry_delay=30.0):
+                  ffmpeg_path=None, translator_override=None, retry_delay=30.0,
+                  translator_init_timeout=20.0):
     """启动实时英译中字幕流水线，返回 CaptionController（调用 .stop() 回收全部资源）。"""
     ctrl = CaptionController(
         url=url,
@@ -1080,5 +1296,6 @@ def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
         ffmpeg_path=ffmpeg_path,
         translator_override=translator_override,
         retry_delay=retry_delay,
+        translator_init_timeout=translator_init_timeout,
     )
     return ctrl.start()
