@@ -50,7 +50,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -318,7 +318,8 @@ def is_vod(url):
     if "youtube.com" in host or "youtu.be" in host:
         return "/watch" in path or "/shorts/" in path or "youtu.be" in host
     if "douyin.com" in host:
-        return "/video/" in path or "/share/video/" in path
+        return ("/video/" in path or "/share/video/" in path
+                or "modal_id" in url)
     return False
 
 
@@ -697,6 +698,7 @@ def list_qualities(url, proxy=None):
     首个元素固定为 best（自动）。"""
     url = normalize_url(url)
     platform = detect_platform(url)
+    log(f"取画质：{url}")
     best = {"name": "best", "label": "自动（best）"}
     smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
 
@@ -1928,7 +1930,10 @@ def run_gui():
             return
         proxy = DEFAULT_PROXY if proxy_var.get() else None
         fetch_btn.config(state="disabled")
-        info_var.set("正在获取画质…")
+        if is_vod(url) and "douyin.com" in url:
+            info_var.set("正在获取画质…（首次要用浏览器打开页面，约 10~15 秒）")
+        else:
+            info_var.set("正在获取画质…")
 
         def worker():
             try:

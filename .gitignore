@@ -33,3 +33,12 @@ dist/
 *.swp
 Thumbs.db
 desktop.ini
+
+# 交接文档与临时脚本
+AGY-*.md
+_v041.*
+_appsec.py
+_dbg.py
+_probe.py
+_api_push.py
+_ver.py
