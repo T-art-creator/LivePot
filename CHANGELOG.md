@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] — 2026-12-27
+
+### 新增
+- **点播双语 `.srt` 精确时间轴导出（Phase 2）**：新增 `asr_engine.export_bilingual_srt()` 与 `SrtRecorder`，按 `faster-whisper` 原生时间戳产出 UTF-8-SIG（带 BOM）标准 `.srt`（支持 `bilingual` 双语 / `zh` 仅中文 / `en` 仅英文）；支持 GUI 一键「导出双语SRT」、点播缓存模式「自动生成同名双语 .srt」（PotPlayer 打开本地缓存文件自动加载，进度条拖动 100% 同步）、CLI `--srt-out PATH` 与 `--subtitle-mode`。
+- **三档翻译质量预设**：`fast`（极速低延迟 `tiny.en` / 300ms 断句 / 8s 强切）、`balanced`（均衡默认 `small.en` / 400ms / 12s）、`accurate`（高精度 `beam_size=3` / 500ms / 12s），支持 GUI 弹窗一键切换与 CLI `--translate-preset`。
+- **内置 + 自定义术语表（Glossary）**：内置 28 条电竞/直播/科技常用英译中词条（如 `deagle→沙鹰`、`no scope→盲狙`、`clutch→残局`、`overtime→加时赛`），并在「翻译设置…」提供自定义术语编辑框（`每行 英文=中文`），同时向 Ollama/HTTP 注入提示并对 `argos` 常见直译词做定向修正。
+- **字幕窗体验升级**：自动记忆窗体位置（x/y/宽）、字号、透明度与显示模式；顶部工具栏新增 `[双语|仅中|仅英]` 实时切换、`[复制]` 最近一句、`[历史]` 最近 50 条回看面板；主窗口新增「解除穿透」快捷按钮。
+
 ## [0.5.1] — 2026-12-12
 
 ### 修复

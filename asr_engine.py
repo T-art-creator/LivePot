@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""LivePot 实时语音识别与英译中引擎（Phase 1 · 0.5.1 稳定性加固）。
+"""LivePot 实时语音识别与英译中引擎（Phase 2 · 质量预设 / 术语词表 / 双语 SRT 导出）。
 
 架构：
   AudioTap (ffmpeg 独立第二路拉流 -> 16kHz mono s16le PCM)
-      -> Segmenter (能量 VAD：静音 400ms 断句 / 最短 0.6s / 最长 12s 强制切)
+      -> Segmenter (能量 VAD：按预设静音 300~500ms 断句 / 最短 0.6s / 最长 8~12s 强制切)
       -> Transcriber (faster-whisper, language="en", 默认 small.en, CUDA 不可用自动回退 CPU int8)
-      -> Translator (四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> 仅英文；20s 总超时 + 本地就绪缓存)
-      -> on_caption(en, zh, meta)
+      -> Translator (四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> 仅英文；内置+自定义术语词表)
+      -> on_caption(en, zh, meta) + 可选 SrtRecorder 实时录制 UTF-8-SIG 双语 .srt
 
 设计约束：
 - 绝不阻断主播放链路：任何依赖缺失、拉流失败、翻译初始化超时或异常只写日志/状态提示并安全降级。
@@ -37,6 +37,83 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CACHE_DIR = BASE_DIR / "cache"
 
+QUALITY_PRESETS = {
+    "fast": {
+        "label": "极速（低延迟）",
+        "model": "tiny.en",
+        "beam_size": 1,
+        "silence_ms": 300,
+        "max_sec": 8.0,
+    },
+    "balanced": {
+        "label": "均衡（推荐）",
+        "model": "small.en",
+        "beam_size": 1,
+        "silence_ms": 400,
+        "max_sec": 12.0,
+    },
+    "accurate": {
+        "label": "高精度",
+        "model": "small.en",
+        "beam_size": 3,
+        "silence_ms": 500,
+        "max_sec": 12.0,
+    },
+}
+
+DEFAULT_GLOSSARY = {
+    "deagle": "沙鹰",
+    "no scope": "盲狙",
+    "noscope": "盲狙",
+    "clutch": "残局",
+    "defuse": "拆包",
+    "ace": "五杀",
+    "eco round": "经济局",
+    "headshot": "爆头",
+    "flashbang": "闪光弹",
+    "molotov": "燃烧瓶",
+    "overtime": "加时赛",
+    "semifinal": "半决赛",
+    "semi-final": "半决赛",
+    "quarterfinal": "四分之一决赛",
+    "quarter-final": "四分之一决赛",
+    "grand final": "总决赛",
+    "playoffs": "季后赛",
+    "streamer": "主播",
+    "buff": "加强",
+    "nerf": "削弱",
+    "cooldown": "冷却",
+    "ultimate": "大招",
+    "respawn": "复活",
+    "leaderboard": "排行榜",
+    "patch notes": "更新日志",
+    "benchmark": "基准测试",
+    "latency": "延迟",
+    "throughput": "吞吐量",
+}
+
+# 离线翻译（argos）针对专业术语常见的字面直译修正（仅当对应英文术语确在原文中出现时生效）
+_LITERAL_MISTRANSLATIONS = {
+    "no scope": ("无瞄准镜", "没有瞄准镜", "无范围", "没有范围", "无作用域"),
+    "noscope": ("无瞄准镜", "没有瞄准镜", "无范围", "没有范围", "无作用域"),
+    "deagle": ("迪格尔", "迪戈尔", "德格尔", "戴格尔", "迪格勒", "迪格"),
+    "clutch": ("离合器", "手拿包"),
+    "defuse": ("拆除引信", "解除引信", "缓和炸弹"),
+    "ace": ("王牌", "爱司"),
+    "eco round": ("生态回合", "生态轮", "环保回合", "环保轮", "经济轮"),
+    "headshot": ("爆头照", "大头照", "头像照", "头部射击"),
+    "flashbang": ("闪光炸弹", "闪光爆炸", "闪爆"),
+    "molotov": ("莫洛托夫鸡尾酒", "莫洛托夫"),
+    "overtime": ("加班时间", "加班", "超时"),
+    "streamer": ("流媒体播放器", "流媒体人", "流光", "飘带", "彩带"),
+    "buff": ("浅黄色", "水牛皮", "抛光"),
+    "nerf": ("软弹枪", "海绵枪"),
+    "cooldown": ("冷静期", "降温"),
+    "respawn": ("重新产卵", "重新生成"),
+    "leaderboard": ("领导委员会", "领导板", "领袖榜"),
+    "patch notes": ("修补程序说明", "补丁笔记", "补丁说明"),
+}
+
 DEFAULT_TRANSLATE_CFG = {
     "enabled": False,
     "model": "small.en",
@@ -50,6 +127,14 @@ DEFAULT_TRANSLATE_CFG = {
     "font_size": 28,
     "opacity": 0.85,
     "lower_quality_audio": False,
+    "quality_preset": "balanced",
+    "display_mode": "bilingual",   # bilingual | zh | en
+    "glossary_enabled": True,
+    "glossary": {},                # user overrides {"en term": "中文译名"}
+    "auto_export_srt": False,
+    "win_x": None,
+    "win_y": None,
+    "win_w": None,
 }
 
 # 访问 127.0.0.1 必须绕过系统代理（Clash TUN 模式下否则会环回卡死）
@@ -80,11 +165,156 @@ _HALLUCINATION_EXACT = {
 
 def merge_translate_cfg(cfg):
     out = dict(DEFAULT_TRANSLATE_CFG)
+    out["glossary"] = dict(DEFAULT_TRANSLATE_CFG["glossary"])
     if isinstance(cfg, dict):
         for k, v in cfg.items():
-            if v is not None:
+            if k == "glossary":
+                if isinstance(v, dict):
+                    out["glossary"] = dict(v)
+            elif v is not None:
                 out[k] = v
     return out
+
+
+def apply_quality_preset(cfg=None, preset=None):
+    """应用质量预设（fast / balanced / accurate），返回包含预设参数的新配置字典。"""
+    if isinstance(cfg, str):
+        preset = cfg
+        raw = {}
+    else:
+        raw = cfg if isinstance(cfg, dict) else {}
+    out = merge_translate_cfg(raw)
+    key = str(preset if preset is not None else out.get("quality_preset", "balanced")).strip().lower()
+    if key not in QUALITY_PRESETS:
+        key = "balanced"
+    p = QUALITY_PRESETS[key]
+    out["quality_preset"] = key
+    out["model"] = p["model"]
+    out["beam_size"] = p["beam_size"]
+    out["silence_ms"] = p["silence_ms"]
+    out["max_sec"] = p["max_sec"]
+    return out
+
+
+def _resolve_effective_cfg(cfg):
+    """合并默认值与 quality_preset，同时保持旧版显式传 model 的向后兼容。"""
+    raw = cfg if isinstance(cfg, dict) else {}
+    merged = merge_translate_cfg(raw)
+    key = str(merged.get("quality_preset") or "balanced").strip().lower()
+    if key not in QUALITY_PRESETS:
+        key = "balanced"
+    preset = QUALITY_PRESETS[key]
+    merged["quality_preset"] = key
+
+    explicit_model = raw.get("model")
+    explicit_preset = raw.get("quality_preset")
+    if explicit_model is None:
+        merged["model"] = preset["model"]
+    elif explicit_preset is not None and explicit_model == DEFAULT_TRANSLATE_CFG["model"]:
+        merged["model"] = preset["model"]
+
+    if raw.get("beam_size") is None:
+        merged["beam_size"] = preset["beam_size"]
+    if raw.get("silence_ms") is None:
+        merged["silence_ms"] = preset["silence_ms"]
+    if raw.get("max_sec") is None:
+        merged["max_sec"] = preset["max_sec"]
+    return merged
+
+
+def _build_glossary_map(custom_glossary=None, enabled=True):
+    if not enabled:
+        return {}
+    merged = {}
+    lower_to_key = {}
+    for k, v in DEFAULT_GLOSSARY.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if ks and vs:
+            merged[ks] = vs
+            lower_to_key[ks.lower()] = ks
+    if isinstance(custom_glossary, dict):
+        for k, v in custom_glossary.items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            vs = "" if v is None else str(v).strip()
+            old_k = lower_to_key.get(ks.lower())
+            if old_k is not None and old_k != ks:
+                merged.pop(old_k, None)
+            if vs:
+                merged[ks] = vs
+                lower_to_key[ks.lower()] = ks
+            else:
+                merged.pop(ks, None)
+                lower_to_key.pop(ks.lower(), None)
+    return merged
+
+
+def _term_pattern(term):
+    t = str(term).strip()
+    suffix = r"(?:s|es)?" if (len(t) >= 3 and not t.lower().endswith("s") and t[-1].isascii() and t[-1].isalpha()) else ""
+    return re.compile(r"(?i)(?<![A-Za-z0-9])" + re.escape(t) + suffix + r"(?![A-Za-z0-9])")
+
+
+def _match_glossary_terms(en_text, glossary):
+    if not en_text or not glossary:
+        return []
+    matches = []
+    seen_lower = set()
+    for term in sorted(glossary.keys(), key=len, reverse=True):
+        tl = term.lower()
+        if tl in seen_lower:
+            continue
+        zh_val = str(glossary[term] or "").strip()
+        if not zh_val:
+            continue
+        if _term_pattern(term).search(en_text):
+            matches.append((term, zh_val))
+            seen_lower.add(tl)
+    return matches
+
+
+def _glossary_prompt_hint(en_text, custom_glossary=None, enabled=True):
+    glossary = _build_glossary_map(custom_glossary=custom_glossary, enabled=enabled)
+    matches = _match_glossary_terms(en_text, glossary)
+    if not matches:
+        return ""
+    pairs = ", ".join(f"{term}={zh}" for term, zh in matches)
+    return f"Glossary hints: {pairs}"
+
+
+def apply_glossary_to_translation(en_text, zh_text, glossary):
+    """根据 en_text 中命中的术语，对 zh_text 中残留英文词或已知字面误译做定向修正。"""
+    if not zh_text:
+        return ""
+    if not glossary or not isinstance(glossary, dict):
+        return zh_text
+    matches = _match_glossary_terms(en_text, glossary) if en_text else []
+    if not matches:
+        return zh_text
+
+    out = zh_text
+    for term, target_zh in matches:
+        # 1) 替换译文中残留未翻的英文术语（支持紧贴中文字符的边界）
+        out = _term_pattern(term).sub(target_zh, out)
+        # 2) 仅在目标译名尚未出现时，修正已知字面误译（避免重复叠加）
+        if target_zh not in out:
+            bad_list = _LITERAL_MISTRANSLATIONS.get(term.lower(), ())
+            for bad_zh in sorted(bad_list, key=len, reverse=True):
+                if bad_zh and bad_zh != target_zh and bad_zh in out:
+                    out = out.replace(bad_zh, target_zh)
+                    break
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out
+
+
+def apply_glossary(en_text, zh_text, custom_glossary=None, enabled=True):
+    """应用内置 + 用户自定义术语词表修正译文。"""
+    if not zh_text or not enabled:
+        return zh_text or ""
+    glossary = _build_glossary_map(custom_glossary=custom_glossary, enabled=True)
+    return apply_glossary_to_translation(en_text, zh_text, glossary)
 
 
 def _is_local_url(url):
@@ -196,7 +426,9 @@ class AudioTap:
             if self._stopped:
                 return None
             cmd = self.build_cmd()
-            env = _clean_proxy_env() if (_is_local_url(self.url) or not self.proxy) else None
+            env = _clean_proxy_env() if (
+                _is_local_url(self.url) or not _is_http_url(self.url) or not self.proxy
+            ) else None
             self.proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -401,9 +633,10 @@ class Segmenter:
 class Transcriber:
     """faster-whisper 英文转写封装（懒加载、CUDA 失败单行警告自动回退 CPU int8）。"""
 
-    def __init__(self, model_name="small.en", device="auto", log_fn=None):
+    def __init__(self, model_name="small.en", device="auto", log_fn=None, beam_size=1):
         self.model_name = model_name or "small.en"
         self.requested_device = (device or "auto").lower()
+        self.beam_size = max(1, int(beam_size or 1))
         self.log = log_fn or (lambda msg: None)
         self._model = None
         self._lock = threading.Lock()
@@ -461,7 +694,7 @@ class Transcriber:
         segments, _info = model.transcribe(
             audio_f32,
             language="en",
-            beam_size=1,
+            beam_size=self.beam_size,
             best_of=1,
             vad_filter=True,
             condition_on_previous_text=False,
@@ -473,6 +706,45 @@ class Transcriber:
             if txt:
                 parts.append(txt)
         return _clean_en_text(" ".join(parts))
+
+    def _run_transcribe_segments(self, model, audio_f32):
+        segments, _info = model.transcribe(
+            audio_f32,
+            language="en",
+            beam_size=self.beam_size,
+            best_of=1,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+        )
+        out = []
+        for seg in segments:
+            txt = _clean_en_text(getattr(seg, "text", "") or "")
+            if not txt:
+                continue
+            start = float(getattr(seg, "start", 0.0) or 0.0)
+            end = float(getattr(seg, "end", start) or start)
+            out.append((start, end, txt))
+        return out
+
+    def transcribe_segments(self, audio_f32):
+        """整段音频转写，保留精确 Whisper 时间戳，返回 ([(start, end, en_text), ...], asr_elapsed_sec)。"""
+        model = self.ensure_loaded()
+        t0 = time.monotonic()
+        try:
+            segs = self._run_transcribe_segments(model, audio_f32)
+            return segs, time.monotonic() - t0
+        except Exception as exc:
+            if self.device_used == "cuda":
+                self.log(f"警告：CUDA 推理失败（{exc}），自动回退 CPU int8。")
+                from faster_whisper import WhisperModel
+                with self._lock:
+                    self._model = self._load_cpu(WhisperModel)
+                    model = self._model
+                t1 = time.monotonic()
+                segs = self._run_transcribe_segments(model, audio_f32)
+                return segs, time.monotonic() - t1
+            raise
 
     def transcribe(self, audio_f32):
         """转写 16kHz float32 单声道音频，返回 (english_text, asr_elapsed_sec)。"""
@@ -836,6 +1108,25 @@ class Translator:
                 self.status("翻译初始化超时，当前仅显示英文字幕")
             return self.backend
 
+    def _system_prompt_for(self, text):
+        sys_prompt = "Translate English speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."
+        hint = _glossary_prompt_hint(
+            text,
+            custom_glossary=self.cfg.get("glossary"),
+            enabled=self.cfg.get("glossary_enabled", True),
+        )
+        if hint:
+            sys_prompt = f"{sys_prompt}\n{hint}"
+        return sys_prompt
+
+    def _post_glossary(self, en_text, zh_text):
+        return apply_glossary(
+            en_text,
+            zh_text,
+            custom_glossary=self.cfg.get("glossary"),
+            enabled=self.cfg.get("glossary_enabled", True),
+        )
+
     def _call_ollama(self, text):
         base = (self.cfg.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
         model = (self.cfg.get("ollama_model") or "qwen2.5:7b-instruct").strip()
@@ -843,7 +1134,7 @@ class Translator:
             "model": model,
             "stream": False,
             "messages": [
-                {"role": "system", "content": "Translate English speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."},
+                {"role": "system", "content": self._system_prompt_for(text)},
                 {"role": "user", "content": text},
             ],
         }).encode("utf-8")
@@ -856,7 +1147,7 @@ class Translator:
         with self._opener_for(base).open(req, timeout=12.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = (data.get("message") or {}).get("content") or data.get("response") or ""
-        return msg.strip()
+        return self._post_glossary(text, msg.strip())
 
     def _call_http(self, text):
         base = (self.cfg.get("api_base") or "").strip().rstrip("/")
@@ -867,7 +1158,7 @@ class Translator:
             "model": model,
             "temperature": 0.2,
             "messages": [
-                {"role": "system", "content": "Translate English speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."},
+                {"role": "system", "content": self._system_prompt_for(text)},
                 {"role": "user", "content": text},
             ],
         }).encode("utf-8")
@@ -888,7 +1179,7 @@ class Translator:
                 choices = data.get("choices") or []
                 if choices:
                     content = (choices[0].get("message") or {}).get("content") or ""
-                    return content.strip()
+                    return self._post_glossary(text, content.strip())
                 return ""
             except Exception as exc:
                 last_exc = exc
@@ -901,7 +1192,8 @@ class Translator:
         if self._argos_engine is None:
             return ""
         raw = self._argos_engine.translate(text) or ""
-        return _clean_zh_text(raw, en_text=text)
+        cleaned = _clean_zh_text(raw, en_text=text)
+        return self._post_glossary(text, cleaned)
 
     def translate(self, en_text):
         """翻译英文到中文，返回 (zh_text, trans_elapsed_sec)。失败回落空串（仅展示英文）。"""
@@ -962,6 +1254,246 @@ def test_translator_backend(cfg=None, timeout=15.0, sample_en="Hello, live trans
 
 
 # ---------------------------------------------------------------------------
+# 4.5 双语 .srt 录制器与离线导出器（UTF-8-SIG，兼容 PotPlayer 中文显示）
+# ---------------------------------------------------------------------------
+
+def format_srt_time(seconds):
+    """将秒数格式化为 SRT 时间戳 HH:MM:SS,mmm（小于 0 钳制为 0）。"""
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val < 0.0 or val != val:
+        val = 0.0
+    total_ms = int(round(val * 1000.0))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _format_srt_body(en, zh, mode="bilingual"):
+    m = (mode or "bilingual").strip().lower()
+    en_s = (en or "").strip()
+    zh_s = (zh or "").strip()
+    if not en_s and not zh_s:
+        return ""
+    if m == "en":
+        return en_s or zh_s
+    if m == "zh":
+        return zh_s or en_s
+    # bilingual：中文第一行 + 英文第二行
+    if zh_s and en_s:
+        return f"{zh_s}\n{en_s}"
+    return zh_s or en_s
+
+
+class SrtRecorder:
+    """线程安全的实时/离线 .srt 字幕写入器（UTF-8 with BOM，PotPlayer 零乱码）。"""
+
+    def __init__(self, srt_path, mode="bilingual"):
+        self.srt_path = Path(srt_path)
+        m = (mode or "bilingual").strip().lower()
+        self.mode = m if m in ("bilingual", "zh", "en") else "bilingual"
+        self._lock = threading.Lock()
+        self._index = 0
+        self._closed = False
+        self.srt_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp = self.srt_path.open("w", encoding="utf-8-sig", newline="\n")
+
+    @property
+    def count(self):
+        with self._lock:
+            return self._index
+
+    def add(self, start_sec, end_sec, en, zh=""):
+        """追加一条字幕块并立即落盘刷新，返回写入序号（空内容或已关闭返回 0）。"""
+        body = _format_srt_body(en, zh, mode=self.mode)
+        if not body:
+            return 0
+        start = max(0.0, float(start_sec or 0.0))
+        end = max(start + 0.1, float(end_sec or 0.0))
+        with self._lock:
+            if self._closed or self._fp is None:
+                return 0
+            self._index += 1
+            block = (
+                f"{self._index}\n"
+                f"{format_srt_time(start)} --> {format_srt_time(end)}\n"
+                f"{body}\n\n"
+            )
+            self._fp.write(block)
+            self._fp.flush()
+            return self._index
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            fp = self._fp
+            self._fp = None
+        if fp is not None:
+            try:
+                fp.flush()
+            except Exception:
+                pass
+            try:
+                fp.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def _report_progress(cb, stage, ratio, msg):
+    if cb is None:
+        return
+    try:
+        cb(stage, ratio, msg)
+    except TypeError:
+        try:
+            cb(ratio, msg)
+        except TypeError:
+            try:
+                cb(msg)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def export_bilingual_srt(media_source, srt_path, cfg=None, ffmpeg_path=None,
+                         proxy=None, headers=None, mode="bilingual",
+                         log_fn=None, on_progress=None):
+    """离线解码整段媒体音频并生成精确时间戳的双语/单语 UTF-8-SIG .srt 字幕文件。"""
+    log = log_fn or (lambda msg: None)
+    eff_cfg = _resolve_effective_cfg(cfg)
+    sub_mode = (mode or eff_cfg.get("display_mode") or "bilingual").strip().lower()
+    if sub_mode not in ("bilingual", "zh", "en"):
+        sub_mode = "bilingual"
+
+    src_str = str(media_source)
+    out_path = Path(srt_path)
+
+    _report_progress(on_progress, "decode", 0.05, "正在用 ffmpeg 解码音频…")
+    tap = AudioTap(
+        src_str,
+        proxy=proxy,
+        ffmpeg_path=ffmpeg_path,
+        headers=headers,
+        realtime=False,
+        log_fn=log,
+    )
+    cmd = tap.build_cmd()
+    use_clean_env = (not _is_http_url(src_str)) or _is_local_url(src_str) or (not proxy)
+    env = _clean_proxy_env() if use_clean_env else None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            creationflags=NO_WINDOW,
+        )
+        pcm_bytes, err_bytes = proc.communicate()
+    except Exception as exc:
+        err_msg = f"ffmpeg 启动失败：{exc}"
+        log(err_msg)
+        return {
+            "ok": False,
+            "error": err_msg,
+            "srt_path": str(out_path),
+            "count": 0,
+            "duration_sec": 0.0,
+            "asr_sec": 0.0,
+            "trans_sec": 0.0,
+            "backend": "none",
+            "device": None,
+        }
+
+    if proc.returncode != 0 and not pcm_bytes:
+        err_tail = (err_bytes or b"").decode("utf-8", errors="replace").strip()[-400:]
+        err_msg = f"ffmpeg 解码失败（rc={proc.returncode}）：{err_tail}"
+        log(err_msg)
+        return {
+            "ok": False,
+            "error": err_msg,
+            "srt_path": str(out_path),
+            "count": 0,
+            "duration_sec": 0.0,
+            "asr_sec": 0.0,
+            "trans_sec": 0.0,
+            "backend": "none",
+            "device": None,
+        }
+
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    audio_f32 = (
+        np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+        if usable > 0 else np.zeros(0, dtype=np.float32)
+    )
+    duration_sec = float(len(audio_f32)) / 16000.0
+    log(f"音频解码完成：时长 {duration_sec:.2f}s（{len(audio_f32)} 采样点）")
+
+    transcriber = Transcriber(
+        model_name=eff_cfg.get("model", "small.en"),
+        device=eff_cfg.get("device", "auto"),
+        log_fn=log,
+        beam_size=eff_cfg.get("beam_size", 1),
+    )
+
+    asr_sec = 0.0
+    raw_segments = []
+    if len(audio_f32) > 0:
+        _report_progress(on_progress, "asr", 0.25, f"正在语音识别（{transcriber.model_name}）…")
+        raw_segments, asr_sec = transcriber.transcribe_segments(audio_f32)
+    else:
+        transcriber.ensure_loaded()
+
+    backend = "none"
+    trans_sec = 0.0
+    translator = None
+    if sub_mode != "en" and raw_segments:
+        _report_progress(on_progress, "translate_init", 0.55, "正在初始化翻译后端…")
+        translator = Translator(cfg=eff_cfg, log_fn=log)
+        backend = translator.init_backend()
+
+    total = len(raw_segments)
+    with SrtRecorder(out_path, mode=sub_mode) as rec:
+        for i, (start, end, en_text) in enumerate(raw_segments):
+            zh_text = ""
+            if translator is not None and backend != "none":
+                zh_text, dt = translator.translate(en_text)
+                trans_sec += dt
+            rec.add(start, end, en_text, zh_text)
+            if total > 0:
+                pct = 0.60 + 0.38 * ((i + 1) / total)
+                _report_progress(on_progress, "translate", pct, f"正在写入字幕 {i + 1}/{total}…")
+
+    _report_progress(on_progress, "done", 1.0, f"已导出 {rec.count} 条字幕：{out_path.name}")
+    return {
+        "ok": True,
+        "srt_path": str(out_path),
+        "count": rec.count,
+        "duration_sec": round(duration_sec, 3),
+        "asr_sec": round(asr_sec, 3),
+        "trans_sec": round(trans_sec, 3),
+        "backend": backend,
+        "device": transcriber.device_used,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 5. CaptionController & start_caption：总控与生命周期管理
 # ---------------------------------------------------------------------------
 
@@ -971,10 +1503,10 @@ class CaptionController:
     def __init__(self, url, proxy=None, cfg=None, on_caption=None, on_status=None,
                  log_fn=None, resolve_fn=None, realtime=False, headers=None,
                  ffmpeg_path=None, translator_override=None, retry_delay=30.0,
-                 translator_init_timeout=20.0):
+                 translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual"):
         self.url = url
         self.proxy = proxy
-        self.cfg = merge_translate_cfg(cfg)
+        self.cfg = _resolve_effective_cfg(cfg)
         self.on_caption = on_caption or (lambda en, zh, meta: None)
         self.on_status = on_status or (lambda msg: None)
         self.log = log_fn or (lambda msg: None)
@@ -983,6 +1515,8 @@ class CaptionController:
         self.headers = dict(headers) if headers else {}
         self.ffmpeg_path = ffmpeg_path
         self.retry_delay = float(retry_delay)
+        self.srt_out = str(srt_out) if srt_out else None
+        self.subtitle_mode = (subtitle_mode or self.cfg.get("display_mode") or "bilingual").strip().lower()
 
         self._stop_event = threading.Event()
         self._model_ready = threading.Event()
@@ -992,11 +1526,19 @@ class CaptionController:
         self._threads = []
         self._started_at = time.monotonic()
         self._first_caption_ts = None
+        self._srt_recorder = None
+        if self.srt_out:
+            try:
+                self._srt_recorder = SrtRecorder(self.srt_out, mode=self.subtitle_mode)
+            except Exception as exc:
+                self.log(f"警告：无法创建实时字幕录制文件 {self.srt_out}（{exc}），已跳过录制。")
+                self._srt_recorder = None
 
         self.transcriber = Transcriber(
             model_name=self.cfg.get("model", "small.en"),
             device=self.cfg.get("device", "auto"),
             log_fn=self.log,
+            beam_size=self.cfg.get("beam_size", 1),
         )
         self.translator = Translator(
             cfg=self.cfg,
@@ -1017,6 +1559,9 @@ class CaptionController:
             "backend": "none",
             "device": None,
             "model": self.cfg.get("model", "small.en"),
+            "quality_preset": self.cfg.get("quality_preset", "balanced"),
+            "beam_size": self.transcriber.beam_size,
+            "srt_path": self.srt_out,
         }
 
     def start(self):
@@ -1126,7 +1671,10 @@ class CaptionController:
 
                 self.log(f"字幕音频流启动（{'点播 1x' if realtime else '直播实时'}）…")
                 tap.start()
-                seg = Segmenter()
+                seg = Segmenter(
+                    silence_ms=self.cfg.get("silence_ms", 400),
+                    max_sec=self.cfg.get("max_sec", 12.0),
+                )
                 got_bytes = 0
                 try:
                     while not self._stop_event.is_set():
@@ -1246,11 +1794,24 @@ class CaptionController:
                     "backend": self.translator.backend,
                     "device": self.transcriber.device_used,
                 }
+                if self._srt_recorder is not None:
+                    seg_end_rel = max(0.0, seg_end_ts - self._started_at)
+                    seg_start_rel = max(0.0, seg_end_rel - max(0.1, float(dur_sec)))
+                    try:
+                        self._srt_recorder.add(seg_start_rel, seg_end_rel, en_text, zh_text)
+                    except Exception as exc:
+                        self.log(f"实时字幕写入 SRT 失败：{exc}")
                 self.on_caption(en_text, zh_text, meta)
             except Exception as exc:
                 with self._stats_lock:
                     self._stats["errors"] += 1
                 self.log(f"字幕处理出错：{exc}")
+
+        if self._srt_recorder is not None:
+            try:
+                self._srt_recorder.close()
+            except Exception:
+                pass
 
     def stop(self, timeout=5.0):
         """带全局总超时兜底的停机逻辑：先杀 ffmpeg 解锁读线程，再在预算内回收工作线程。"""
@@ -1276,12 +1837,17 @@ class CaptionController:
                 rem = max(0.1, deadline - time.monotonic())
                 t.join(timeout=rem)
         self._threads = []
+        if self._srt_recorder is not None:
+            try:
+                self._srt_recorder.close()
+            except Exception:
+                pass
 
 
 def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
                   log_fn=None, resolve_fn=None, realtime=False, headers=None,
                   ffmpeg_path=None, translator_override=None, retry_delay=30.0,
-                  translator_init_timeout=20.0):
+                  translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual"):
     """启动实时英译中字幕流水线，返回 CaptionController（调用 .stop() 回收全部资源）。"""
     ctrl = CaptionController(
         url=url,
@@ -1297,5 +1863,7 @@ def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
         translator_override=translator_override,
         retry_delay=retry_delay,
         translator_init_timeout=translator_init_timeout,
+        srt_out=srt_out,
+        subtitle_mode=subtitle_mode,
     )
     return ctrl.start()

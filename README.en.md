@@ -77,6 +77,9 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
 | `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
 | `--translate` | enable real-time English-to-Chinese captions in a topmost borderless overlay window |
+| `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
+| `--subtitle-mode {bilingual,zh,en}` | caption display/export mode (`bilingual` / `zh` / `en`) |
+| `--translate-preset {fast,balanced,accurate}` | translation quality preset (`fast` / `balanced` / `accurate`) |
 
 ## Videos: cache mode and resume
 
@@ -98,6 +101,7 @@ scrubbing and speed control all behave normally.
 - Translation uses a **4-tier automatic fallback**: `ollama` (local) → `http` (OpenAI-compatible API) → `argos` (offline CPU fallback) → `none` (English-only).
 - **Zero-code Ollama integration**: Ollama is not required out of the box (offline `argos` works automatically). If you install Ollama later and pull a model (e.g. `ollama pull qwen2.5:7b-instruct`), **no code changes are needed** — simply enter your `ollama_url` (default `http://127.0.0.1:11434`) in **翻译设置…** and click **测试后端** to verify automatic detection.
 - **Stability guards (0.5.1+)**: 45-second watchdogs for quality fetching and stalled VOD downloads, 20-second translator init cap with local `cache/argos_ready.json` readiness cache, and single-instance old-process detection on GUI startup.
+- **Phase 2 upgrades (0.6.0+)**: offline/auto bilingual `.srt` export (UTF-8-SIG, exact Whisper timestamps for 100% PotPlayer seek sync), `fast`/`balanced`/`accurate` presets, built-in + custom glossary, persistent overlay geometry/font/mode, bilingual/zh/en toggle, copy-last-line, and 50-line history drawer.
 
 ## Privacy
 

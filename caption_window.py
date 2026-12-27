@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-"""LivePot 独立置顶无边框字幕窗（Tkinter）。
+"""LivePot 独立置顶无边框字幕窗（Tkinter，Phase 2 增强版）。
 
 特性：
 - overrideredirect(True) + -topmost + 半透明黑底
-- 上排英文小字灰色，下排中文大字白色
-- 支持鼠标拖动、字号调整、透明度设置、Windows 点击穿透（WS_EX_TRANSPARENT）
-- 线程安全：show() / set_status() / close() 均可从后台线程安全调用
+- 上排英文小字灰色，下排中文大字白色，支持 [双语] / [仅中] / [仅英] 一键切换
+- 支持鼠标拖动与位置/字号/透明度/模式持久化回调（on_state_change），初始坐标自动钳制到屏幕可见区
+- 支持一键复制最新字幕（copy_last）、最近 20 条双语历史回看/全部复制面板（toggle_history）
+- 支持 Windows 点击穿透（WS_EX_TRANSPARENT）
+- 线程安全：show() / set_status() / set_mode() / close() 均可从后台线程安全调用
 """
+import collections
 import ctypes
 import os
+import threading
+import time
 import tkinter as tk
 
 
@@ -16,20 +21,46 @@ GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 
+DISPLAY_MODES = ("bilingual", "zh", "en")
+DISPLAY_MODE_LABELS = {
+    "bilingual": "双语",
+    "zh": "仅中",
+    "en": "仅英",
+}
+
 
 class CaptionWindow:
     """独立置顶无边框双语字幕窗。"""
 
-    def __init__(self, parent=None, font_size=28, opacity=0.85, on_close=None):
+    def __init__(self, parent=None, font_size=28, opacity=0.85, on_close=None,
+                 display_mode="bilingual", x=None, y=None, width=None,
+                 on_state_change=None):
         self._owns_root = parent is None
         self.win = tk.Tk() if self._owns_root else tk.Toplevel(parent)
         self._on_close = on_close
+        self._on_state_change = on_state_change
         self._closed = False
         self._font_size = max(14, min(64, int(font_size or 28)))
         self._opacity = max(0.25, min(1.0, float(opacity if opacity is not None else 0.85)))
+        mode = (display_mode or "bilingual").strip().lower()
+        self._display_mode = mode if mode in DISPLAY_MODES else "bilingual"
         self._click_through = False
         self._drag_x = 0
         self._drag_y = 0
+        self._dragging = False
+        self._drag_moved = False
+        self._win_x = None
+        self._win_y = None
+        self._win_w = None
+
+        self._data_lock = threading.Lock()
+        self._history = collections.deque(maxlen=50)  # (ts_str, en, zh)
+        self._last_en = ""
+        self._last_zh = ""
+        self._last_status = "LivePot 实时翻译准备中…（可拖动；点 × 关闭）"
+        self._status_flash_after = None
+        self._history_win = None
+        self._history_text = None
 
         self.win.title("LivePot 实时字幕")
         self.win.overrideredirect(True)
@@ -43,13 +74,13 @@ class CaptionWindow:
         self._container = tk.Frame(self.win, bg="#111111", padx=18, pady=10)
         self._container.pack(fill="both", expand=True)
 
-        # 顶部极简控制条（状态提示 + 字号/穿透/关闭）
+        # 顶部极简控制条（状态提示 + 模式/复制/历史/字号/穿透/关闭）
         bar = tk.Frame(self._container, bg="#111111")
         bar.pack(fill="x", pady=(0, 4))
 
         self._status_lbl = tk.Label(
             bar,
-            text="LivePot 实时翻译准备中…（可拖动；双击或点 × 关闭）",
+            text=self._last_status,
             fg="#7E7E7E",
             bg="#111111",
             font=("Microsoft YaHei UI", 9),
@@ -68,6 +99,17 @@ class CaptionWindow:
             font=("Microsoft YaHei UI", 9),
             cursor="hand2",
         )
+        self._mode_btn = tk.Button(
+            bar,
+            text=DISPLAY_MODE_LABELS[self._display_mode],
+            command=self.cycle_mode,
+            **btn_style,
+        )
+        self._mode_btn.pack(side="left", padx=2)
+        self._copy_btn = tk.Button(bar, text="复制", command=self.copy_last, **btn_style)
+        self._copy_btn.pack(side="left", padx=2)
+        self._hist_btn = tk.Button(bar, text="历史", command=self.toggle_history, **btn_style)
+        self._hist_btn.pack(side="left", padx=2)
         tk.Button(bar, text="A-", command=lambda: self.set_font(self._font_size - 2), **btn_style).pack(side="left", padx=2)
         tk.Button(bar, text="A+", command=lambda: self.set_font(self._font_size + 2), **btn_style).pack(side="left", padx=2)
         self._ct_btn = tk.Button(bar, text="穿透:关", command=self.toggle_click_through, **btn_style)
@@ -98,26 +140,93 @@ class CaptionWindow:
         )
         self._zh_lbl.pack(fill="x")
 
-        # 绑定拖动与滚轮调字号
+        # 绑定拖动（含松开持久化）与滚轮调字号
         for widget in (self.win, self._container, bar, self._status_lbl, self._en_lbl, self._zh_lbl):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._on_drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
             widget.bind("<MouseWheel>", self._on_wheel)
 
         self.win.protocol("WM_DELETE_WINDOW", self.close)
-        self.reposition()
+        self.reposition(x=x, y=y, width=width)
+        self._render_caption()
 
     def _en_font_px(self):
         return max(12, int(round(self._font_size * 0.58)))
 
+    def get_state(self):
+        """返回当前窗口持久化状态字典。"""
+        x = self._win_x
+        y = self._win_y
+        w = self._win_w
+        try:
+            if not self._closed:
+                ww = self.win.winfo_width()
+                if ww > 10:
+                    x = self.win.winfo_x()
+                    y = self.win.winfo_y()
+                    w = ww
+        except Exception:
+            pass
+        return {
+            "win_x": x,
+            "win_y": y,
+            "win_w": w,
+            "font_size": self._font_size,
+            "opacity": round(self._opacity, 3),
+            "display_mode": self._display_mode,
+        }
+
+    def _notify_state_change(self):
+        cb = self._on_state_change
+        if cb is None or self._closed:
+            return
+        try:
+            cb(self.get_state())
+        except Exception:
+            pass
+
     def _start_drag(self, event):
+        self._dragging = True
+        self._drag_moved = False
         self._drag_x = event.x_root - self.win.winfo_x()
         self._drag_y = event.y_root - self.win.winfo_y()
 
     def _on_drag(self, event):
+        if not self._dragging:
+            return
         x = event.x_root - self._drag_x
         y = event.y_root - self._drag_y
-        self.win.geometry(f"+{x}+{y}")
+        try:
+            sw = max(320, self.win.winfo_screenwidth())
+            sh = max(240, self.win.winfo_screenheight())
+            ww = self.win.winfo_width()
+            if ww <= 10:
+                ww = self._win_w or 640
+            x = max(-ww + 80, min(x, sw - 80))
+            y = max(0, min(y, sh - 40))
+        except Exception:
+            pass
+        self._drag_moved = True
+        self._win_x = int(x)
+        self._win_y = int(y)
+        self.win.geometry(f"+{int(x)}+{int(y)}")
+
+    def _end_drag(self, event=None):
+        was_moved = self._drag_moved
+        self._dragging = False
+        self._drag_moved = False
+        if not was_moved or self._closed:
+            return
+        try:
+            self.win.update_idletasks()
+            if self.win.winfo_width() > 10:
+                self._win_x = self.win.winfo_x()
+                self._win_y = self.win.winfo_y()
+                self._win_w = self.win.winfo_width()
+        except Exception:
+            pass
+        self._notify_state_change()
 
     def _on_wheel(self, event):
         delta = 2 if getattr(event, "delta", 0) > 0 else -2
@@ -131,14 +240,58 @@ class CaptionWindow:
         except Exception:
             pass
 
-    def show(self, en, zh):
-        """线程安全：更新上排英文 + 下排中文。"""
+    def _is_main_thread(self):
+        return threading.current_thread() is threading.main_thread()
+
+    def _format_caption_text(self, en, zh):
         en_s = (en or "").strip()
         zh_s = (zh or "").strip()
+        if not en_s and not zh_s:
+            return ""
+        if self._display_mode == "zh":
+            return zh_s or en_s
+        if self._display_mode == "en":
+            return en_s or zh_s
+        if zh_s and en_s:
+            return f"{zh_s}\n{en_s}"
+        return zh_s or en_s
 
-        def _apply():
-            if self._closed:
-                return
+    def _ensure_en_packed(self):
+        if not self._en_lbl.winfo_manager():
+            self._en_lbl.pack(fill="x", pady=(0, 4), before=self._zh_lbl)
+
+    def _render_caption(self):
+        if self._closed:
+            return
+        with self._data_lock:
+            en_s = self._last_en
+            zh_s = self._last_zh
+        mode = self._display_mode
+        if not en_s and not zh_s:
+            if mode == "bilingual":
+                self._ensure_en_packed()
+                self._en_lbl.config(text="")
+            else:
+                self._en_lbl.config(text="")
+                self._en_lbl.pack_forget()
+            self._zh_lbl.config(text="等待语音输入…")
+            return
+
+        if mode == "en":
+            self._en_lbl.config(text="")
+            self._en_lbl.pack_forget()
+            self._zh_lbl.config(text=en_s or zh_s)
+        elif mode == "zh":
+            if zh_s:
+                self._en_lbl.config(text="")
+                self._en_lbl.pack_forget()
+                self._zh_lbl.config(text=zh_s)
+            else:
+                self._ensure_en_packed()
+                self._en_lbl.config(text="（暂无译文，显示英文）")
+                self._zh_lbl.config(text=en_s)
+        else:
+            self._ensure_en_packed()
             if zh_s:
                 self._en_lbl.config(text=en_s)
                 self._zh_lbl.config(text=zh_s)
@@ -146,6 +299,44 @@ class CaptionWindow:
                 # 无翻译后端时，把英文放大到主排方便阅读
                 self._en_lbl.config(text="（仅英文字幕）")
                 self._zh_lbl.config(text=en_s)
+
+    def _flash_status(self, msg, duration_ms=1800):
+        if self._closed:
+            return
+        if self._status_flash_after is not None:
+            try:
+                self.win.after_cancel(self._status_flash_after)
+            except Exception:
+                pass
+            self._status_flash_after = None
+        self._status_lbl.config(text=msg)
+
+        def _restore():
+            self._status_flash_after = None
+            if not self._closed:
+                self._status_lbl.config(text=self._last_status)
+
+        try:
+            self._status_flash_after = self.win.after(duration_ms, _restore)
+        except Exception:
+            pass
+
+    def show(self, en, zh):
+        """线程安全：更新上排英文 + 下排中文并写入历史队列。"""
+        en_s = (en or "").strip()
+        zh_s = (zh or "").strip()
+        ts_str = time.strftime("%H:%M:%S")
+        with self._data_lock:
+            self._last_en = en_s
+            self._last_zh = zh_s
+            if en_s or zh_s:
+                self._history.append((ts_str, en_s, zh_s))
+
+        def _apply():
+            if self._closed:
+                return
+            self._render_caption()
+            self._refresh_history_view()
             self._keep_topmost()
 
         self._run_ui(_apply)
@@ -153,13 +344,246 @@ class CaptionWindow:
     def set_status(self, text):
         """线程安全：更新顶部状态行。"""
         msg = (text or "").strip()
+        self._last_status = msg
 
         def _apply():
             if self._closed:
                 return
+            if self._status_flash_after is not None:
+                try:
+                    self.win.after_cancel(self._status_flash_after)
+                except Exception:
+                    pass
+                self._status_flash_after = None
             self._status_lbl.config(text=msg)
 
         self._run_ui(_apply)
+
+    def set_mode(self, mode):
+        """切换字幕显示模式（bilingual / zh / en）并立即重绘最后一条字幕。"""
+        m = (mode or "bilingual").strip().lower()
+        if m not in DISPLAY_MODES:
+            m = "bilingual"
+        self._display_mode = m
+
+        def _apply():
+            if self._closed:
+                return
+            self._mode_btn.config(text=DISPLAY_MODE_LABELS[self._display_mode])
+            self._render_caption()
+
+        if self._is_main_thread():
+            _apply()
+        else:
+            self._run_ui(_apply)
+        self._notify_state_change()
+        return self._display_mode
+
+    def cycle_mode(self):
+        """循环切换显示模式：bilingual -> zh -> en -> bilingual。"""
+        idx = DISPLAY_MODES.index(self._display_mode)
+        return self.set_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
+
+    def copy_last(self):
+        """复制最新一条字幕（按当前显示模式格式化）到剪贴板并短暂提示。"""
+        with self._data_lock:
+            text = self._format_caption_text(self._last_en, self._last_zh)
+
+        def _apply():
+            if self._closed:
+                return
+            if not text:
+                self._flash_status("暂无可复制的字幕")
+                return
+            try:
+                self.win.clipboard_clear()
+                self.win.clipboard_append(text)
+                self.win.update_idletasks()
+            except Exception:
+                pass
+            self._flash_status("已复制最新字幕")
+
+        if self._is_main_thread():
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return text
+
+    def get_history(self, limit=20):
+        """返回最近 limit 条字幕历史 [(ts_str, en, zh), ...]。"""
+        with self._data_lock:
+            items = list(self._history)
+        if limit is None or limit <= 0:
+            return items
+        return items[-int(limit):]
+
+    def copy_history(self, limit=20):
+        """复制最近 20 条双语字幕历史到剪贴板。"""
+        items = self.get_history(limit=limit)
+        lines = []
+        for ts_str, en_s, zh_s in items:
+            parts = [f"[{ts_str}]"]
+            if zh_s:
+                parts.append(zh_s)
+            if en_s:
+                parts.append(en_s)
+            lines.append("\n".join(parts))
+        text = "\n\n".join(lines)
+
+        def _apply():
+            if self._closed:
+                return
+            if not text:
+                self._flash_status("暂无历史字幕")
+                return
+            try:
+                self.win.clipboard_clear()
+                self.win.clipboard_append(text)
+                self.win.update_idletasks()
+            except Exception:
+                pass
+            self._flash_status(f"已复制最近 {len(items)} 条字幕")
+
+        if self._is_main_thread():
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return text
+
+    def _refresh_history_view(self):
+        if self._closed or self._history_win is None or self._history_text is None:
+            return
+        try:
+            if not self._history_win.winfo_exists():
+                self._history_win = None
+                self._history_text = None
+                return
+            items = self.get_history(limit=20)
+            txt = self._history_text
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            if not items:
+                txt.insert("end", "暂无字幕记录…\n", "meta")
+            else:
+                for ts_str, en_s, zh_s in items:
+                    txt.insert("end", f"[{ts_str}] ", "meta")
+                    if zh_s:
+                        txt.insert("end", f"{zh_s}\n", "zh")
+                    if en_s:
+                        txt.insert("end", f"  {en_s}\n", "en")
+                    txt.insert("end", "\n")
+            txt.see("end")
+            txt.config(state="disabled")
+        except Exception:
+            pass
+
+    def toggle_history(self, show=None):
+        """切换最近 20 条双语字幕历史面板，返回当前是否打开。"""
+        is_open = False
+        if self._history_win is not None:
+            try:
+                is_open = bool(self._history_win.winfo_exists())
+            except Exception:
+                is_open = False
+
+        target = (not is_open) if show is None else bool(show)
+
+        def _close_panel():
+            hw = self._history_win
+            self._history_win = None
+            self._history_text = None
+            if hw is not None:
+                try:
+                    hw.destroy()
+                except Exception:
+                    pass
+
+        def _open_panel():
+            if self._closed:
+                return
+            if self._history_win is not None:
+                try:
+                    if self._history_win.winfo_exists():
+                        self._refresh_history_view()
+                        self._history_win.lift()
+                        return
+                except Exception:
+                    pass
+            hw = tk.Toplevel(self.win)
+            hw.title("LivePot 字幕历史（最近 20 条）")
+            hw.configure(bg="#181818")
+            try:
+                hw.wm_attributes("-topmost", True)
+            except Exception:
+                pass
+            top = tk.Frame(hw, bg="#181818", padx=10, pady=6)
+            top.pack(fill="x")
+            tk.Label(
+                top,
+                text="最近 20 条双语字幕",
+                fg="#CCCCCC",
+                bg="#181818",
+                font=("Microsoft YaHei UI", 10, "bold"),
+            ).pack(side="left")
+            hbtn = dict(
+                bg="#2A2A2A",
+                fg="#E0E0E0",
+                activebackground="#444444",
+                activeforeground="#FFFFFF",
+                bd=0,
+                padx=8,
+                pady=2,
+                font=("Microsoft YaHei UI", 9),
+                cursor="hand2",
+            )
+            tk.Button(top, text="关闭", command=lambda: self.toggle_history(False), **hbtn).pack(side="right", padx=(4, 0))
+            tk.Button(top, text="复制全部", command=self.copy_history, **hbtn).pack(side="right", padx=4)
+
+            body = tk.Frame(hw, bg="#141414")
+            body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+            sb = tk.Scrollbar(body)
+            sb.pack(side="right", fill="y")
+            txt = tk.Text(
+                body,
+                bg="#141414",
+                fg="#EAEAEA",
+                insertbackground="#FFFFFF",
+                bd=0,
+                highlightthickness=0,
+                wrap="word",
+                font=("Microsoft YaHei UI", 10),
+                yscrollcommand=sb.set,
+            )
+            txt.pack(side="left", fill="both", expand=True)
+            sb.config(command=txt.yview)
+            txt.tag_configure("meta", foreground="#808080", font=("Microsoft YaHei UI", 9))
+            txt.tag_configure("zh", foreground="#FFFFFF", font=("Microsoft YaHei UI", 11, "bold"))
+            txt.tag_configure("en", foreground="#B0B0B0", font=("Microsoft YaHei UI", 9))
+
+            hw.protocol("WM_DELETE_WINDOW", lambda: self.toggle_history(False))
+            self._history_win = hw
+            self._history_text = txt
+
+            try:
+                hw.update_idletasks()
+                sw = max(320, self.win.winfo_screenwidth())
+                sh = max(240, self.win.winfo_screenheight())
+                pw, ph = min(600, max(360, sw - 40)), min(340, max(200, sh - 80))
+                base_x = self._win_x if self._win_x is not None else (sw - pw) // 2
+                base_y = (self._win_y - ph - 12) if self._win_y is not None else (sh - ph) // 2
+                px = max(0, min(int(base_x), max(0, sw - pw)))
+                py = max(0, min(int(base_y), max(0, sh - ph)))
+                hw.geometry(f"{pw}x{ph}+{px}+{py}")
+            except Exception:
+                pass
+            self._refresh_history_view()
+
+        fn = _open_panel if target else _close_panel
+        if self._is_main_thread():
+            fn()
+        else:
+            self._run_ui(fn)
+        return target
 
     def set_font(self, px):
         px = max(14, min(64, int(px)))
@@ -171,7 +595,11 @@ class CaptionWindow:
             self._en_lbl.config(font=("Microsoft YaHei UI", self._en_font_px()))
             self._zh_lbl.config(font=("Microsoft YaHei UI", self._font_size, "bold"))
 
-        self._run_ui(_apply)
+        if self._is_main_thread():
+            _apply()
+        else:
+            self._run_ui(_apply)
+        self._notify_state_change()
 
     def set_opacity(self, alpha):
         a = max(0.25, min(1.0, float(alpha)))
@@ -185,7 +613,11 @@ class CaptionWindow:
             except Exception:
                 pass
 
-        self._run_ui(_apply)
+        if self._is_main_thread():
+            _apply()
+        else:
+            self._run_ui(_apply)
+        self._notify_state_change()
 
     def toggle_click_through(self, enabled=None):
         """切换 Windows 点击穿透（WS_EX_TRANSPARENT）。"""
@@ -213,18 +645,37 @@ class CaptionWindow:
         return self._click_through
 
     def reposition(self, x=None, y=None, width=None):
-        """定位到底部居中（或指定位置/宽度）。"""
+        """定位到底部居中（或恢复指定位置/宽度，并安全钳制到当前屏幕边界内）。"""
         def _apply():
             if self._closed:
                 return
             self.win.update_idletasks()
-            sw = self.win.winfo_screenwidth()
-            sh = self.win.winfo_screenheight()
-            w = int(width) if width else min(1160, max(640, int(sw * 0.72)))
-            h = max(130, self._font_size * 4 + 36)
-            px = int(x) if x is not None else max(0, (sw - w) // 2)
-            py = int(y) if y is not None else max(0, sh - h - 76)
-            wrap = max(480, w - 48)
+            sw = max(320, self.win.winfo_screenwidth())
+            sh = max(240, self.win.winfo_screenheight())
+            if width is not None:
+                try:
+                    w = int(width)
+                except (TypeError, ValueError):
+                    w = min(1160, max(640, int(sw * 0.72)))
+            else:
+                w = min(1160, max(640, int(sw * 0.72)))
+            w = max(360, min(w, sw))
+            h = min(sh, max(130, self._font_size * 4 + 36))
+            try:
+                px = int(x) if x is not None else max(0, (sw - w) // 2)
+            except (TypeError, ValueError):
+                px = max(0, (sw - w) // 2)
+            try:
+                py = int(y) if y is not None else max(0, sh - h - 76)
+            except (TypeError, ValueError):
+                py = max(0, sh - h - 76)
+            px = max(0, min(px, max(0, sw - w)))
+            py = max(0, min(py, max(0, sh - h)))
+
+            self._win_x = px
+            self._win_y = py
+            self._win_w = w
+            wrap = max(320, w - 48)
             self._en_lbl.config(wraplength=wrap)
             self._zh_lbl.config(wraplength=wrap)
             self.win.geometry(f"{w}x{h}+{px}+{py}")
@@ -256,6 +707,19 @@ class CaptionWindow:
             self._destroy_now()
 
     def _destroy_now(self):
+        if self._status_flash_after is not None:
+            try:
+                self.win.after_cancel(self._status_flash_after)
+            except Exception:
+                pass
+            self._status_flash_after = None
+        if self._history_win is not None:
+            try:
+                self._history_win.destroy()
+            except Exception:
+                pass
+            self._history_win = None
+            self._history_text = None
         try:
             if self._owns_root:
                 self.win.quit()

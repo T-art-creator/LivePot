@@ -109,6 +109,9 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
 | `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
 | `--translate` | 开启实时英译中字幕（独立置顶无边框字幕窗；直播延迟约 3~6 秒，抖音视频约 4~8 秒） |
+| `--srt-out 文件` | 导出时间轴对齐的双语 `.srt`（点播可单独离线导出，PotPlayer 同名自动挂载；配合 `--translate` 时边播边录） |
+| `--subtitle-mode {bilingual,zh,en}` | 字幕显示/导出模式：`bilingual` 双语 / `zh` 仅中文 / `en` 仅英文 |
+| `--translate-preset {fast,balanced,accurate}` | 翻译质量预设：`fast` 极速 / `balanced` 均衡 / `accurate` 高精度 |
 
 ---
 
@@ -130,6 +133,7 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 - 翻译后端按 **四级自动回退**：`ollama`（本地）→ `http`（OpenAI 兼容 API）→ `argos`（离线免配置兜底）→ `none`（仅英文字幕）。
 - **零改码接入 Ollama**：默认无需安装 Ollama（直接由离线 `argos` 兜底出中文）；若后续在本机装好 Ollama 并拉取模型（如 `ollama pull qwen2.5:7b-instruct`），**无需修改任何代码**，打开界面 **「翻译设置…」** 确认 `Ollama 地址`（默认 `http://127.0.0.1:11434`）与模型名后点 **「测试后端」** 即可自动命中。
 - **稳定性守卫（0.5.1+）**：取画质与点播下载均内置 45 秒看门狗；翻译器初始化受 20 秒总超时保护且本地 `cache/argos_ready.json` 就绪后不再联网；重复打开窗口会自动检测并提示关闭旧进程。
+- **Phase 2 进阶能力（0.6.0+）**：点播支持一键导出/缓存自动生成同名双语 `.srt`（UTF-8-SIG，PotPlayer 拖动进度条 100% 同步）；内置 `fast/balanced/accurate` 三档质量预设与可自定义电竞/科技术语表；字幕窗自动记忆位置/字号/模式，支持双语/仅中/仅英切换、复制最近一句与回看最近 50 条历史。
 
 ---
 

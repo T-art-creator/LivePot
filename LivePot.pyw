@@ -61,7 +61,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -243,6 +243,14 @@ def _translate_cfg():
         "font_size": 28,
         "opacity": 0.85,
         "lower_quality_audio": False,
+        "quality_preset": "balanced",
+        "display_mode": "bilingual",
+        "glossary_enabled": True,
+        "glossary": {},
+        "auto_export_srt": False,
+        "win_x": None,
+        "win_y": None,
+        "win_w": None,
     }
     base.update({k: v for k, v in raw.items() if v is not None})
     return base
@@ -1329,6 +1337,26 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
         saved = _pot_saved_ms(dest)
         if saved > 5000:
             log(f"PotPlayer 记着上次看到 {_fmt_ms(saved)}，打开后会接着播。")
+        # Phase 2：勾选「点播自动导出同名双语 .srt」时，播前生成同名 .srt 让 PotPlayer 自动挂载并时间轴对齐
+        try:
+            tcfg = _translate_cfg()
+            if tcfg.get("auto_export_srt") and asr_engine is not None and FFMPEG:
+                srt_target = dest.with_suffix(".srt")
+                if not srt_target.exists():
+                    log(f"正在生成同名双语字幕：{srt_target.name}（生成后 PotPlayer 拖动进度条 100% 同步）…")
+                    res = asr_engine.export_bilingual_srt(
+                        str(dest),
+                        str(srt_target),
+                        cfg=tcfg,
+                        ffmpeg_path=FFMPEG,
+                        mode=tcfg.get("display_mode", "bilingual"),
+                        log_fn=log,
+                    )
+                    log(f"同名双语字幕已就绪：{srt_target.name}（{res.get('count', 0)} 条，ASR {res.get('asr_sec', 0):.1f}s + 翻译 {res.get('trans_sec', 0):.1f}s）")
+                else:
+                    log(f"复用已有同名双语字幕：{srt_target.name}")
+        except Exception as exc:
+            log(f"自动导出双语字幕失败（不影响播放）：{exc}")
         _set_last_media(
             stream_url=str(dest),
             proxy=None,
@@ -1717,7 +1745,8 @@ def resolve_caption_source(media_info=None, tcfg=None):
 
 
 def start_live_caption(on_caption=None, on_status=None, tcfg=None,
-                       wait_timeout=180.0, stop_flag=None):
+                       wait_timeout=180.0, stop_flag=None, srt_out=None,
+                       subtitle_mode=None):
     """等待 _media_ready 就绪后启动 asr_engine 字幕流水线，返回 CaptionController 或 None。"""
     if asr_engine is None:
         msg = "未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）"
@@ -1750,7 +1779,8 @@ def start_live_caption(on_caption=None, on_status=None, tcfg=None,
     if not media:
         return None
 
-    tcfg = tcfg or _translate_cfg()
+    tcfg = dict(tcfg or _translate_cfg())
+    mode = subtitle_mode or tcfg.get("display_mode") or "bilingual"
 
     def _resolve():
         return resolve_caption_source(media, tcfg)
@@ -1766,6 +1796,57 @@ def start_live_caption(on_caption=None, on_status=None, tcfg=None,
         realtime=bool(media.get("is_vod")),
         headers=media.get("headers") or {},
         ffmpeg_path=FFMPEG,
+        srt_out=srt_out,
+        subtitle_mode=mode,
+    )
+
+
+def export_srt_for_url(url, quality_name="best", srt_out=None, proxy=None,
+                       tcfg=None, mode=None, on_progress=None):
+    """为点播链接或本地视频生成时间轴对齐的双语 .srt 文件，返回统计字典。"""
+    if asr_engine is None:
+        raise RuntimeError("未安装 faster-whisper，请执行：pip install faster-whisper")
+    if not FFMPEG:
+        raise RuntimeError("未找到 ffmpeg，无法提取音频导出字幕。")
+    tcfg = dict(tcfg or _translate_cfg())
+    mode = mode or tcfg.get("display_mode") or "bilingual"
+
+    p_local = Path(str(url))
+    if p_local.is_file():
+        media_src = str(p_local)
+        dest_srt = Path(srt_out) if srt_out else p_local.with_suffix(".srt")
+        return asr_engine.export_bilingual_srt(
+            media_src, str(dest_srt), cfg=tcfg, ffmpeg_path=FFMPEG,
+            mode=mode, log_fn=log, on_progress=on_progress,
+        )
+
+    url = normalize_url(url)
+    platform = detect_platform(url)
+    if not is_vod(url):
+        raise RuntimeError("离线导出时间轴对齐 .srt 仅适用于点播视频或本地视频；直播请配合 --translate --srt-out 边播边录。")
+
+    if platform == "douyin" and douyin_mod is not None:
+        play_url, meta, _label = douyin_mod.resolve(url, quality_name or "best")
+        media_src = _proxied(play_url)
+        vid = douyin_mod.video_id(url) or hashlib.md5(url.encode("utf-8")).hexdigest()[:10]
+        dest_srt = Path(srt_out) if srt_out else (CACHE_DIR / f"douyin_{vid}.srt")
+        dest_srt.parent.mkdir(parents=True, exist_ok=True)
+        return asr_engine.export_bilingual_srt(
+            media_src, str(dest_srt), cfg=tcfg, ffmpeg_path=FFMPEG,
+            proxy=None, mode=mode, log_fn=log, on_progress=on_progress,
+        )
+
+    # B站 / YouTube 等点播：优先复用 cache 里的视频文件，否则先下载再导出同名 .srt
+    if quality_name in ("smart", "智能"):
+        quality_name, _why = pick_smart(url, proxy)
+    dest_vid = _cache_file(url, quality_name or "best")
+    if not dest_vid.exists() or dest_vid.stat().st_size < 1024:
+        dest_vid = _download_vod(url, quality_name or "best", proxy=proxy, dest=dest_vid)
+    dest_srt = Path(srt_out) if srt_out else dest_vid.with_suffix(".srt")
+    dest_srt.parent.mkdir(parents=True, exist_ok=True)
+    return asr_engine.export_bilingual_srt(
+        str(dest_vid), str(dest_srt), cfg=tcfg, ffmpeg_path=FFMPEG,
+        proxy=None, mode=mode, log_fn=log, on_progress=on_progress,
     )
 
 
@@ -1921,6 +2002,12 @@ def cli_main():
                              "pipe=边下边播（起播快、不能拖）")
     parser.add_argument("--translate", action="store_true",
                         help="开启实时英译中字幕（独立置顶字幕窗）")
+    parser.add_argument("--srt-out",
+                        help="导出双语 .srt 字幕路径（点播可单独导出时间轴对齐 .srt；配合 --translate 时直播边播边录）")
+    parser.add_argument("--subtitle-mode", choices=["bilingual", "zh", "en"],
+                        help="字幕显示/导出模式：bilingual=双语 / zh=仅中文 / en=仅英文")
+    parser.add_argument("--translate-preset", choices=["fast", "balanced", "accurate"],
+                        help="翻译质量档位：fast=极速 / balanced=均衡 / accurate=高精度")
     args = parser.parse_args()
 
     if getattr(args, "vod_mode", None):
@@ -1958,6 +2045,30 @@ def cli_main():
         return
 
     proxy = DEFAULT_PROXY if args.proxy else None
+
+    # 纯离线点播导出双语 .srt 模式（传了 --srt-out 且未同时传 --translate）
+    if getattr(args, "srt_out", None) and not getattr(args, "translate", False):
+        tcfg = _translate_cfg()
+        if getattr(args, "subtitle_mode", None):
+            tcfg["display_mode"] = args.subtitle_mode
+        if getattr(args, "translate_preset", None):
+            tcfg["quality_preset"] = args.translate_preset
+        try:
+            res = export_srt_for_url(
+                args.url,
+                quality_name=args.quality,
+                srt_out=args.srt_out,
+                proxy=proxy,
+                tcfg=tcfg,
+                mode=tcfg.get("display_mode", "bilingual"),
+            )
+            log(f"双语字幕导出完成：{res['srt_path']}（{res['count']} 条，时长 {res['duration_sec']:.1f}s，"
+                f"ASR {res['asr_sec']:.2f}s + 翻译 {res['trans_sec']:.2f}s，后端={res['backend']}，设备={res['device']}）")
+            return
+        except Exception as exc:
+            log(f"导出字幕失败：{exc}")
+            sys.exit(1)
+
     platform = detect_platform(args.url)
     log(f"命令行播放：平台={platform_name(platform)}，画质={args.quality}，"
         f"代理={'开' if proxy else '关'}")
@@ -1980,6 +2091,10 @@ def cli_main():
             log("未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）")
         else:
             tcfg = _translate_cfg()
+            if getattr(args, "subtitle_mode", None):
+                tcfg["display_mode"] = args.subtitle_mode
+            if getattr(args, "translate_preset", None):
+                tcfg["quality_preset"] = args.translate_preset
             cap_state = {"ctrl": None, "stop": threading.Event()}
 
             def _cli_stop_caption():
@@ -1992,12 +2107,25 @@ def cli_main():
                     except Exception:
                         pass
 
+            def _cli_save_win_state(st):
+                try:
+                    cur = _translate_cfg()
+                    cur.update(st)
+                    _save_translate_cfg(cur)
+                except Exception:
+                    pass
+
             if caption_window is not None:
                 win = caption_window.CaptionWindow(
                     parent=None,
                     font_size=tcfg.get("font_size", 28),
                     opacity=tcfg.get("opacity", 0.85),
                     on_close=_cli_stop_caption,
+                    display_mode=tcfg.get("display_mode", "bilingual"),
+                    x=tcfg.get("win_x"),
+                    y=tcfg.get("win_y"),
+                    width=tcfg.get("win_w"),
+                    on_state_change=_cli_save_win_state,
                 )
 
                 def _on_cap(en, zh, meta):
@@ -2012,6 +2140,8 @@ def cli_main():
                         on_status=win.set_status,
                         tcfg=tcfg,
                         stop_flag=cap_state["stop"],
+                        srt_out=getattr(args, "srt_out", None),
+                        subtitle_mode=tcfg.get("display_mode", "bilingual"),
                     )
                     if cap_state["stop"].is_set() and ctrl is not None:
                         ctrl.stop()
@@ -2046,7 +2176,13 @@ def cli_main():
                 def _on_cap_cli(en, zh, meta):
                     log(f"[字幕#{meta['index']}] EN: {en}" + (f" | ZH: {zh}" if zh else ""))
 
-                ctrl = start_live_caption(on_caption=_on_cap_cli, tcfg=tcfg, stop_flag=cap_state["stop"])
+                ctrl = start_live_caption(
+                    on_caption=_on_cap_cli,
+                    tcfg=tcfg,
+                    stop_flag=cap_state["stop"],
+                    srt_out=getattr(args, "srt_out", None),
+                    subtitle_mode=tcfg.get("display_mode", "bilingual"),
+                )
                 cap_state["ctrl"] = ctrl
                 try:
                     while not _play_done.is_set():
@@ -2348,18 +2484,22 @@ def run_gui():
     # --- 播放与实时翻译 ---
     play_frame = ttk.Frame(root, padding=(12, 0))
     play_frame.pack(fill="x")
-    play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=22)
+    play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=20)
     play_btn.pack(side="left", pady=(0, 8))
     _tcfg_init = _translate_cfg()
     translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
     translate_chk = ttk.Checkbutton(play_frame, text="实时翻译（英→中）", variable=translate_var)
-    translate_chk.pack(side="left", padx=(10, 4), pady=(0, 8))
+    translate_chk.pack(side="left", padx=(8, 4), pady=(0, 8))
     translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
     translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
+    export_srt_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     stop_cap_btn = ttk.Button(play_frame, text="停止字幕")
-    stop_cap_btn.pack(side="left", padx=(0, 6), pady=(0, 8))
+    stop_cap_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    unlock_ct_btn = ttk.Button(play_frame, text="解除穿透")
+    unlock_ct_btn.pack(side="left", padx=(0, 6), pady=(0, 8))
     info_var = tk.StringVar(value="")
-    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=6)
+    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=4)
 
     # --- 收藏区 ---
     fav_frame = ttk.LabelFrame(root, text="收藏", padding=8)
@@ -2440,8 +2580,8 @@ def run_gui():
     def _open_translate_settings():
         tcfg = _translate_cfg()
         dlg = tk.Toplevel(root)
-        dlg.title("实时翻译设置（英→中）")
-        dlg.geometry("510x495")
+        dlg.title("实时翻译设置（英→中 · Phase 2）")
+        dlg.geometry("540x655")
         dlg.resizable(False, False)
         dlg.transient(root)
         dlg.grab_set()
@@ -2452,18 +2592,47 @@ def run_gui():
         row = 0
         def _add_row(label, widget_fn):
             nonlocal row
-            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
             w = widget_fn(frm)
-            w.grid(row=row, column=1, sticky="ew", pady=4)
+            w.grid(row=row, column=1, sticky="ew", pady=3)
             row += 1
             return w
 
         frm.columnconfigure(1, weight=1)
 
+        preset_labels = {
+            "fast": "fast（极速低延迟 · tiny.en）",
+            "balanced": "balanced（均衡推荐 · small.en）",
+            "accurate": "accurate（高精度 · beam=3）",
+        }
+        cur_preset = str(tcfg.get("quality_preset") or "balanced")
+        preset_var = tk.StringVar(value=preset_labels.get(cur_preset, preset_labels["balanced"]))
+        preset_box = _add_row("质量档位：", lambda p: ttk.Combobox(
+            p, textvariable=preset_var, state="readonly",
+            values=list(preset_labels.values())))
+
         model_var = tk.StringVar(value=str(tcfg.get("model") or "small.en"))
         _add_row("ASR 模型：", lambda p: ttk.Combobox(
             p, textvariable=model_var, state="readonly",
             values=["tiny.en", "base.en", "small.en", "medium.en"]))
+
+        def _on_preset_pick(*_):
+            key = preset_var.get().split("（", 1)[0].strip()
+            if asr_engine is not None and key in getattr(asr_engine, "QUALITY_PRESETS", {}):
+                model_var.set(asr_engine.QUALITY_PRESETS[key]["model"])
+
+        preset_box.bind("<<ComboboxSelected>>", _on_preset_pick)
+
+        mode_labels = {
+            "bilingual": "bilingual（双语：上英下中）",
+            "zh": "zh（仅中文）",
+            "en": "en（仅英文）",
+        }
+        cur_mode = str(tcfg.get("display_mode") or "bilingual")
+        mode_var = tk.StringVar(value=mode_labels.get(cur_mode, mode_labels["bilingual"]))
+        _add_row("字幕模式：", lambda p: ttk.Combobox(
+            p, textvariable=mode_var, state="readonly",
+            values=list(mode_labels.values())))
 
         device_var = tk.StringVar(value=str(tcfg.get("device") or "auto"))
         _add_row("计算设备：", lambda p: ttk.Combobox(
@@ -2496,9 +2665,24 @@ def run_gui():
         opacity_var = tk.DoubleVar(value=float(tcfg.get("opacity") or 0.85))
         _add_row("窗体透明度（0.3~1.0）：", lambda p: ttk.Entry(p, textvariable=opacity_var))
 
+        chk_row = ttk.Frame(frm)
+        chk_row.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
         lower_q_var = tk.BooleanVar(value=bool(tcfg.get("lower_quality_audio", False)))
-        ttk.Checkbutton(frm, text="翻译时降档拉音频（高码率直播省带宽）",
-                        variable=lower_q_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 4))
+        ttk.Checkbutton(chk_row, text="翻译时降档拉音频", variable=lower_q_var).pack(side="left", padx=(0, 10))
+        auto_srt_var = tk.BooleanVar(value=bool(tcfg.get("auto_export_srt", False)))
+        ttk.Checkbutton(chk_row, text="点播缓存自动生成同名双语 .srt", variable=auto_srt_var).pack(side="left", padx=(0, 10))
+        glossary_en_var = tk.BooleanVar(value=bool(tcfg.get("glossary_enabled", True)))
+        ttk.Checkbutton(chk_row, text="启用术语表", variable=glossary_en_var).pack(side="left")
+        row += 1
+
+        ttk.Label(frm, text="自定义术语表（每行 英文=中文，覆盖内置电竞/科技词库）：",
+                  font=("Microsoft YaHei UI", 9)).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        row += 1
+        gloss_text = tk.Text(frm, height=4, font=("Consolas", 9))
+        gloss_text.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        cur_gloss = tcfg.get("glossary") if isinstance(tcfg.get("glossary"), dict) else {}
+        if cur_gloss:
+            gloss_text.insert("1.0", "\n".join(f"{k}={v}" for k, v in cur_gloss.items()))
         row += 1
 
         # 当前生效后端状态行 + 「测试后端」按钮
@@ -2519,6 +2703,18 @@ def run_gui():
         ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
         row += 1
 
+        def _parse_glossary():
+            out_g = {}
+            for line in gloss_text.get("1.0", "end").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k and v:
+                    out_g[k] = v
+            return out_g
+
         def _collect_cfg():
             try:
                 fpx = max(14, min(64, int(font_var.get())))
@@ -2528,9 +2724,13 @@ def run_gui():
                 op = max(0.25, min(1.0, float(opacity_var.get())))
             except Exception:
                 op = 0.85
+            p_key = preset_var.get().split("（", 1)[0].strip() or "balanced"
+            m_key = mode_var.get().split("（", 1)[0].strip() or "bilingual"
             out = _translate_cfg()
             out.update({
                 "enabled": bool(translate_var.get()),
+                "quality_preset": p_key,
+                "display_mode": m_key,
                 "model": model_var.get().strip() or "small.en",
                 "device": device_var.get().strip() or "auto",
                 "translator": backend_var.get().strip() or "ollama",
@@ -2542,6 +2742,9 @@ def run_gui():
                 "font_size": fpx,
                 "opacity": round(op, 2),
                 "lower_quality_audio": bool(lower_q_var.get()),
+                "auto_export_srt": bool(auto_srt_var.get()),
+                "glossary_enabled": bool(glossary_en_var.get()),
+                "glossary": _parse_glossary(),
             })
             return out
 
@@ -2584,10 +2787,13 @@ def run_gui():
             new_cfg = _collect_cfg()
             try:
                 _save_translate_cfg(new_cfg)
-                log(f"翻译设置已保存：模型={new_cfg['model']}，设备={new_cfg['device']}，后端={new_cfg['translator']}")
+                log(f"翻译设置已保存：档位={new_cfg['quality_preset']}，模型={new_cfg['model']}，"
+                    f"模式={new_cfg['display_mode']}，设备={new_cfg['device']}，后端={new_cfg['translator']}")
                 if caption_state.get("win") is not None:
                     caption_state["win"].set_font(new_cfg["font_size"])
                     caption_state["win"].set_opacity(new_cfg["opacity"])
+                    if hasattr(caption_state["win"], "set_mode"):
+                        caption_state["win"].set_mode(new_cfg["display_mode"])
             except Exception as exc:
                 messagebox.showerror("保存失败", str(exc))
                 return
@@ -2595,6 +2801,66 @@ def run_gui():
 
         ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(btns, text="保存", command=_save).pack(side="right")
+
+    def _persist_caption_win_state(st):
+        try:
+            cur = _translate_cfg()
+            cur.update(st)
+            _save_translate_cfg(cur)
+        except Exception:
+            pass
+
+    def _unlock_caption_click_through():
+        win = caption_state.get("win")
+        if win is not None:
+            win.toggle_click_through(False)
+            log("已解除字幕窗点击穿透，可正常拖动或调整字号。")
+        else:
+            log("当前没有打开的字幕窗。")
+
+    def _do_export_srt():
+        from tkinter import filedialog
+        raw = url_var.get().strip()
+        if not raw:
+            messagebox.showwarning("提示", "请先粘贴点播视频链接（B站 / 抖音 / YouTube）。")
+            return
+        url = normalize_url(raw)
+        if not is_vod(url) and not Path(raw).is_file():
+            messagebox.showinfo("提示", "离线导出时间轴对齐的 .srt 仅适用于点播视频或本地视频；直播请勾选「实时翻译」查看实时字幕。")
+            return
+        srt_path = filedialog.asksaveasfilename(
+            title="保存双语字幕 (.srt)",
+            defaultextension=".srt",
+            initialdir=str(CACHE_DIR if CACHE_DIR.exists() else BASE),
+            filetypes=[("SRT 字幕", "*.srt"), ("所有文件", "*.*")],
+        )
+        if not srt_path:
+            return
+        proxy = DEFAULT_PROXY if proxy_var.get() else None
+        quality = _selected_quality()
+        export_srt_btn.config(state="disabled")
+        info_var.set("正在导出双语 .srt（提取音频 + ASR + 翻译）…")
+
+        def worker():
+            try:
+                res = export_srt_for_url(
+                    raw if Path(raw).is_file() else url,
+                    quality_name=quality,
+                    srt_out=srt_path,
+                    proxy=proxy,
+                    tcfg=_translate_cfg(),
+                    on_progress=lambda m: root.after(0, lambda msg=m: info_var.set(msg)),
+                )
+                msg = (f"双语字幕已导出：\n{res['srt_path']}\n\n"
+                       f"共 {res['count']} 条，时长 {res['duration_sec']:.1f}s\n"
+                       f"ASR {res['asr_sec']:.2f}s + 翻译 {res['trans_sec']:.2f}s（{res['backend']} / {res['device']}）")
+                log(f"导出双语 SRT 成功：{res['srt_path']}（{res['count']} 条）")
+                root.after(0, lambda: (export_srt_btn.config(state="normal"), info_var.set("导出双语 SRT 完成"), messagebox.showinfo("导出完成", msg)))
+            except Exception as exc:
+                log(f"导出双语 SRT 失败：{exc}")
+                root.after(0, lambda err=str(exc): (export_srt_btn.config(state="normal"), info_var.set("导出 SRT 失败"), messagebox.showerror("导出失败", err)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _start_caption_for_gui():
         _stop_caption(silent=True)
@@ -2614,6 +2880,11 @@ def run_gui():
             font_size=tcfg.get("font_size", 28),
             opacity=tcfg.get("opacity", 0.85),
             on_close=lambda: _stop_caption(silent=False),
+            display_mode=tcfg.get("display_mode", "bilingual"),
+            x=tcfg.get("win_x"),
+            y=tcfg.get("win_y"),
+            width=tcfg.get("win_w"),
+            on_state_change=_persist_caption_win_state,
         )
         caption_state["win"] = win
 
@@ -2626,6 +2897,7 @@ def run_gui():
                 on_status=win.set_status,
                 tcfg=tcfg,
                 stop_flag=stop_ev,
+                subtitle_mode=tcfg.get("display_mode", "bilingual"),
             )
             if stop_ev.is_set() and ctrl is not None:
                 ctrl.stop()
@@ -2925,7 +3197,9 @@ def run_gui():
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
     translate_cfg_btn.config(command=_open_translate_settings)
+    export_srt_btn.config(command=_do_export_srt)
     stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
+    unlock_ct_btn.config(command=_unlock_caption_click_through)
     cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
     pick_ck_btn.config(command=_pick_cookie_file)
     check_login_btn.config(command=_check_login)
