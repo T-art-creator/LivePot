@@ -23,7 +23,9 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
-| 收藏 | 保存主播链接与首选画质，一键播放，可生成桌面快捷方式 |
+| 收藏 | 保存主播链接、分组与首选画质，支持搜索筛选、双击一键播、生成桌面快捷方式 |
+| 播放历史 | 记录最近 30 条播放（`history.json` 自动去重并回填点播续播位置），支持双击重播与转入收藏 |
+| 分享文案 & 托盘热键 | 支持整段粘贴手机 App 分享口令自动提链；纯 Win32 零依赖系统托盘（最小化到托盘）+ 全局热键 `Ctrl+Alt+P` 一键播剪贴板链接 |
 | 智能画质 | 首次使用探测 CPU/内存/GPU/屏幕/带宽，写入 `env.json` 缓存 6 小时 |
 | 诊断报告 | `--diagnose --out report.md` 生成脱敏报告，直接贴 issue |
 | 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
@@ -112,6 +114,7 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--srt-out 文件` | 导出时间轴对齐的双语 `.srt`（点播可单独离线导出，PotPlayer 同名自动挂载；配合 `--translate` 时边播边录） |
 | `--subtitle-mode {bilingual,zh,en}` | 字幕显示/导出模式：`bilingual` 双语 / `zh` 仅中文 / `en` 仅英文 |
 | `--translate-preset {fast,balanced,accurate}` | 翻译质量预设：`fast` 极速 / `balanced` 均衡 / `accurate` 高精度 |
+| `--force-new` | 跳过单实例检测，强制新开一个 GUI 窗口（调试用） |
 
 ---
 
@@ -146,7 +149,8 @@ LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
 douyin.py            抖音视频解析（Playwright 驱动本机 Edge 抓档位）
 asr_engine.py        实时语音转写与四级英译中引擎（faster-whisper + Ollama/API/Argos）
-caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透）
+caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透/模式切换/历史）
+win_tray.py          纯 Win32 系统托盘、Ctrl+Alt+P 全局热键与分享文案提链（零外部依赖）
 bili_login.py        B 站扫码登录，写 cookies.txt
 env_probe.py         独立硬件/网络探测脚本
 使用说明.md           中文使用手册

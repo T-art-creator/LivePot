@@ -54,14 +54,21 @@ try:
 except Exception:
     caption_window = None
 
+try:
+    import win_tray
+except Exception:
+    win_tray = None
+
 BASE = Path(__file__).resolve().parent
 FAV_FILE = BASE / "favorites.json"
+HISTORY_FILE = BASE / "history.json"
+HISTORY_LIMIT = 30
 LOG_FILE = BASE / "run.log"
 CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -262,6 +269,24 @@ def _save_translate_cfg(tcfg):
     CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _ui_cfg():
+    cfg = _load_config()
+    raw = cfg.get("ui") if isinstance(cfg.get("ui"), dict) else {}
+    base = {
+        "minimize_to_tray": False,
+        "hotkey_enabled": False,
+        "clipboard_hint": True,
+    }
+    base.update({k: v for k, v in raw.items() if v is not None})
+    return base
+
+
+def _save_ui_cfg(ucfg):
+    cfg = _load_config()
+    cfg["ui"] = dict(ucfg)
+    CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _write_log(line):
     try:
         with _log_lock:
@@ -342,6 +367,12 @@ def normalize_url(url):
     """
     if not url:
         return url
+    url = url.strip()
+    # 手机 App 分享文案提取（如 "4.15 ... https://v.douyin.com/xxx/ 复制打开抖音"）
+    if win_tray is not None and (any(c.isspace() for c in url) or not url.startswith(("http://", "https://"))):
+        extracted = win_tray.extract_supported_url(url)
+        if extracted:
+            url = extracted
     p = urllib.parse.urlparse(url)
     host = (p.netloc or "").lower()
 
@@ -1374,6 +1405,7 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
         pos = _pot_saved_ms(dest)
         if pos > 5000:
             log(f"看到 {_fmt_ms(pos)}，已记录，下次同档重播会继续。")
+            update_history_position(url, quality_name, pos)
         log("播放结束。")
         if on_done:
             on_done()
@@ -1606,39 +1638,56 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
         quality_name, why = pick_smart(url, proxy)
         log(f"智能选档：{why}")
 
+    def _finish_play(route):
+        try:
+            pos_ms = 0
+            if is_vod(url) and route == "vod-cache-file":
+                pos_ms = _pot_saved_ms(_cache_file(url, quality_name or "best"))
+            record_history(
+                url=url,
+                quality=quality_name or "best",
+                platform=platform,
+                route=route,
+                proxy=bool(proxy),
+                position_ms=pos_ms,
+            )
+        except Exception:
+            pass
+        return route
+
     if is_vod(url):
         if platform == "douyin" and douyin_mod is not None:
             try:
-                return _play_douyin(url, quality_name, proxy, on_done, on_error=on_error)
+                return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error))
             except Exception as exc:
                 log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         mode = str(_load_config().get("vod_mode") or "cache").lower()
         if mode == "cache":
-            return _play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error)
+            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error))
         try:
-            return _play_ytdlp(url, proxy, on_done, quality_name)
+            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
         except Exception as exc:
             log(f"yt-dlp 直链失败：{exc}，改用 streamlink 重试。")
-            return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
+            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
 
     if platform == "huya":
         try:
-            return _play_huya(url, quality_name, proxy, on_done)
+            return _finish_play(_play_huya(url, quality_name, proxy, on_done))
         except huya.OfflineError:
             raise
         except Exception as exc:
             log(f"虎牙旧方案失败：{exc}，改用 streamlink 重试。")
             try:
-                return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
+                return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
             except Exception as exc2:
                 log(f"streamlink 失败：{exc2}，改用 yt-dlp 兜底。")
-                return _play_ytdlp(url, proxy, on_done, quality_name)
+                return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
     else:
         try:
-            return _play_streamlink(url, quality_name, proxy, on_done, on_error=on_error)
+            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
         except Exception as exc:
             log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
-            return _play_ytdlp(url, proxy, on_done, quality_name)
+            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
 
 
 def resolve_caption_source(media_info=None, tcfg=None):
@@ -1870,6 +1919,82 @@ def save_favorites(items):
 
 
 # ---------------------------------------------------------------------------
+# 播放历史（最近 30 条，按 url+quality 去重，支持回填点播续播位置）
+# ---------------------------------------------------------------------------
+
+_HISTORY_LOCK = threading.Lock()
+
+
+def load_history():
+    with _HISTORY_LOCK:
+        if HISTORY_FILE.exists():
+            try:
+                data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+                items = data.get("history", data) if isinstance(data, dict) else data
+                return list(items) if isinstance(items, list) else []
+            except Exception:
+                return []
+        return []
+
+
+def save_history(items):
+    with _HISTORY_LOCK:
+        clipped = list(items)[:HISTORY_LIMIT]
+        HISTORY_FILE.write_text(
+            json.dumps({"history": clipped}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+
+def record_history(url, quality="best", platform="", route="", proxy=False,
+                   title="", author="", position_ms=0):
+    """记录一条成功播放的历史：按 (url, quality) 去重并置顶，最多保留 HISTORY_LIMIT 条。"""
+    url = normalize_url(url)
+    if not url:
+        return []
+    platform = platform or detect_platform(url)
+    items = load_history()
+    prev_title, prev_author, prev_pos = "", "", 0
+    kept = []
+    for it in items:
+        if it.get("url") == url and (it.get("quality") or "best") == (quality or "best"):
+            prev_title = prev_title or it.get("title", "")
+            prev_author = prev_author or it.get("author", "")
+            prev_pos = max(prev_pos, int(it.get("position_ms") or 0))
+            continue
+        kept.append(it)
+    entry = {
+        "title": title or prev_title,
+        "author": author or prev_author,
+        "url": url,
+        "platform": platform,
+        "quality": quality or "best",
+        "route": route or "",
+        "proxy": bool(proxy),
+        "ts": time.time(),
+        "position_ms": int(position_ms or prev_pos or 0),
+    }
+    kept.insert(0, entry)
+    save_history(kept)
+    return kept[:HISTORY_LIMIT]
+
+
+def update_history_position(url, quality, position_ms):
+    if not position_ms or position_ms <= 0:
+        return
+    url = normalize_url(url)
+    items = load_history()
+    changed = False
+    for it in items:
+        if it.get("url") == url and (it.get("quality") or "best") == (quality or "best"):
+            it["position_ms"] = int(position_ms)
+            changed = True
+            break
+    if changed:
+        save_history(items)
+
+
+# ---------------------------------------------------------------------------
 # 桌面快捷方式
 # ---------------------------------------------------------------------------
 
@@ -2008,6 +2133,8 @@ def cli_main():
                         help="字幕显示/导出模式：bilingual=双语 / zh=仅中文 / en=仅英文")
     parser.add_argument("--translate-preset", choices=["fast", "balanced", "accurate"],
                         help="翻译质量档位：fast=极速 / balanced=均衡 / accurate=高精度")
+    parser.add_argument("--force-new", action="store_true",
+                        help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
 
     if getattr(args, "vod_mode", None):
@@ -2041,7 +2168,7 @@ def cli_main():
     if not args.url:
         print("未提供 --url，打开图形窗口…", flush=True)
         _print_to_stdout = False
-        run_gui()
+        run_gui(force_new=bool(getattr(args, "force_new", False)))
         return
 
     proxy = DEFAULT_PROXY if args.proxy else None
@@ -2389,32 +2516,35 @@ def _clear_gui_pid():
         pass
 
 
-def run_gui():
+def run_gui(force_new=False):
     import tkinter as tk
     from tkinter import ttk, messagebox
 
     root = tk.Tk()
-    root.title(APP_TITLE)
-    root.geometry("760x690")
-    root.minsize(700, 640)
+    root.title(f"{APP_TITLE}  v{VERSION}")
+    root.geometry("820x740")
+    root.minsize(740, 660)
 
     # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
-    others = _find_other_gui_instances()
-    if others:
-        desc = "\n".join(f"  - PID={o['pid']}（版本：{o['version']}）" for o in others[:5])
-        replace = messagebox.askyesno(
-            "检测到已有 LivePot 正在运行",
-            f"检测到以下 LivePot 窗口仍在运行：\n{desc}\n\n"
-            f"点击「是」将关闭旧进程并继续启动当前版本（v{VERSION}）；\n"
-            "点击「否」将退出本次启动，保留原有窗口。",
-            parent=root,
-        )
-        if not replace:
-            root.destroy()
-            return
-        for o in others:
-            _terminate_pid(o["pid"])
-            log(f"已关闭旧 LivePot 进程（PID={o['pid']}，版本={o['version']}）。")
+    if not force_new:
+        others = _find_other_gui_instances()
+        if others:
+            desc = "\n".join(f"  - PID={o['pid']}（版本：{o['version']}）" for o in others[:5])
+            replace = messagebox.askyesno(
+                "检测到已有 LivePot 正在运行",
+                f"检测到以下 LivePot 窗口仍在运行：\n{desc}\n\n"
+                f"点击「是」将关闭旧进程并继续启动当前版本（v{VERSION}）；\n"
+                "点击「否」将切回已有窗口并退出本次启动。",
+                parent=root,
+            )
+            if not replace:
+                if win_tray is not None:
+                    win_tray.bring_window_to_front("LivePot")
+                root.destroy()
+                return
+            for o in others:
+                _terminate_pid(o["pid"])
+                log(f"已关闭旧 LivePot 进程（PID={o['pid']}，版本={o['version']}）。")
     _write_gui_pid()
     atexit.register(_clear_gui_pid)
 
@@ -2429,18 +2559,20 @@ def run_gui():
         style.configure(kind, font=("Microsoft YaHei UI", 10))
 
     # 状态提示
-    status_var = tk.StringVar(value=f"PotPlayer：{'已找到' if POTPLAYER else '未找到'}"
+    status_var = tk.StringVar(value=f"v{VERSION} · PID={os.getpid()}　PotPlayer：{'已找到' if POTPLAYER else '未找到'}"
                                     f"　ffmpeg：{'已找到' if FFMPEG else '未找到'}")
 
     # --- 链接输入 ---
     top = ttk.Frame(root, padding=(12, 10))
     top.pack(fill="x")
-    ttk.Label(top, text="直播间链接：").pack(side="left")
+    ttk.Label(top, text="链接/口令：").pack(side="left")
     url_var = tk.StringVar()
     url_entry = ttk.Entry(top, textvariable=url_var)
-    url_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+    url_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    paste_btn = ttk.Button(top, text="粘贴")
+    paste_btn.pack(side="left", padx=(0, 6))
     proxy_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(top, text="走代理（海外平台用）", variable=proxy_var).pack(side="left", padx=(0, 8))
+    ttk.Checkbutton(top, text="走代理（海外）", variable=proxy_var).pack(side="left", padx=(0, 6))
     fetch_btn = ttk.Button(top, text="获取画质")
     fetch_btn.pack(side="left")
 
@@ -2501,20 +2633,29 @@ def run_gui():
     info_var = tk.StringVar(value="")
     ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=4)
 
-    # --- 收藏区 ---
-    fav_frame = ttk.LabelFrame(root, text="收藏", padding=8)
-    fav_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+    # --- 收藏 / 播放历史（Notebook 双标签页）---
+    nb = ttk.Notebook(root)
+    nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+    fav_frame = ttk.Frame(nb, padding=8)
+    nb.add(fav_frame, text="  收藏  ")
 
     add_row = ttk.Frame(fav_frame)
     add_row.pack(fill="x", pady=(0, 6))
     ttk.Label(add_row, text="主播名：").pack(side="left")
     anchor_var = tk.StringVar()
-    ttk.Entry(add_row, textvariable=anchor_var, width=16).pack(side="left", padx=(0, 6))
+    ttk.Entry(add_row, textvariable=anchor_var, width=14).pack(side="left", padx=(0, 6))
+    ttk.Label(add_row, text="分组：").pack(side="left")
+    fav_group_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=fav_group_var, width=9).pack(side="left", padx=(0, 6))
     ttk.Label(add_row, text="首选画质：").pack(side="left")
     fav_qual_var = tk.StringVar(value="best")
-    ttk.Entry(add_row, textvariable=fav_qual_var, width=12).pack(side="left", padx=(0, 6))
+    ttk.Entry(add_row, textvariable=fav_qual_var, width=10).pack(side="left", padx=(0, 6))
     add_btn = ttk.Button(add_row, text="加收藏")
-    add_btn.pack(side="left")
+    add_btn.pack(side="left", padx=(0, 10))
+    ttk.Label(add_row, text="筛选：").pack(side="left")
+    fav_filter_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=fav_filter_var, width=14).pack(side="left", fill="x", expand=True)
 
     fav_list = tk.Listbox(fav_frame, selectmode="single", font=("Microsoft YaHei UI", 10))
     fav_list.pack(fill="both", expand=True, pady=(0, 6))
@@ -2524,14 +2665,50 @@ def run_gui():
     play_fav_btn = ttk.Button(fav_btns, text="一键播")
     play_fav_btn.pack(side="left")
     del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
-    del_fav_btn.pack(side="left", padx=8)
+    del_fav_btn.pack(side="left", padx=6)
     shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
     shortcut_btn.pack(side="left")
 
-    # --- 日志区 ---
+    # Tab 2：播放历史
+    hist_frame = ttk.Frame(nb, padding=8)
+    nb.add(hist_frame, text="  播放历史（最近30条）  ")
+    hist_list = tk.Listbox(hist_frame, selectmode="single", font=("Microsoft YaHei UI", 10))
+    hist_list.pack(fill="both", expand=True, pady=(0, 6))
+    hist_btns = ttk.Frame(hist_frame)
+    hist_btns.pack(fill="x")
+    hist_play_btn = ttk.Button(hist_btns, text="重播选中")
+    hist_play_btn.pack(side="left")
+    hist_copy_btn = ttk.Button(hist_btns, text="复制链接")
+    hist_copy_btn.pack(side="left", padx=6)
+    hist_to_fav_btn = ttk.Button(hist_btns, text="转入收藏")
+    hist_to_fav_btn.pack(side="left")
+    hist_del_btn = ttk.Button(hist_btns, text="删除此条")
+    hist_del_btn.pack(side="left", padx=6)
+    hist_clear_btn = ttk.Button(hist_btns, text="清空历史")
+    hist_clear_btn.pack(side="right")
+
+    # --- 日志区（带实用工具栏）---
     log_frame = ttk.LabelFrame(root, text="日志", padding=6)
-    log_frame.pack(fill="x", padx=12, pady=(0, 8))
-    log_text = tk.Text(log_frame, height=8, state="disabled", wrap="word",
+    log_frame.pack(fill="x", padx=12, pady=(0, 6))
+    log_bar = ttk.Frame(log_frame)
+    log_bar.pack(fill="x", pady=(0, 4))
+    log_copy_btn = ttk.Button(log_bar, text="复制全部")
+    log_copy_btn.pack(side="left", padx=(0, 4))
+    log_open_btn = ttk.Button(log_bar, text="打开 run.log")
+    log_open_btn.pack(side="left", padx=(0, 4))
+    log_clear_btn = ttk.Button(log_bar, text="清空视图")
+    log_clear_btn.pack(side="left", padx=(0, 4))
+    open_cache_btn = ttk.Button(log_bar, text="打开缓存目录")
+    open_cache_btn.pack(side="left")
+    _ucfg_init = _ui_cfg()
+    tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
+    hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
+    hotkey_chk = ttk.Checkbutton(log_bar, text="热键 Ctrl+Alt+P 播剪贴板", variable=hotkey_var)
+    hotkey_chk.pack(side="right", padx=(6, 0))
+    tray_chk = ttk.Checkbutton(log_bar, text="最小化到托盘", variable=tray_min_var)
+    tray_chk.pack(side="right")
+
+    log_text = tk.Text(log_frame, height=7, state="disabled", wrap="word",
                        font=("Consolas", 9))
     log_text.pack(fill="x")
 
@@ -2540,6 +2717,11 @@ def run_gui():
 
     # --- 状态 ---
     favorites = load_favorites()
+    filtered_favorites = []
+    history_items = load_history()
+    last_meta_cache = {"title": "", "author": "", "url": ""}
+    last_clip_seen = {"url": ""}
+    tray_holder = {"ctrl": None}
     caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
 
     def _stop_caption(silent=False, sync=False):
@@ -3078,6 +3260,7 @@ def run_gui():
         qual_list.selection_set(0)
         author = meta.get("author") or ""
         title = meta.get("title") or ""
+        last_meta_cache.update({"title": title, "author": author, "url": normalize_url(url_var.get().strip())})
         platform = platform_name(meta.get("platform", detect_platform(url_var.get())))
         info_var.set(f"{platform}{(' · ' + author) if author else ''}")
         log(f"获取到 {len(items) - 1} 档画质（平台={platform}，主播={author or '未知'}）。")
@@ -3115,6 +3298,16 @@ def run_gui():
                     on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
                 )
                 log(f"已用播放路线：{route}")
+                # 若有刚获取的标题/作者元信息，顺手回填到最新历史
+                norm_u = normalize_url(url)
+                if last_meta_cache.get("url") == norm_u and (last_meta_cache.get("title") or last_meta_cache.get("author")):
+                    record_history(
+                        url=norm_u, quality=quality, platform=detect_platform(norm_u),
+                        route=route, proxy=bool(proxy),
+                        title=last_meta_cache.get("title", ""),
+                        author=last_meta_cache.get("author", ""),
+                    )
+                root.after(0, _refresh_history_list)
                 if want_translate:
                     root.after(0, _start_caption_for_gui)
             except huya.OfflineError as exc:
@@ -3126,38 +3319,92 @@ def run_gui():
 
         threading.Thread(target=worker, daemon=True).start()
 
-    # --- 收藏操作 ---
-    def _refresh_fav_list():
+    # --- 剪贴板一键粘贴 / 失焦检测 ---
+    def _read_clipboard_url():
+        try:
+            raw = root.clipboard_get()
+        except Exception:
+            return ""
+        if not raw or not isinstance(raw, str):
+            return ""
+        if win_tray is not None:
+            ext = win_tray.extract_supported_url(raw)
+            if ext:
+                return normalize_url(ext)
+        norm = normalize_url(raw.strip())
+        if detect_platform(norm) != "other":
+            return norm
+        return ""
+
+    def _paste_and_fetch():
+        u = _read_clipboard_url()
+        if not u:
+            try:
+                raw = (root.clipboard_get() or "").strip()
+            except Exception:
+                raw = ""
+            if raw:
+                url_var.set(raw)
+                _do_fetch()
+            else:
+                messagebox.showinfo("提示", "剪贴板为空，或未检测到受支持的直播/视频链接。")
+            return
+        url_var.set(u)
+        if needs_proxy(u):
+            proxy_var.set(True)
+        log(f"从剪贴板识别链接：{u}")
+        _do_fetch()
+
+    def _on_focus_in(_event=None):
+        u = _read_clipboard_url()
+        if u and u != normalize_url(url_var.get().strip()) and u != last_clip_seen.get("url"):
+            last_clip_seen["url"] = u
+            status_var.set(f"检测到剪贴板链接（{platform_name(detect_platform(u))}），点「粘贴」即可获取画质")
+
+    # --- 收藏操作（支持搜索过滤与分组）---
+    def _refresh_fav_list(*_):
         fav_list.delete(0, "end")
+        filtered_favorites.clear()
+        kw = fav_filter_var.get().strip().lower()
         for it in favorites:
+            blob = f"{it.get('name','')} {it.get('group','')} {it.get('url','')} {it.get('quality','')}".lower()
+            if kw and kw not in blob:
+                continue
+            filtered_favorites.append(it)
+            grp = f"[{it.get('group')}] " if it.get("group") else ""
             proxy_mark = " · 代理" if it.get("proxy") else ""
-            fav_list.insert("end",
-                            f"{it.get('name','')} | {quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}")
+            fav_list.insert(
+                "end",
+                f"{grp}{it.get('name','')} | {quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}",
+            )
 
     def _add_favorite():
         name = anchor_var.get().strip()
         url = normalize_url(url_var.get().strip())
         quality = fav_qual_var.get().strip() or _selected_quality() or "best"
+        group = fav_group_var.get().strip()
         if not name:
             messagebox.showwarning("提示", "请填主播名。")
             return
         if not url:
             messagebox.showwarning("提示", "请先粘贴直播间链接。")
             return
-        favorites.append({"name": name, "url": url, "quality": quality,
-                          "proxy": bool(proxy_var.get())})
+        item = {"name": name, "url": url, "quality": quality, "proxy": bool(proxy_var.get())}
+        if group:
+            item["group"] = group
+        favorites.append(item)
         save_favorites(favorites)
         _refresh_fav_list()
         anchor_var.set("")
-        log(f"已收藏：{name}（画质 {quality}）。")
+        log(f"已收藏：{name}（画质 {quality}" + (f"，分组 {group}" if group else "") + "）。")
 
     def _selected_favorite():
         sel = fav_list.curselection()
-        if sel and 0 <= sel[0] < len(favorites):
-            return favorites[sel[0]]
+        if sel and 0 <= sel[0] < len(filtered_favorites):
+            return filtered_favorites[sel[0]]
         return None
 
-    def _play_favorite():
+    def _play_favorite(_event=None):
         fav = _selected_favorite()
         if not fav:
             messagebox.showwarning("提示", "请先选中一个收藏。")
@@ -3192,7 +3439,205 @@ def run_gui():
         except Exception as exc:
             messagebox.showerror("失败", str(exc))
 
+    # --- 播放历史操作 ---
+    def _refresh_history_list():
+        nonlocal history_items
+        history_items = load_history()
+        hist_list.delete(0, "end")
+        for it in history_items:
+            t_str = time.strftime("%m-%d %H:%M", time.localtime(it.get("ts") or 0))
+            plat = platform_name(it.get("platform") or detect_platform(it.get("url", "")))
+            title = it.get("title") or it.get("author") or it.get("url", "")
+            if len(title) > 42:
+                title = title[:42] + "…"
+            pos = int(it.get("position_ms") or 0)
+            pos_txt = f" · 上次 {_fmt_ms(pos)}" if pos > 5000 else ""
+            hist_list.insert(
+                "end",
+                f"[{t_str}] {plat} · {title} | {quality_display_name(it.get('quality', 'best'))}{pos_txt}",
+            )
+
+    def _selected_history():
+        sel = hist_list.curselection()
+        if sel and 0 <= sel[0] < len(history_items):
+            return history_items[sel[0]]
+        return None
+
+    def _replay_history(_event=None):
+        it = _selected_history()
+        if not it:
+            messagebox.showwarning("提示", "请先选中一条播放历史。")
+            return
+        proxy_var.set(bool(it.get("proxy")))
+        url_var.set(it["url"])
+        _do_play(it["url"], it.get("quality", "best"))
+
+    def _copy_history_url():
+        it = _selected_history()
+        if not it:
+            return
+        root.clipboard_clear()
+        root.clipboard_append(it["url"])
+        log(f"已复制链接：{it['url']}")
+
+    def _history_to_fav():
+        it = _selected_history()
+        if not it:
+            return
+        name = (it.get("author") or it.get("title") or platform_name(it.get("platform", "")))[:24]
+        favorites.append({
+            "name": name,
+            "url": it["url"],
+            "quality": it.get("quality", "best"),
+            "proxy": bool(it.get("proxy")),
+        })
+        save_favorites(favorites)
+        _refresh_fav_list()
+        log(f"已从历史转入收藏：{name}")
+
+    def _del_history_item():
+        it = _selected_history()
+        if not it:
+            return
+        history_items.remove(it)
+        save_history(history_items)
+        _refresh_history_list()
+
+    def _clear_history():
+        if not history_items:
+            return
+        if not messagebox.askyesno("确认清空", "确定清空全部播放历史？"):
+            return
+        save_history([])
+        _refresh_history_list()
+        log("播放历史已清空。")
+
+    # --- 日志工具栏 ---
+    def _copy_all_log():
+        txt = log_text.get("1.0", "end").strip()
+        if txt:
+            root.clipboard_clear()
+            root.clipboard_append(txt)
+            status_var.set("日志已复制到剪贴板")
+
+    def _open_log_file():
+        if LOG_FILE.exists():
+            try:
+                os.startfile(str(LOG_FILE))
+            except Exception as exc:
+                messagebox.showerror("打开失败", str(exc))
+        else:
+            messagebox.showinfo("提示", "暂无 run.log 文件。")
+
+    def _clear_log_view():
+        log_text.config(state="normal")
+        log_text.delete("1.0", "end")
+        log_text.config(state="disabled")
+
+    def _open_cache_dir():
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(CACHE_DIR))
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc))
+
+    # --- 系统托盘与全局热键（Ctrl+Alt+P）---
+    def _show_main_window():
+        try:
+            root.deiconify()
+            root.state("normal")
+            root.lift()
+            root.focus_force()
+        except Exception:
+            pass
+
+    def _play_clipboard_direct():
+        u = _read_clipboard_url()
+        if not u:
+            log("全局热键触发：剪贴板中未检测到受支持的直播/视频链接。")
+            if tray_holder.get("ctrl"):
+                tray_holder["ctrl"].notify("LivePot", "剪贴板中未识别到直播或视频链接")
+            return
+        url_var.set(u)
+        if needs_proxy(u):
+            proxy_var.set(True)
+        log(f"热键 Ctrl+Alt+P 播放剪贴板链接：{u}")
+        if tray_holder.get("ctrl"):
+            tray_holder["ctrl"].notify("LivePot 正在打开", f"{platform_name(detect_platform(u))}：{u[:48]}")
+        _do_play(u, "smart")
+
+    def _play_latest_history():
+        items = load_history()
+        if not items:
+            _show_main_window()
+            return
+        top_it = items[0]
+        url_var.set(top_it["url"])
+        proxy_var.set(bool(top_it.get("proxy")))
+        _do_play(top_it["url"], top_it.get("quality", "best"))
+
+    def _save_ui_toggles():
+        ucfg = _ui_cfg()
+        ucfg["minimize_to_tray"] = bool(tray_min_var.get())
+        ucfg["hotkey_enabled"] = bool(hotkey_var.get())
+        try:
+            _save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        tc = tray_holder.get("ctrl")
+        if tc is not None:
+            ok = tc.set_hotkey(ucfg["hotkey_enabled"])
+            if ucfg["hotkey_enabled"]:
+                log("全局热键 Ctrl+Alt+P 已启用（一键播放剪贴板链接）。" if ok else "全局热键 Ctrl+Alt+P 注册失败（可能被其他软件占用）。")
+            else:
+                log("全局热键 Ctrl+Alt+P 已关闭。")
+
+    def _on_unmap(_event=None):
+        try:
+            if tray_min_var.get() and tray_holder.get("ctrl") is not None and root.state() == "iconic":
+                root.withdraw()
+                tray_holder["ctrl"].notify("LivePot 已最小化到托盘", "左键托盘图标恢复窗口，右键可快速操作")
+        except Exception:
+            pass
+
+    def _on_main_close():
+        _stop_caption(silent=True, sync=True)
+        tc = tray_holder.get("ctrl")
+        tray_holder["ctrl"] = None
+        if tc is not None:
+            try:
+                tc.stop(timeout=2.0)
+            except Exception:
+                pass
+        _clear_gui_pid()
+        root.destroy()
+
+    if win_tray is not None:
+        try:
+            tc = win_tray.TrayController(
+                tooltip=f"LivePot v{VERSION}",
+                icon_exe=POTPLAYER,
+                menu_items=[
+                    ("显示主窗口", lambda: root.after(0, _show_main_window)),
+                    ("播放最近一条", lambda: root.after(0, _play_latest_history)),
+                    ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
+                    ("---", None),
+                    ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
+                    ("---", None),
+                    ("退出 LivePot", lambda: root.after(0, _on_main_close)),
+                ],
+                on_left_click=lambda: root.after(0, _show_main_window),
+                on_hotkey=lambda: root.after(0, _play_clipboard_direct),
+                hotkey_enabled=bool(hotkey_var.get()),
+                log_fn=log,
+            )
+            if tc.start():
+                tray_holder["ctrl"] = tc
+        except Exception as exc:
+            log(f"系统托盘初始化跳过：{exc}")
+
     # 绑定
+    paste_btn.config(command=_paste_and_fetch)
     fetch_btn.config(command=_do_fetch)
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
@@ -3209,17 +3654,30 @@ def run_gui():
     play_fav_btn.config(command=_play_favorite)
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
+    fav_filter_var.trace_add("write", _refresh_fav_list)
+    fav_list.bind("<Double-Button-1>", _play_favorite)
+    hist_play_btn.config(command=_replay_history)
+    hist_copy_btn.config(command=_copy_history_url)
+    hist_to_fav_btn.config(command=_history_to_fav)
+    hist_del_btn.config(command=_del_history_item)
+    hist_clear_btn.config(command=_clear_history)
+    hist_list.bind("<Double-Button-1>", _replay_history)
+    log_copy_btn.config(command=_copy_all_log)
+    log_open_btn.config(command=_open_log_file)
+    log_clear_btn.config(command=_clear_log_view)
+    open_cache_btn.config(command=_open_cache_dir)
+    tray_chk.config(command=_save_ui_toggles)
+    hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())
-
-    def _on_main_close():
-        _stop_caption(silent=True, sync=True)
-        _clear_gui_pid()
-        root.destroy()
-
+    root.bind("<FocusIn>", _on_focus_in)
+    root.bind("<Unmap>", _on_unmap)
     root.protocol("WM_DELETE_WINDOW", _on_main_close)
 
     _refresh_fav_list()
-    log(f"工具启动。PotPlayer={'OK' if POTPLAYER else '缺失'}，ffmpeg={'OK' if FFMPEG else '缺失'}。")
+    _refresh_history_list()
+    log(f"LivePot v{VERSION} 启动（PID={os.getpid()}，{time.strftime('%Y-%m-%d %H:%M:%S')}）。"
+        f"PotPlayer={'OK' if POTPLAYER else '缺失'}，ffmpeg={'OK' if FFMPEG else '缺失'}，"
+        f"托盘={'OK' if tray_holder.get('ctrl') else '关闭'}。")
     root.after(200, _poll_log)
     root.mainloop()
 

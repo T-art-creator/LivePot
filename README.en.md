@@ -23,7 +23,8 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
 | Seekable playback | Videos play from a local cache file, so the progress bar works |
 | Resume | Remembers where you stopped and picks up there next time |
-| Favorites | Save a room + preferred quality, one-click play, optional desktop shortcut |
+| Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
+| Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
 | Diagnostics | `--diagnose --out report.md` produces a redacted report you can paste into an issue |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
 
@@ -80,6 +81,7 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
 | `--subtitle-mode {bilingual,zh,en}` | caption display/export mode (`bilingual` / `zh` / `en`) |
 | `--translate-preset {fast,balanced,accurate}` | translation quality preset (`fast` / `balanced` / `accurate`) |
+| `--force-new` | bypass single-instance check and open a second GUI window |
 
 ## Videos: cache mode and resume
 
