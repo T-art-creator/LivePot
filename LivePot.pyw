@@ -59,6 +59,11 @@ try:
 except Exception:
     win_tray = None
 
+try:
+    import live_radar
+except Exception:
+    live_radar = None
+
 BASE = Path(__file__).resolve().parent
 FAV_FILE = BASE / "favorites.json"
 HISTORY_FILE = BASE / "history.json"
@@ -68,7 +73,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -426,6 +431,9 @@ def is_vod(url):
     if "youtube.com" in host or "youtu.be" in host:
         return "/watch" in path or "/shorts/" in path or "youtu.be" in host
     if "douyin.com" in host:
+        if douyin_mod is not None and hasattr(douyin_mod, "is_profile_or_collection"):
+            if douyin_mod.is_profile_or_collection(url):
+                return True
         return ("/video/" in path or "/share/video/" in path
                 or "modal_id" in url)
     return False
@@ -811,10 +819,16 @@ def list_qualities(url, proxy=None):
     smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
 
     if is_vod(url):
-        # 抖音视频用浏览器抓接口（不需要 cookie），比 yt-dlp 更可靠
+        # 抖音视频用浏览器抓接口（不需要 cookie），支持主页/合集解析最新一条与常驻预热池
         if platform == "douyin" and douyin_mod is not None:
             try:
-                return douyin_mod.qualities(url)
+                if hasattr(douyin_mod, "is_profile_or_collection") and douyin_mod.is_profile_or_collection(url):
+                    latest = douyin_mod.resolve_latest_video(url)
+                    log(f"已从抖音主页/合集解析最新视频：{latest}")
+                    url = latest
+                items, meta = douyin_mod.qualities(url)
+                meta["resolved_url"] = url
+                return items, meta
             except Exception as exc:
                 log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         info = _ytdlp_info(url, proxy)
@@ -879,10 +893,14 @@ def list_qualities(url, proxy=None):
     for n in names:
         if n in ("best", "worst"):
             continue
-        label = dy_labels.get(n, n) if platform == "douyin" else n
+        if live_radar is not None:
+            label = live_radar.friendly_quality_label(platform, n)
+        else:
+            label = dy_labels.get(n, n) if platform == "douyin" else n
         items.append({"name": n, "label": label})
     # 让 worst 也可见，但放到最后
-    items.append({"name": "worst", "label": "worst（最低）"})
+    worst_lbl = live_radar.friendly_quality_label(platform, "worst") if live_radar is not None else "worst（最低）"
+    items.append({"name": "worst", "label": worst_lbl})
     meta = {"platform": platform, "plugin": data.get("plugin", ""),
             "author": (data.get("metadata") or {}).get("author", ""),
             "title": (data.get("metadata") or {}).get("title", "")}
@@ -1483,7 +1501,11 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
 
     def _run():
         try:
-            play_url, meta, label = douyin_mod.resolve(url, quality_name or "best")
+            target_url = url
+            if hasattr(douyin_mod, "is_profile_or_collection") and douyin_mod.is_profile_or_collection(target_url):
+                target_url = douyin_mod.resolve_latest_video(target_url)
+                log(f"已从抖音主页/合集解析最新视频：{target_url}")
+            play_url, meta, label = douyin_mod.resolve(target_url, quality_name or "best")
             log(f"抖音视频：{meta.get('title') or '(无标题)'}｜{meta.get('author') or ''}"
                 f"｜选中 {label}")
         except Exception as exc:
@@ -2101,6 +2123,120 @@ def build_diagnostic_report(env=None, summary=None):
     return sanitize("\n".join(rows))
 
 
+def resolve_bili_part_url(url, part_num):
+    """把 B 站多 P 视频或番剧链接解析到第 part_num 集（1-indexed），返回 (part_url, label, all_parts)。"""
+    if live_radar is None:
+        return url, "", []
+    parts = live_radar.fetch_bili_parts(url, cookie_header=_bili_cookie_header())
+    if not parts:
+        return url, "", []
+    idx = max(1, int(part_num or 1))
+    chosen = next((p for p in parts if int(p.get("page") or 0) == idx), None)
+    if chosen is None:
+        chosen = parts[min(len(parts) - 1, idx - 1)]
+    return chosen.get("url") or url, chosen.get("label") or "", parts
+
+
+def clean_cache(keep_meta=True):
+    """清理 cache\\ 下的缓存视频与字幕文件（默认保留 argos_ready.json 与 pid 文件）。"""
+    deleted = 0
+    freed_bytes = 0
+    if not CACHE_DIR.exists():
+        return {"deleted": 0, "freed_bytes": 0, "freed_mb": 0.0}
+    keep_names = {"argos_ready.json", "livepot_gui.pid"} if keep_meta else set()
+    for p in list(CACHE_DIR.iterdir()):
+        if not p.is_file() or p.name in keep_names:
+            continue
+        try:
+            sz = p.stat().st_size
+            p.unlink()
+            deleted += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+    return {"deleted": deleted, "freed_bytes": freed_bytes, "freed_mb": round(freed_bytes / 1048576.0, 2)}
+
+
+def run_doctor():
+    """全项健康体检（PotPlayer/ffmpeg/依赖/Playwright+Edge/B站登录/Whisper/Argos/代理/缓存）。"""
+    rows = []
+
+    def _add(name, ok, detail):
+        mark = "✅" if ok is True else ("⚠️" if ok is None else "❌")
+        rows.append({"name": name, "ok": ok, "mark": mark, "detail": detail})
+
+    _add("PotPlayer", bool(POTPLAYER), POTPLAYER or "未找到（请在 config.json 指定）")
+    _add("ffmpeg", bool(FFMPEG), FFMPEG or "未找到")
+    _add("ffprobe", bool(FFPROBE), FFPROBE or "未找到")
+
+    for dist, mod, label in (
+        ("streamlink", "streamlink", "streamlink"),
+        ("yt-dlp", "yt_dlp.version", "yt-dlp"),
+        ("playwright", "playwright", "playwright"),
+        ("faster-whisper", "faster_whisper", "faster-whisper"),
+        ("ctranslate2", "ctranslate2", "ctranslate2"),
+        ("numpy", "numpy", "numpy"),
+    ):
+        v = _mod_version(dist, mod)
+        _add(label, v != "未安装", v)
+
+    # Edge / Chrome 探测（供 douyin.py 复用）
+    edge_cands = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+    ]
+    browser_found = next((str(p) for p in edge_cands if p.is_file()), "")
+    _add("本机 Edge/Chrome", bool(browser_found), browser_found or "未在默认目录找到（抖音视频解析依赖）")
+
+    # B站 Cookie 登录态
+    try:
+        ck = bili_login_check()
+        _add("B站登录态", bool(ck.get("ok")), ck.get("msg") or "未登录")
+    except Exception as exc:
+        _add("B站登录态", None, f"检测异常：{exc}")
+
+    # Argos 离线翻译模型缓存状态
+    argos_cache = CACHE_DIR / "argos_ready.json"
+    argos_ok = False
+    argos_detail = "未初始化（首次开启翻译自动准备，或点「测试后端」）"
+    if argos_cache.is_file():
+        try:
+            d = json.loads(argos_cache.read_text(encoding="utf-8"))
+            if d.get("installed") and Path(d.get("model_dir", "")).is_dir():
+                argos_ok = True
+                argos_detail = f"已就绪（离线零联网直载：{Path(d.get('package_dir', '')).name}）"
+        except Exception:
+            pass
+    _add("Argos 离线英译中", True if argos_ok else None, argos_detail)
+
+    # 本地代理端口 127.0.0.1:7890
+    proxy_up = False
+    try:
+        with socket.create_connection(("127.0.0.1", 7890), timeout=0.6):
+            proxy_up = True
+    except Exception:
+        pass
+    _add("本地代理 127.0.0.1:7890", True if proxy_up else None, "在线（海外平台可用）" if proxy_up else "未开启（国内平台不受影响）")
+
+    # 缓存目录统计
+    c_files, c_bytes = 0, 0
+    if CACHE_DIR.exists():
+        for p in CACHE_DIR.iterdir():
+            if p.is_file():
+                c_files += 1
+                try:
+                    c_bytes += p.stat().st_size
+                except OSError:
+                    pass
+    _add("缓存目录 (cache\\)", True, f"{c_files} 个文件，共 {c_bytes / 1048576.0:.1f} MB")
+
+    lines = [f"# {APP_NAME} v{VERSION} 健康体检报告", ""]
+    for r in rows:
+        lines.append(f"- {r['mark']} **{r['name']}**：{r['detail']}")
+    return {"rows": rows, "report": sanitize("\n".join(lines))}
+
+
 # ---------------------------------------------------------------------------
 # 命令行模式
 # ---------------------------------------------------------------------------
@@ -2119,6 +2255,12 @@ def cli_main():
     parser.add_argument("--proxy", action="store_true", help="走代理 127.0.0.1:7890")
     parser.add_argument("--diagnose", action="store_true",
                         help="打印本机硬件/带宽报告并退出")
+    parser.add_argument("--doctor", action="store_true",
+                        help="一次性体检 PotPlayer/ffmpeg/依赖/Edge/Cookie/ASR/Argos/代理/缓存 状态")
+    parser.add_argument("--clean-cache", action="store_true",
+                        help="清理 cache\\ 下的缓存视频与字幕文件（保留翻译就绪缓存）")
+    parser.add_argument("--part", type=int,
+                        help="B站多P视频或番剧选集号（从 1 开始）")
     parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
     parser.add_argument("--check-login", action="store_true",
                         help="验证 B 站 Cookie 登录状态与大会员权限")
@@ -2152,6 +2294,23 @@ def cli_main():
         print(r["msg"], flush=True)
         sys.exit(0 if r.get("ok") else 3)
 
+    if getattr(args, "clean_cache", False):
+        r = clean_cache(keep_meta=True)
+        print(f"缓存清理完成：删除 {r['deleted']} 个文件，释放 {r['freed_mb']:.2f} MB。", flush=True)
+        if not args.url and not args.diagnose and not getattr(args, "doctor", False):
+            return
+
+    if getattr(args, "doctor", False):
+        doc = run_doctor()
+        print(doc["report"], flush=True)
+        if args.out:
+            try:
+                Path(args.out).expanduser().write_text(doc["report"], encoding="utf-8")
+                print(f"\n体检报告已写入：{args.out}", flush=True)
+            except OSError as exc:
+                print(f"写体检报告失败：{exc}", flush=True)
+        return
+
     if args.diagnose:
         env = probe_env(force=True)
         s = env_summary(env)
@@ -2172,6 +2331,11 @@ def cli_main():
         return
 
     proxy = DEFAULT_PROXY if args.proxy else None
+    if getattr(args, "part", None) and detect_platform(normalize_url(args.url)) == "bilibili":
+        p_url, p_lbl, p_all = resolve_bili_part_url(normalize_url(args.url), args.part)
+        if p_lbl:
+            log(f"B站选集（共 {len(p_all)} 集）：选中 {p_lbl}")
+            args.url = p_url
 
     # 纯离线点播导出双语 .srt 模式（传了 --srt-out 且未同时传 --translate）
     if getattr(args, "srt_out", None) and not getattr(args, "translate", False):
@@ -2605,9 +2769,16 @@ def run_gui(force_new=False):
     diag_btn = ttk.Button(opt, text="检测本机配置")
     diag_btn.pack(side="right")
 
-    # --- 画质列表 ---
+    # --- 画质列表（含 B站多P/番剧选集行）---
     qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=8)
     qual_frame.pack(fill="x", padx=12, pady=(0, 8))
+    part_row = ttk.Frame(qual_frame)
+    part_row.pack(fill="x", pady=(0, 4))
+    ttk.Label(part_row, text="选集/分P（B站多P或番剧自动启用）：").pack(side="left")
+    part_var = tk.StringVar(value="（单集视频）")
+    part_box = ttk.Combobox(part_row, textvariable=part_var, state="disabled")
+    part_box.pack(side="left", fill="x", expand=True, padx=(6, 0))
+    bili_parts_items = []  # [{"page","part","label","url"}]
     qual_list = tk.Listbox(qual_frame, height=5, selectmode="single",
                            font=("Microsoft YaHei UI", 10))
     qual_list.pack(fill="x")
@@ -2664,8 +2835,10 @@ def run_gui(force_new=False):
     fav_btns.pack(fill="x")
     play_fav_btn = ttk.Button(fav_btns, text="一键播")
     play_fav_btn.pack(side="left")
+    radar_btn = ttk.Button(fav_btns, text="检测开播状态")
+    radar_btn.pack(side="left", padx=6)
     del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
-    del_fav_btn.pack(side="left", padx=6)
+    del_fav_btn.pack(side="left", padx=(0, 6))
     shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
     shortcut_btn.pack(side="left")
 
@@ -2699,7 +2872,11 @@ def run_gui(force_new=False):
     log_clear_btn = ttk.Button(log_bar, text="清空视图")
     log_clear_btn.pack(side="left", padx=(0, 4))
     open_cache_btn = ttk.Button(log_bar, text="打开缓存目录")
-    open_cache_btn.pack(side="left")
+    open_cache_btn.pack(side="left", padx=(0, 4))
+    clean_cache_btn = ttk.Button(log_bar, text="清理缓存")
+    clean_cache_btn.pack(side="left", padx=(0, 4))
+    doctor_btn = ttk.Button(log_bar, text="全项体检")
+    doctor_btn.pack(side="left")
     _ucfg_init = _ui_cfg()
     tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
     hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
@@ -2718,6 +2895,7 @@ def run_gui(force_new=False):
     # --- 状态 ---
     favorites = load_favorites()
     filtered_favorites = []
+    fav_live_status = {}  # {url: live_radar status dict}
     history_items = load_history()
     last_meta_cache = {"title": "", "author": "", "url": ""}
     last_clip_seen = {"url": ""}
@@ -3244,14 +3422,41 @@ def run_gui(force_new=False):
         def worker():
             try:
                 items, meta = list_qualities_with_timeout(url, proxy, timeout=45.0)
-                root.after(0, lambda: _on_qualities(items, meta))
+                parts = []
+                if live_radar is not None and detect_platform(url) == "bilibili" and is_vod(url):
+                    try:
+                        parts = live_radar.fetch_bili_parts(url, cookie_header=_bili_cookie_header())
+                    except Exception:
+                        parts = []
+                root.after(0, lambda: _on_qualities(items, meta, parts))
             except Exception as exc:
                 root.after(0, lambda: _on_fetch_error(str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_qualities(items, meta):
+    def _on_part_selected(*_):
+        idx = part_box.current()
+        if 0 <= idx < len(bili_parts_items):
+            chosen = bili_parts_items[idx]
+            if chosen.get("url"):
+                url_var.set(chosen["url"])
+                log(f"已切换 B站选集：{chosen['label']}")
+
+    def _on_qualities(items, meta, parts=None):
         fetch_btn.config(state="normal")
+        if meta.get("resolved_url"):
+            url_var.set(meta["resolved_url"])
+        bili_parts_items.clear()
+        if parts and len(parts) > 1:
+            bili_parts_items.extend(parts)
+            part_box.config(state="readonly", values=[p["label"] for p in parts])
+            cur_u = url_var.get().strip()
+            sel_i = next((i for i, p in enumerate(parts) if p["url"] == cur_u), 0)
+            part_box.current(sel_i)
+            log(f"检测到 B站多P/番剧合集：共 {len(parts)} 集，可在上方「选集/分P」切换。")
+        else:
+            part_box.config(state="disabled", values=[])
+            part_var.set("（单集视频）")
         quality_items.clear()
         qual_list.delete(0, "end")
         for it in items:
@@ -3361,22 +3566,60 @@ def run_gui(force_new=False):
             last_clip_seen["url"] = u
             status_var.set(f"检测到剪贴板链接（{platform_name(detect_platform(u))}），点「粘贴」即可获取画质")
 
-    # --- 收藏操作（支持搜索过滤与分组）---
+    # --- 收藏操作（支持搜索过滤、分组与开播状态雷达）---
     def _refresh_fav_list(*_):
         fav_list.delete(0, "end")
         filtered_favorites.clear()
         kw = fav_filter_var.get().strip().lower()
-        for it in favorites:
+        ordered = list(favorites)
+        # 若已执行过开播雷达检测，将直播中的主播自动置顶
+        if fav_live_status:
+            def _rank(it):
+                st = fav_live_status.get(it.get("url", "")) or {}
+                if st.get("live") is True:
+                    return 0
+                if st.get("live") is None:
+                    return 1
+                return 2
+            ordered.sort(key=_rank)
+        for it in ordered:
             blob = f"{it.get('name','')} {it.get('group','')} {it.get('url','')} {it.get('quality','')}".lower()
             if kw and kw not in blob:
                 continue
             filtered_favorites.append(it)
+            st = fav_live_status.get(it.get("url", ""))
+            st_prefix = f"{st['status_text']} " if st and st.get("status_text") else ""
             grp = f"[{it.get('group')}] " if it.get("group") else ""
             proxy_mark = " · 代理" if it.get("proxy") else ""
+            live_title = f" — {st['title'][:22]}" if st and st.get("live") and st.get("title") else ""
             fav_list.insert(
                 "end",
-                f"{grp}{it.get('name','')} | {quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}",
+                f"{st_prefix}{grp}{it.get('name','')}{live_title} | {quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}",
             )
+
+    def _check_fav_live_status():
+        if live_radar is None:
+            messagebox.showinfo("提示", "未加载 live_radar 模块。")
+            return
+        if not favorites:
+            messagebox.showinfo("提示", "当前收藏列表为空。")
+            return
+        radar_btn.config(state="disabled")
+        status_var.set(f"正在并发检测 {len(favorites)} 个收藏的开播状态…")
+
+        def worker():
+            res = live_radar.check_many(favorites, max_workers=6, timeout=8.0)
+            live_cnt = sum(1 for v in res.values() if v.get("live") is True)
+            def _done():
+                fav_live_status.clear()
+                fav_live_status.update(res)
+                _refresh_fav_list()
+                radar_btn.config(state="normal")
+                status_var.set(f"开播检测完成：{live_cnt} 个直播中 / 共 {len(res)} 个收藏")
+                log(f"开播雷达检测完成：{live_cnt}/{len(res)} 正在直播（已置顶高亮）。")
+            root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _add_favorite():
         name = anchor_var.get().strip()
@@ -3541,6 +3784,23 @@ def run_gui(force_new=False):
         except Exception as exc:
             messagebox.showerror("打开失败", str(exc))
 
+    def _do_clean_cache():
+        if not messagebox.askyesno("清理缓存", "确定清理 cache\\ 下已下载的视频和临时字幕？（会保留翻译模型就绪缓存）"):
+            return
+        r = clean_cache(keep_meta=True)
+        msg = f"清理完成：删除 {r['deleted']} 个文件，释放 {r['freed_mb']:.2f} MB。"
+        log(msg)
+        messagebox.showinfo("清理缓存", msg)
+
+    def _do_doctor():
+        doctor_btn.config(state="disabled")
+        status_var.set("正在执行全项体检…")
+        def worker():
+            doc = run_doctor()
+            log("全项体检完成：\n" + doc["report"])
+            root.after(0, lambda: (doctor_btn.config(state="normal"), status_var.set("全项体检完成"), messagebox.showinfo("LivePot 全项体检", doc["report"])))
+        threading.Thread(target=worker, daemon=True).start()
+
     # --- 系统托盘与全局热键（Ctrl+Alt+P）---
     def _show_main_window():
         try:
@@ -3602,6 +3862,11 @@ def run_gui(force_new=False):
 
     def _on_main_close():
         _stop_caption(silent=True, sync=True)
+        if douyin_mod is not None and hasattr(douyin_mod, "shutdown_pool"):
+            try:
+                douyin_mod.shutdown_pool()
+            except Exception:
+                pass
         tc = tray_holder.get("ctrl")
         tray_holder["ctrl"] = None
         if tc is not None:
@@ -3652,8 +3917,10 @@ def run_gui(force_new=False):
     diag_btn.config(command=_do_diagnose)
     add_btn.config(command=_add_favorite)
     play_fav_btn.config(command=_play_favorite)
+    radar_btn.config(command=_check_fav_live_status)
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
+    part_box.bind("<<ComboboxSelected>>", _on_part_selected)
     fav_filter_var.trace_add("write", _refresh_fav_list)
     fav_list.bind("<Double-Button-1>", _play_favorite)
     hist_play_btn.config(command=_replay_history)
@@ -3666,6 +3933,8 @@ def run_gui(force_new=False):
     log_open_btn.config(command=_open_log_file)
     log_clear_btn.config(command=_clear_log_view)
     open_cache_btn.config(command=_open_cache_dir)
+    clean_cache_btn.config(command=_do_clean_cache)
+    doctor_btn.config(command=_do_doctor)
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())

@@ -18,8 +18,8 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 能力 | 说明 |
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
-| 点播视频 | B站视频与番剧、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
-| 抖音视频 | 直接粘 `www.douyin.com/video/<id>` 或带 `modal_id=` 的残缺链接；用本机浏览器抓真实档位，**不需要 cookie**，本地代理播放，进度条可拖动 |
+| 点播视频 | B站视频（含多P选集）与番剧（`ep`/`ss` 选集）、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
+| 抖音视频 | 直接粘 `www.douyin.com/video/<id>`、带 `modal_id=` 的残缺链接或主页/合集链接；本机常驻 Edge 预热池抓真实档位（连续解析 ~3 秒、无需 cookie），本地代理播放可拖进度条 |
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
@@ -27,7 +27,8 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 播放历史 | 记录最近 30 条播放（`history.json` 自动去重并回填点播续播位置），支持双击重播与转入收藏 |
 | 分享文案 & 托盘热键 | 支持整段粘贴手机 App 分享口令自动提链；纯 Win32 零依赖系统托盘（最小化到托盘）+ 全局热键 `Ctrl+Alt+P` 一键播剪贴板链接 |
 | 智能画质 | 首次使用探测 CPU/内存/GPU/屏幕/带宽，写入 `env.json` 缓存 6 小时 |
-| 诊断报告 | `--diagnose --out report.md` 生成脱敏报告，直接贴 issue |
+| 诊断报告 | `--diagnose --out report.md` 生成硬件/带宽脱敏报告；`--doctor` 全项健康体检；`--clean-cache` 一键清理媒体缓存 |
+| 收藏开播雷达 | 收藏页一键并发检测虎牙 / B站 / 斗鱼 / 抖音开播状态与人气，直播中主播自动置顶高亮 |
 | 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
 
 > 截图 / 演示 GIF 待补：`docs/screenshots/main.png`、`docs/screenshots/demo.gif`
@@ -108,6 +109,9 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--quality` | 画质名，默认 `best`；支持 `smart`/`智能`、`1080P`、`蓝光4M`、`原画`… |
 | `--proxy` | 走 `127.0.0.1:7890`（海外平台） |
 | `--diagnose [--out 文件]` | 输出本机硬件/带宽诊断报告（脱敏） |
+| `--doctor [--out 文件]` | 一次性全项体检（PotPlayer / ffmpeg / 依赖 / Edge / B站登录 / ASR / Argos / 代理 / 缓存） |
+| `--clean-cache` | 清理 `cache\` 下的缓存视频与字幕（保留翻译模型就绪缓存） |
+| `--part N` | B 站多 P 视频或番剧选集号（从 1 开始） |
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
 | `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
 | `--translate` | 开启实时英译中字幕（独立置顶无边框字幕窗；直播延迟约 3~6 秒，抖音视频约 4~8 秒） |
@@ -147,7 +151,8 @@ LivePot.pyw          主程序（GUI + CLI 入口）
 LivePot.py           同上（无 .pyw 的平台用这个）
 LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
-douyin.py            抖音视频解析（Playwright 驱动本机 Edge 抓档位）
+douyin.py            抖音视频解析（常驻预热 Edge 池 + 主页最新一条解析）
+live_radar.py        收藏主播并发开播雷达、B站多P/番剧选集与全平台中文档位映射
 asr_engine.py        实时语音转写与四级英译中引擎（faster-whisper + Ollama/API/Argos）
 caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透/模式切换/历史）
 win_tray.py          纯 Win32 系统托盘、Ctrl+Alt+P 全局热键与分享文案提链（零外部依赖）

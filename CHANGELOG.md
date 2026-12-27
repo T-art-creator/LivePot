@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] — 2026-12-27
+
+### 新增
+- **抖音解析提速（`douyin.py` 常驻预热 Edge 池）**：以单线程专属 worker 复用本机 headless Edge，5 分钟空闲自动关闭并注册 `atexit` 清理，故障自动回退冷启动；不同抖音视频连续解析从 10~15 秒降至 **`2.78~2.92 秒`**；同时支持抖音用户主页/合集链接（`/user/<sec_uid>`、`/collection/<id>`）自动解析最新一条视频。
+- **收藏主播开播雷达（`live_radar.py`）**：收藏页新增「检测开播状态」按钮，多线程并发探测虎牙 / B站 / 斗鱼 / 抖音直播间实时开播状态与人气（国内请求走 `ProxyHandler({})` 绕开系统代理），直播中主播自动置顶高亮显示。
+- **B 站多 P 视频与番剧选集**：自动识别 B 站多 P 视频（`pagelist`）与番剧合集（`ep`/`ss`），GUI 画质区上方自动启用「选集/分P」下拉切换，CLI 新增 `--part N`。
+- **全平台画质中文统一映射**：将 streamlink 技术档名（`hls`/`httpstream`/`1080p60`/`worst` 等）统一映射为可读中文标签。
+- **全项健康体检与缓存清理**：新增 `--doctor`（及 GUI「全项体检」）一次性检查 14 项核心组件/Edge/Cookie/ASR/Argos/代理/缓存状态；新增 `--clean-cache`（及 GUI「清理缓存」）安全清理媒体缓存并保留 `argos_ready.json`。
+
 ## [0.7.0] — 2026-12-27
 
 ### 新增

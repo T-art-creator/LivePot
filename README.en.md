@@ -17,15 +17,15 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Capability | Notes |
 |---|---|
 | Live rooms | Huya, Bilibili, Douyu, Douyin, YouTube, Twitch (Kuaishou via yt-dlp fallback) |
-| Videos | Bilibili videos and bangumi, YouTube; separate audio/video tracks are muxed automatically |
-| Douyin videos | Paste `www.douyin.com/video/<id>` or a leftover `modal_id=…` fragment; tiers are read by driving your local Edge (no cookies), then played through a tiny local proxy so the progress bar is draggable |
+| Videos & Multi-P | Bilibili videos (multi-P picker), bangumi (`ep`/`ss` episode picker), and YouTube; separate audio/video tracks are muxed automatically |
+| Douyin videos | Paste `www.douyin.com/video/<id>`, a leftover `modal_id=…` fragment, or a user/collection page; a warm local Edge pool fetches tiers in ~3s (no cookies) and plays via a seekable local proxy |
 | Quality picker | Auto / Smart (picks from your bandwidth and hardware) / explicit tiers (1080P, 4K, 60fps…) |
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
 | Seekable playback | Videos play from a local cache file, so the progress bar works |
 | Resume | Remembers where you stopped and picks up there next time |
 | Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
-| Diagnostics | `--diagnose --out report.md` produces a redacted report you can paste into an issue |
+| Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 14-item health check, `--clean-cache`, and concurrent live-status radar for favorites |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
 
 ## Requirements
@@ -75,6 +75,9 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--quality` | tier name, default `best`; accepts `smart`/`智能`, `1080P`, `蓝光4M`, `原画`… |
 | `--proxy` | use `127.0.0.1:7890` (overseas platforms) |
 | `--diagnose [--out FILE]` | write a redacted hardware/network report |
+| `--doctor [--out FILE]` | run 14-item environment/dependency/ASR/Argos/cache health check |
+| `--clean-cache` | remove cached media/subtitle files while keeping translation cache |
+| `--part N` | select episode/part index (1-based) for Bilibili multi-P videos & bangumi |
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
 | `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
 | `--translate` | enable real-time English-to-Chinese captions in a topmost borderless overlay window |
