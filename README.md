@@ -164,7 +164,8 @@ config.json          本机路径与 Cookie 配置（不入库）
 favorites.json       收藏列表（不入库）
 run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
-.github\             Issue 模板与 Release 工作流
+.github\             Issue 模板、CI 自动测试与 Release 工作流
+tests\               零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
 
 ---

@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0] — 2026-12-27
+
+### 新增
+- **离线自动化测试套件（`tests/test_livepot.py`）**：21 项零网络依赖 `unittest`（兼容 `pytest`），全面覆盖核心路由归一化（含抖音残缺 `modal_id`、分享口令提链、`follow/live`）、不变量 2（`_ytdlp_format` 排除 AV1）、日志脱敏、`_LAST_MEDIA_INFO` 线程安全拷贝、45s 看门狗、智能选档、播放历史去重与上限、缓存安全清理、翻译质量预设/术语表/UTF-8-SIG SRT 导出/超时截断/Mock Ollama & HTTP、抖音档位去重与全平台中文画质映射。
+- **GitHub Actions CI 工作流（`.github/workflows/ci.yml`）**：Windows + Python 3.12 自动执行全模块 `py_compile` + 离线单元测试 + CLI `--help` 冒烟守卫。
+
+### 文档
+- 全面更新 `使用说明.md`（同步 0.5.0~0.9.0 全功能章节与最新文件清单）、`README.md`、`README.en.md` 与 `验收报告.md`。
+
 ## [0.8.0] — 2026-12-27
 
 ### 新增

@@ -26,6 +26,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
 | Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 14-item health check, `--clean-cache`, and concurrent live-status radar for favorites |
+| Automated Tests & CI | 21 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
 
 ## Requirements

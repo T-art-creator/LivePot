@@ -1,0 +1,315 @@
+# -*- coding: utf-8 -*-
+"""LivePot 离线自动化单元测试套件（零网络依赖，unittest / pytest 通用）。
+
+覆盖核心纯函数、六条不变量防回退、实时翻译 Phase 1/2、桌面历史/提链、
+抖音解析工具函数与全平台中文画质映射。
+"""
+import http.server
+import importlib.util
+import json
+import pathlib
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import asr_engine
+import douyin
+import live_radar
+import win_tray
+
+
+def _load_livepot():
+    mod_name = "_livepot_under_test"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    p = ROOT / "LivePot.pyw"
+    spec = importlib.util.spec_from_file_location(mod_name, p)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+LP = _load_livepot()
+
+
+class TestCoreRoutingAndInvariants(unittest.TestCase):
+    """核心路由归一化、平台识别与六条不变量防回退测试。"""
+
+    def test_douyin_fragment_modal_id(self):
+        raw = "HQ4kd?from_tab_name=main&modal_id=7716164623619181878"
+        norm = LP.normalize_url(raw)
+        self.assertEqual(norm, "https://www.douyin.com/video/7716164623619181878")
+        self.assertEqual(LP.detect_platform(norm), "douyin")
+        self.assertTrue(LP.is_vod(norm))
+        self.assertTrue(LP.is_vod("https://www.douyin.com/?modal_id=7716164623619181878"))
+
+    def test_douyin_follow_live_normalization(self):
+        raw = "https://www.douyin.com/follow/live/960132806969?anchor_id=9271743883767"
+        norm = LP.normalize_url(raw)
+        self.assertEqual(norm, "https://live.douyin.com/960132806969")
+        self.assertEqual(LP.detect_platform(norm), "douyin")
+        self.assertFalse(LP.is_vod(norm))
+
+    def test_mobile_share_text_extraction(self):
+        s1 = "4.15 f@o.qR 【TED演讲】 https://www.douyin.com/video/7716142592136566387 复制此链接打开抖音"
+        self.assertEqual(LP.normalize_url(s1), "https://www.douyin.com/video/7716142592136566387")
+        s2 = "【推荐视频】 https://www.bilibili.com/video/BV1GJ411x7h7 快来看"
+        self.assertEqual(LP.normalize_url(s2), "https://www.bilibili.com/video/BV1GJ411x7h7")
+        self.assertEqual(win_tray.extract_supported_url("纯文本没有任何网址 1234567890123456789"), "")
+
+    def test_platform_and_vod_detection(self):
+        self.assertEqual(LP.detect_platform("https://www.huya.com/660000"), "huya")
+        self.assertFalse(LP.is_vod("https://www.huya.com/660000"))
+        self.assertEqual(LP.detect_platform("https://live.bilibili.com/21622808"), "bilibili")
+        self.assertFalse(LP.is_vod("https://live.bilibili.com/21622808"))
+        self.assertTrue(LP.is_vod("https://www.bilibili.com/video/BV1GJ411x7h7"))
+        self.assertTrue(LP.is_vod("https://www.bilibili.com/bangumi/play/ss33802"))
+        self.assertTrue(LP.is_vod("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(LP.needs_proxy("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(LP.needs_proxy("https://www.twitch.tv/shroud"))
+        self.assertFalse(LP.needs_proxy("https://live.bilibili.com/21622808"))
+        self.assertFalse(LP.needs_proxy("https://www.huya.com/660000"))
+
+    def test_invariant2_ytdlp_format_excludes_av1(self):
+        for h in (None, 1080, 2160, 720):
+            fmt = LP._ytdlp_format(h)
+            self.assertIn("vcodec!^=av01", fmt)
+            self.assertIn("acodec^=mp4a", fmt)
+            if h is not None:
+                self.assertIn(f"height<={h}", fmt)
+
+    def test_log_sanitize_redacts_secrets(self):
+        raw = "GET https://cdn.example.com/live.flv?wsSecret=abc123&t=999 SESSDATA=secret_val"
+        cleaned = LP.sanitize(raw)
+        self.assertNotIn("abc123", cleaned)
+        self.assertNotIn("secret_val", cleaned)
+        self.assertIn("<redacted>", cleaned)
+
+    def test_last_media_info_thread_safe_copy(self):
+        LP._set_last_media("http://127.0.0.1:9999/p?u=1", None, "douyin", "1080P", "douyin-proxy", True, "https://www.douyin.com/video/1")
+        snap = LP.get_last_media()
+        self.assertEqual(snap["route"], "douyin-proxy")
+        self.assertTrue(snap["is_vod"])
+        snap["route"] = "mutated"
+        self.assertEqual(LP.get_last_media()["route"], "douyin-proxy")
+
+    def test_list_qualities_watchdog_timeout(self):
+        orig = LP.list_qualities
+        LP.list_qualities = lambda u, p=None: (time.sleep(3.0), ([], {}))[1]
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                LP.list_qualities_with_timeout("https://example.com", timeout=0.6)
+            self.assertLess(time.monotonic() - t0, 1.8)
+        finally:
+            LP.list_qualities = orig
+
+
+class TestSmartQualityAndHistory(unittest.TestCase):
+    """智能画质选档与播放历史持久化测试。"""
+
+    def test_vod_label_formatting(self):
+        lbl = LP._vod_label(1080, {"fps": 60, "tbr": 6400, "vcodec": "avc1"})
+        self.assertIn("1080P", lbl)
+        self.assertIn("60帧", lbl)
+        self.assertIn("Mbps", lbl)
+
+    def test_limits_from_low_and_high_spec(self):
+        low = LP._limits_from({"cores": 2, "mem_gb": 4, "height": 1440}, {"mbps": 15})
+        self.assertEqual(low["max_height"], 1080)
+        self.assertEqual(low["capacity_kbps"], 9000)
+        high = LP._limits_from({"cores": 8, "mem_gb": 16, "height": 1440}, {"mbps": 120})
+        self.assertEqual(high["max_height"], 1440)
+        self.assertEqual(high["capacity_kbps"], 72000)
+        uhd = LP._limits_from({"cores": 8, "mem_gb": 32, "height": 2160}, {"mbps": 200})
+        self.assertEqual(uhd["max_height"], 2160)
+
+    def test_clean_cache_keeps_meta_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_dir = LP.CACHE_DIR
+            LP.CACHE_DIR = pathlib.Path(td)
+            try:
+                (LP.CACHE_DIR / "argos_ready.json").write_text("{}", encoding="utf-8")
+                (LP.CACHE_DIR / "livepot_gui.pid").write_text("{}", encoding="utf-8")
+                (LP.CACHE_DIR / "bilibili_1080p_abc.mp4").write_bytes(b"0" * 4096)
+                (LP.CACHE_DIR / "bilibili_1080p_abc.srt").write_text("1\n", encoding="utf-8")
+                r = LP.clean_cache(keep_meta=True)
+                self.assertEqual(r["deleted"], 2)
+                self.assertTrue((LP.CACHE_DIR / "argos_ready.json").exists())
+                self.assertTrue((LP.CACHE_DIR / "livepot_gui.pid").exists())
+                self.assertFalse((LP.CACHE_DIR / "bilibili_1080p_abc.mp4").exists())
+            finally:
+                LP.CACHE_DIR = orig_dir
+
+    def test_history_dedup_cap_and_position_update(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_f = LP.HISTORY_FILE
+            LP.HISTORY_FILE = pathlib.Path(td) / "history.json"
+            try:
+                for i in range(35):
+                    LP.record_history(f"https://www.huya.com/{1000+i}", "best", title=f"R{i}")
+                LP.record_history("https://www.huya.com/1005", "best")
+                LP.update_history_position("https://www.huya.com/1005", "best", 98765)
+                items = LP.load_history()
+                self.assertEqual(len(items), LP.HISTORY_LIMIT)
+                self.assertEqual(items[0]["url"], "https://www.huya.com/1005")
+                self.assertEqual(items[0]["title"], "R5")
+                self.assertEqual(items[0]["position_ms"], 98765)
+            finally:
+                LP.HISTORY_FILE = orig_f
+
+
+class TestAsrEngineAndPhase2(unittest.TestCase):
+    """实时翻译 Segmenter、预设、术语表、SRT 导出器与四级回退测试。"""
+
+    def test_segmenter_cut_rules(self):
+        seg = asr_engine.Segmenter(silence_ms=400, min_sec=0.6, max_sec=12.0)
+        sr = 16000
+        short = (np.sin(2 * np.pi * 440 * np.arange(int(sr * 0.25)) / sr) * 0.25 * 32767).astype(np.int16).tobytes()
+        speech = (np.sin(2 * np.pi * 440 * np.arange(int(sr * 2.0)) / sr) * 0.25 * 32767).astype(np.int16).tobytes()
+        sil = np.zeros(int(sr * 0.5), dtype=np.int16).tobytes()
+        long_sp = (np.sin(2 * np.pi * 440 * np.arange(int(sr * 13.0)) / sr) * 0.25 * 32767).astype(np.int16).tobytes()
+
+        self.assertEqual(len(seg.feed(short + sil)), 0)
+        out2 = seg.feed(speech + sil)
+        self.assertEqual(len(out2), 1)
+        self.assertGreaterEqual(out2[0][2], 1.8)
+        out3 = seg.feed(long_sp)
+        self.assertEqual(len(out3), 1)
+        self.assertAlmostEqual(out3[0][2], 12.0, delta=0.25)
+
+    def test_quality_presets(self):
+        self.assertIn("fast", asr_engine.QUALITY_PRESETS)
+        self.assertIn("balanced", asr_engine.QUALITY_PRESETS)
+        self.assertIn("accurate", asr_engine.QUALITY_PRESETS)
+        c_fast = asr_engine.apply_quality_preset({}, "fast")
+        self.assertEqual(c_fast["model"], "tiny.en")
+        self.assertEqual(c_fast["silence_ms"], 300)
+        c_acc = asr_engine.apply_quality_preset({}, "accurate")
+        self.assertEqual(c_acc["beam_size"], 3)
+
+    def test_glossary_builtin_and_custom(self):
+        zh = asr_engine.apply_glossary(
+            "What a crazy no scope clutch with the deagle!",
+            "迪格尔用离合器打出一个无瞄准镜!",
+            custom_glossary={"Furia": "黑豹队"},
+            enabled=True,
+        )
+        self.assertIn("沙鹰", zh)
+        self.assertIn("残局", zh)
+        self.assertIn("盲狙", zh)
+
+        zh2 = asr_engine.apply_glossary("Furia wins", "Furia 赢了", custom_glossary={"Furia": "黑豹队"}, enabled=True)
+        self.assertIn("黑豹队", zh2)
+
+        zh_off = asr_engine.apply_glossary("Furia wins", "Furia 赢了", custom_glossary={"Furia": "黑豹队"}, enabled=False)
+        self.assertEqual(zh_off, "Furia 赢了")
+
+    def test_srt_time_and_recorder_utf8_bom(self):
+        self.assertEqual(asr_engine.format_srt_time(0.0), "00:00:00,000")
+        self.assertEqual(asr_engine.format_srt_time(3661.25), "01:01:01,250")
+        self.assertEqual(asr_engine.format_srt_time(-5.0), "00:00:00,000")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "out.srt"
+            rec = asr_engine.SrtRecorder(str(p), mode="bilingual")
+            rec.add(0.5, 2.75, "Hello world", "你好世界")
+            rec.add(3.0, 5.1, "Second line", "第二行")
+            rec.close()
+            raw = p.read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            txt = raw.decode("utf-8-sig")
+            self.assertIn("00:00:00,500 --> 00:00:02,750", txt)
+            self.assertIn("你好世界\nHello world", txt)
+
+    def test_translator_timeout_and_mock_backends(self):
+        # Timeout cap
+        tr = asr_engine.Translator(cfg={"translator": "argos"}, init_timeout=2.0)
+        tr._probe_argos = lambda deadline=None: (time.sleep(5.0), False)[1]
+        t0 = time.monotonic()
+        self.assertEqual(tr.init_backend(), "none")
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+        # Mock Ollama + Mock OpenAI HTTP
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/tags":
+                    b = json.dumps({"models": [{"name": "qwen2.5:7b-instruct"}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+                else:
+                    self.send_response(404); self.end_headers()
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/api/chat":
+                    b = json.dumps({"message": {"content": "模拟Ollama译文"}}).encode()
+                else:
+                    b = json.dumps({"choices": [{"message": {"content": "模拟HTTP译文"}}]}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+            def log_message(self, *a): pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            r1 = asr_engine.test_translator_backend({"translator": "ollama", "ollama_url": f"http://127.0.0.1:{port}", "ollama_model": "qwen2.5:7b-instruct"})
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["backend"], "ollama")
+            r2 = asr_engine.test_translator_backend({"translator": "http", "api_base": f"http://127.0.0.1:{port}/v1", "api_key": "sk-mock"})
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["backend"], "http")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestDouyinAndLiveRadarOffline(unittest.TestCase):
+    """抖音解析工具函数与全平台中文画质映射离线测试。"""
+
+    def test_douyin_id_and_profile_detection(self):
+        self.assertEqual(douyin.video_id("https://www.douyin.com/video/7716142592136566387"), "7716142592136566387")
+        self.assertEqual(douyin.video_id("HQ4kd?modal_id=7716164623619181878"), "7716164623619181878")
+        self.assertTrue(douyin.is_profile_or_collection("https://www.douyin.com/user/MS4wLjABAAAAxxx"))
+        self.assertTrue(douyin.is_profile_or_collection("https://www.douyin.com/collection/7123456789012345678"))
+        self.assertFalse(douyin.is_profile_or_collection("https://www.douyin.com/video/7716142592136566387"))
+        self.assertEqual(douyin.video_id("https://www.douyin.com/collection/7123456789012345678"), "")
+
+    def test_douyin_pick_gear_dedup_and_sort(self):
+        detail = {
+            "video": {
+                "bit_rate": [
+                    {"bit_rate": 1500000, "play_addr": {"url_list": ["https://a/720_low.mp4"], "width": 1280, "height": 720}},
+                    {"bit_rate": 2100000, "play_addr": {"url_list": ["https://a/720_hi.mp4"], "width": 1280, "height": 720}},
+                    {"bit_rate": 4500000, "play_addr": {"url_list": ["https://a/1080.mp4"], "width": 1920, "height": 1080}},
+                ]
+            }
+        }
+        gears = douyin._pick_gear(detail)
+        self.assertEqual(len(gears), 2)
+        self.assertTrue(gears[0]["label"].startswith("1080P"))
+        self.assertEqual(gears[1]["url"], "https://a/720_hi.mp4")
+
+    def test_friendly_quality_labels(self):
+        self.assertEqual(live_radar.friendly_quality_label("bilibili", "hls"), "原画 (HLS)")
+        self.assertEqual(live_radar.friendly_quality_label("bilibili", "httpstream"), "原画 (FLV)")
+        self.assertEqual(live_radar.friendly_quality_label("douyin", "full_hd1"), "原画（full_hd1）")
+        self.assertEqual(live_radar.friendly_quality_label("twitch", "1080p60"), "1080P 60帧")
+        self.assertEqual(live_radar.friendly_quality_label("other", "worst"), "流畅（最低档）")
+        self.assertEqual(live_radar.friendly_quality_label("other", "audio_only"), "仅音频")
+
+    def test_live_radar_vod_classification_offline(self):
+        st = live_radar.check_live_status("https://www.bilibili.com/video/BV1GJ411x7h7")
+        self.assertIsNone(st["live"])
+        self.assertEqual(st["status_text"], "🎬 点播")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
