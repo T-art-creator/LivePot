@@ -172,6 +172,79 @@ DEFAULT_TRANSLATE_CFG = {
 # 访问 127.0.0.1 必须绕过系统代理（Clash TUN 模式下否则会环回卡死）
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# 进程内模型缓存与硬件检测缓存：避免每次打开翻译重复联网/重复读盘（从 ~25s 降至 <0.1s）
+_MODEL_CACHE_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE = {}   # (model_name, device, compute_type) -> WhisperModel
+_ARGOS_ENGINE_CACHE = {}    # (model_dir, sp_model_path) -> _DirectArgosEngine
+_CUDA_READY_LOCK = threading.Lock()
+_CUDA_READY_CACHE = None    # None | (bool, str)
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_IN_FLIGHT = set()
+
+
+def clear_model_caches():
+    """清空进程内 Whisper / Argos 模型缓存与 CUDA 探测缓存（释放显存/内存或供测试隔离）。"""
+    global _CUDA_READY_CACHE
+    with _MODEL_CACHE_LOCK:
+        _WHISPER_MODEL_CACHE.clear()
+        _ARGOS_ENGINE_CACHE.clear()
+    with _CUDA_READY_LOCK:
+        _CUDA_READY_CACHE = None
+
+
+def _cuda_runtime_ready(force=False):
+    """快速探测 CUDA 12 运行库是否真正可执行推理（<5ms，避免加载到残缺 CUDA 后首句崩溃重装）。
+
+    返回 (ready: bool, detail: str)。
+    """
+    global _CUDA_READY_CACHE
+    with _CUDA_READY_LOCK:
+        if not force and _CUDA_READY_CACHE is not None:
+            return _CUDA_READY_CACHE
+
+    cuda_devices = 0
+    try:
+        import ctranslate2
+        cuda_devices = int(ctranslate2.get_cuda_device_count())
+    except Exception:
+        cuda_devices = 0
+
+    if cuda_devices <= 0:
+        res = (False, "未检测到 CUDA GPU")
+    elif os.name == "nt":
+        import ctypes
+        cublas_ok = False
+        cudnn_ok = False
+        for dll in ("cublas64_12.dll", "cublasLt64_12.dll"):
+            try:
+                ctypes.WinDLL(dll)
+                cublas_ok = True
+                break
+            except OSError:
+                pass
+        for dll in ("cudnn_ops64_9.dll", "cudnn_ops_infer64_8.dll", "cudnn64_9.dll", "cudnn64_8.dll"):
+            try:
+                ctypes.WinDLL(dll)
+                cudnn_ok = True
+                break
+            except OSError:
+                pass
+        if cublas_ok and cudnn_ok:
+            res = (True, f"{cuda_devices} 块 CUDA GPU + cuBLAS/cuDNN 就绪")
+        else:
+            missing = []
+            if not cublas_ok:
+                missing.append("cublas64_12.dll")
+            if not cudnn_ok:
+                missing.append("cudnn")
+            res = (False, f"缺少 CUDA 12 运行库（{', '.join(missing)}）")
+    else:
+        res = (True, f"{cuda_devices} 块 CUDA GPU 就绪")
+
+    with _CUDA_READY_LOCK:
+        _CUDA_READY_CACHE = res
+    return res
+
 # 常见 Whisper 静音幻觉短语过滤（小写比对）
 _HALLUCINATION_EXACT = {
     "thank you.",
@@ -410,13 +483,17 @@ class AudioTap:
     """用 ffmpeg 从独立流或本地文件拉取 16kHz 单声道 s16le PCM。"""
 
     def __init__(self, url, proxy=None, ffmpeg_path=None, headers=None,
-                 realtime=False, log_fn=None):
+                 realtime=False, log_fn=None, start_sec=0.0):
         self.url = str(url)
         self.proxy = proxy
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg") or "ffmpeg"
         self.headers = dict(headers) if headers else {}
         self.realtime = bool(realtime)
         self.log = log_fn or (lambda msg: None)
+        try:
+            self.start_sec = max(0.0, float(start_sec or 0.0))
+        except (TypeError, ValueError):
+            self.start_sec = 0.0
         self.proc = None
         self._lock = threading.Lock()
         self._stopped = False
@@ -445,6 +522,9 @@ class AudioTap:
                 cmd += ["-headers", "\r\n".join(extra) + "\r\n"]
             if self.proxy and not is_local:
                 cmd += ["-http_proxy", self.proxy]
+
+        if self.start_sec > 0.5:
+            cmd += ["-ss", f"{self.start_sec:.2f}"]
 
         if self.realtime:
             cmd += ["-re"]
@@ -685,17 +765,54 @@ class Transcriber:
         self.compute_type = None
 
     def _cuda_available(self):
+        ready, detail = _cuda_runtime_ready()
+        if not ready and self.requested_device in ("auto", "cuda"):
+            self._cuda_skip_reason = detail
+        return ready
+
+    def _instantiate_whisper(self, WhisperModel, device, compute_type):
+        """优先命中进程内模型缓存；其次 local_files_only=True 零联网直载；仅首次未缓存时联网下载。"""
+        cache_key = (self.model_name, device, compute_type)
+        with _MODEL_CACHE_LOCK:
+            cached = _WHISPER_MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            self.log(f"命中内存缓存：{self.model_name}（{device} / {compute_type}，秒开）")
+            return cached
+
+        t0 = time.monotonic()
+        m = None
+        # 1) 优先零联网直载本地 HuggingFace 缓存（避免每次启动连 Hub 卡数秒到数十秒）
         try:
-            import ctranslate2
-            return ctranslate2.get_cuda_device_count() > 0
-        except Exception:
-            return False
+            m = WhisperModel(
+                self.model_name,
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+            )
+            dt = time.monotonic() - t0
+            self.log(f"语音模型本地直载完成：{self.model_name}（{device} / {compute_type}，{dt:.2f}s）")
+        except TypeError:
+            # 极旧版本 faster-whisper 不支持 local_files_only 参数时回退默认构造
+            m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
+        except Exception as local_exc:
+            # 本地尚未下载该模型时才联网拉取；若明确为 CUDA 运行库报错则直接上抛回退 CPU
+            low = str(local_exc).lower()
+            if device == "cuda" and any(k in low for k in ("cuda", "cublas", "cudnn", "nvrtc", "gpu")):
+                raise
+            self.log(f"本地未缓存 {self.model_name}，尝试联网下载（首次较慢）…")
+            m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
+            dt = time.monotonic() - t0
+            self.log(f"语音模型下载并加载完成：{self.model_name}（{device} / {compute_type}，{dt:.2f}s）")
+
+        with _MODEL_CACHE_LOCK:
+            _WHISPER_MODEL_CACHE[cache_key] = m
+        return m
 
     def _load_cpu(self, WhisperModel):
         self.device_used = "cpu"
         self.compute_type = "int8"
         self.log(f"加载语音模型：{self.model_name}（device=cpu, compute_type=int8）…")
-        return WhisperModel(self.model_name, device="cpu", compute_type="int8")
+        return self._instantiate_whisper(WhisperModel, "cpu", "int8")
 
     def ensure_loaded(self):
         with self._lock:
@@ -708,18 +825,22 @@ class Transcriber:
                     "未安装 faster-whisper，请执行：pip install faster-whisper"
                 ) from exc
 
+            self._cuda_skip_reason = ""
+            cuda_ok = self._cuda_available()
             want_cuda = (
-                self.requested_device == "cuda"
-                or (self.requested_device == "auto" and self._cuda_available())
+                (self.requested_device == "cuda" and cuda_ok)
+                or (self.requested_device == "auto" and cuda_ok)
             )
+            if not want_cuda and self.requested_device in ("auto", "cuda") and getattr(self, "_cuda_skip_reason", ""):
+                if "缺少" in self._cuda_skip_reason:
+                    self.log(f"跳过 CUDA（{self._cuda_skip_reason}），直接使用 CPU int8 极速加载。")
             if want_cuda:
                 try:
-                    self.log(f"尝试加载语音模型：{self.model_name}（device=cuda, compute_type=float16）…")
-                    m = WhisperModel(self.model_name, device="cuda", compute_type="float16")
+                    self.log(f"加载语音模型：{self.model_name}（device=cuda, compute_type=float16）…")
+                    m = self._instantiate_whisper(WhisperModel, "cuda", "float16")
                     self.device_used = "cuda"
                     self.compute_type = "float16"
                     self._model = m
-                    self.log(f"语音模型已就绪：{self.model_name}（cuda / float16）")
                     return self._model
                 except Exception as exc:
                     if self.requested_device == "cuda":
@@ -728,7 +849,6 @@ class Transcriber:
                         self.log(f"警告：CUDA 不可用（{exc}），自动回退 CPU int8。")
 
             self._model = self._load_cpu(WhisperModel)
-            self.log(f"语音模型已就绪：{self.model_name}（cpu / int8）")
             return self._model
 
     def _run_transcribe(self, model, audio_f32):
@@ -1081,7 +1201,14 @@ class Translator:
             if found is None:
                 return False
             mdir, sp = found
-            self._argos_engine = _DirectArgosEngine(mdir, sp)
+            cache_key = (str(mdir), str(sp))
+            with _MODEL_CACHE_LOCK:
+                eng = _ARGOS_ENGINE_CACHE.get(cache_key)
+            if eng is None:
+                eng = _DirectArgosEngine(mdir, sp)
+                with _MODEL_CACHE_LOCK:
+                    _ARGOS_ENGINE_CACHE[cache_key] = eng
+            self._argos_engine = eng
             self.backend = "argos"
             self.backend_detail = "argos en->zh (offline)"
             return True
@@ -1559,7 +1686,8 @@ class CaptionController:
     def __init__(self, url, proxy=None, cfg=None, on_caption=None, on_status=None,
                  log_fn=None, resolve_fn=None, realtime=False, headers=None,
                  ffmpeg_path=None, translator_override=None, retry_delay=30.0,
-                 translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual"):
+                 translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual",
+                 start_sec=0.0):
         self.url = url
         self.proxy = proxy
         self.cfg = _resolve_effective_cfg(cfg)
@@ -1573,6 +1701,10 @@ class CaptionController:
         self.retry_delay = float(retry_delay)
         self.srt_out = str(srt_out) if srt_out else None
         self.subtitle_mode = (subtitle_mode or self.cfg.get("display_mode") or "bilingual").strip().lower()
+        try:
+            self.start_sec = max(0.0, float(start_sec or 0.0))
+        except (TypeError, ValueError):
+            self.start_sec = 0.0
 
         self._stop_event = threading.Event()
         self._model_ready = threading.Event()
@@ -1644,11 +1776,11 @@ class CaptionController:
 
     def _resolve_stream(self):
         if self.resolve_fn is None:
-            return self.url, self.proxy, self.headers, self.realtime
+            return self.url, self.proxy, self.headers, self.realtime, self.start_sec
         last_exc = None
         for attempt in range(3):
             if self._stop_event.is_set():
-                return None, None, {}, self.realtime
+                return None, None, {}, self.realtime, self.start_sec
             try:
                 res = self.resolve_fn()
                 if isinstance(res, dict):
@@ -1657,14 +1789,16 @@ class CaptionController:
                         res.get("proxy", self.proxy),
                         res.get("headers") or self.headers,
                         bool(res.get("realtime", self.realtime)),
+                        float(res.get("start_sec", self.start_sec) or 0.0),
                     )
                 if isinstance(res, (tuple, list)) and len(res) >= 1:
                     u = res[0]
                     p = res[1] if len(res) > 1 else self.proxy
                     h = res[2] if len(res) > 2 else self.headers
                     rt = bool(res[3]) if len(res) > 3 else self.realtime
-                    return u, p, h, rt
-                return str(res), self.proxy, self.headers, self.realtime
+                    ss = float(res[4]) if len(res) > 4 else self.start_sec
+                    return u, p, h, rt, ss
+                return str(res), self.proxy, self.headers, self.realtime, self.start_sec
             except Exception as exc:
                 last_exc = exc
                 self.log(f"翻译拉流解析失败（第 {attempt + 1}/3 次）：{exc}")
@@ -1699,7 +1833,7 @@ class CaptionController:
         try:
             while not self._stop_event.is_set():
                 try:
-                    stream_url, proxy, headers, realtime = self._resolve_stream()
+                    stream_url, proxy, headers, realtime, start_sec = self._resolve_stream()
                 except Exception as exc:
                     fail_count += 1
                     self.log(f"翻译拉流失败（{fail_count}/3）：{exc}")
@@ -1721,13 +1855,15 @@ class CaptionController:
                     headers=headers,
                     realtime=realtime,
                     log_fn=self.log,
+                    start_sec=start_sec if fail_count == 0 else 0.0,
                 )
                 with self._tap_lock:
                     if self._stop_event.is_set():
                         break
                     self._tap = tap
 
-                self.log(f"字幕音频流启动（{'点播 1x' if realtime else '直播实时'}）…")
+                ss_note = f" @ {start_sec:.0f}s" if (start_sec > 0.5 and fail_count == 0) else ""
+                self.log(f"字幕音频流启动（{'点播 1x' if realtime else '直播实时'}{ss_note}）…")
                 tap.start()
                 seg = Segmenter(
                     silence_ms=self.cfg.get("silence_ms", 400),
@@ -1781,8 +1917,19 @@ class CaptionController:
                 pass
 
     def _worker_loop(self):
+        # 并发加载语音模型 + 探测翻译后端，把串行冷启动压缩为 max(ASR, 翻译)
+        self.on_status(f"正在加载语音与翻译模型 {self.transcriber.model_name} …")
+        tr_box = {"backend": "none", "err": None}
+
+        def _init_tr():
+            try:
+                tr_box["backend"] = self.translator.init_backend()
+            except Exception as exc:
+                tr_box["err"] = exc
+
+        t_tr = threading.Thread(target=_init_tr, name="LivePot-TR-Preload", daemon=True)
+        t_tr.start()
         try:
-            self.on_status(f"正在加载语音模型 {self.transcriber.model_name} …")
             self.transcriber.ensure_loaded()
             with self._stats_lock:
                 self._stats["device"] = self.transcriber.device_used
@@ -1800,15 +1947,17 @@ class CaptionController:
             self._model_ready.set()
             return
 
-        backend = self.translator.init_backend()
+        t_tr.join(timeout=max(1.0, self.translator.init_timeout))
+        backend = tr_box["backend"] if not tr_box["err"] else "none"
         with self._stats_lock:
             self._stats["backend"] = backend
         if self.transcriber.source_lang != "en" and backend == "argos":
             self.transcriber.task = "translate"
             self.log(f"多语言离线中继：Whisper({self.transcriber.source_lang}→en) + Argos(en→zh)")
         self._model_ready.set()
+        last_reported_dev = self.transcriber.device_used
         self.on_status(
-            f"实时翻译就绪（{self.transcriber.model_name}/{self.transcriber.device_used} · {self.transcriber.source_lang} · {backend}）"
+            f"实时翻译就绪（{self.transcriber.model_name}/{last_reported_dev} · {self.transcriber.source_lang} · {backend}）"
         )
 
         while not self._stop_event.is_set():
@@ -1823,6 +1972,12 @@ class CaptionController:
                 break
             try:
                 en_text, asr_sec = self.transcriber.transcribe(audio_f32)
+                # 若推理期发生了 CUDA->CPU 动态回退，立刻同步字幕窗状态栏
+                if self.transcriber.device_used and self.transcriber.device_used != last_reported_dev:
+                    last_reported_dev = self.transcriber.device_used
+                    self.on_status(
+                        f"实时翻译就绪（{self.transcriber.model_name}/{last_reported_dev} · {self.transcriber.source_lang} · {backend}）"
+                    )
                 if not en_text:
                     with self._stats_lock:
                         self._stats["dropped_empty"] += 1
@@ -1908,7 +2063,8 @@ class CaptionController:
 def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
                   log_fn=None, resolve_fn=None, realtime=False, headers=None,
                   ffmpeg_path=None, translator_override=None, retry_delay=30.0,
-                  translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual"):
+                  translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual",
+                  start_sec=0.0):
     """启动实时英译中字幕流水线，返回 CaptionController（调用 .stop() 回收全部资源）。"""
     ctrl = CaptionController(
         url=url,
@@ -1926,8 +2082,50 @@ def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
         translator_init_timeout=translator_init_timeout,
         srt_out=srt_out,
         subtitle_mode=subtitle_mode,
+        start_sec=start_sec,
     )
     return ctrl.start()
+
+
+def prewarm_models(cfg=None, log_fn=None):
+    """后台异步预热 Whisper + 离线翻译模型到进程内存缓存，打开播放时实现 <0.1s 秒开翻译。"""
+    eff = _resolve_effective_cfg(cfg)
+    src_lang = str(eff.get("source_lang") or "en").strip().lower()
+    model_name, _wlang, _wtask = resolve_asr_model_and_lang(eff.get("model", "small.en"), source_lang=src_lang)
+    dev_req = str(eff.get("device") or "auto").strip().lower()
+    key = (model_name, dev_req, str(eff.get("translator") or "ollama").strip().lower())
+    with _PREWARM_LOCK:
+        if key in _PREWARM_IN_FLIGHT:
+            return False
+        _PREWARM_IN_FLIGHT.add(key)
+
+    log = log_fn or (lambda _m: None)
+
+    def _run():
+        try:
+            t0 = time.monotonic()
+            tr_asr = Transcriber(
+                model_name=eff.get("model", "small.en"),
+                device=dev_req,
+                log_fn=lambda _m: None,
+                beam_size=eff.get("beam_size", 1),
+                source_lang=src_lang,
+            )
+            tr_nmt = Translator(cfg=eff, log_fn=lambda _m: None, init_timeout=10.0)
+            t1 = threading.Thread(target=tr_nmt.init_backend, daemon=True)
+            t1.start()
+            tr_asr.ensure_loaded()
+            t1.join(timeout=8.0)
+            dt = time.monotonic() - t0
+            log(f"翻译模型后台预热就绪：{tr_asr.model_name}/{tr_asr.device_used} + {tr_nmt.backend}（{dt:.2f}s，播放时秒开）")
+        except Exception:
+            pass
+        finally:
+            with _PREWARM_LOCK:
+                _PREWARM_IN_FLIGHT.discard(key)
+
+    threading.Thread(target=_run, name="LivePot-ASR-Prewarm", daemon=True).start()
+    return True
 
 
 def probe_acceleration(ollama_url="http://127.0.0.1:11434", timeout=0.6):

@@ -50,13 +50,20 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _BASE_DIR = Path(__file__).resolve().parent
 
 GWL_EXSTYLE = -20
+GWLP_HWNDPARENT = -8
+WS_EX_TOPMOST = 0x00000008
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+TOPMOST_HEARTBEAT_MS = 400
 
 _ACTIVE_DOUYIN_CLIENTS: weakref.WeakSet = weakref.WeakSet()
 _ACTIVE_CLIENTS_LOCK = threading.Lock()
@@ -1736,21 +1743,53 @@ def _apply_win32_click_through(hwnd_val: int, enabled: bool) -> bool:
         parent_hwnd = get_parent(ctypes.c_void_p(hwnd_val))
         target_hwnd = ctypes.c_void_p(parent_hwnd if parent_hwnd else hwnd_val)
 
+        # 解除 owner 绑定并维持置顶/无焦点/工具窗样式，防止 PotPlayer 全屏将其压到底层
+        set_long(target_hwnd, GWLP_HWNDPARENT, 0)
+
         style = int(get_long(target_hwnd, GWL_EXSTYLE))
+        base = style | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         if enabled:
-            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            new_style = base | WS_EX_TRANSPARENT
         else:
-            new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+            new_style = base & ~WS_EX_TRANSPARENT
 
         set_long(target_hwnd, GWL_EXSTYLE, new_style)
         set_window_pos(
             target_hwnd,
-            None,
+            ctypes.c_void_p(HWND_TOPMOST),
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _assert_win32_topmost(hwnd_val: int) -> bool:
+    """非激活重申 HWND_TOPMOST Z 序，确保全屏播放器无法遮挡弹幕浮窗。"""
+    if os.name != "nt" or not hwnd_val:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        get_parent = user32.GetParent
+        get_parent.argtypes = [ctypes.c_void_p]
+        get_parent.restype = ctypes.c_void_p
+        parent_hwnd = get_parent(ctypes.c_void_p(hwnd_val))
+        target_hwnd = ctypes.c_void_p(parent_hwnd if parent_hwnd else hwnd_val)
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        set_window_pos.restype = ctypes.c_int
+        set_window_pos(
+            target_hwnd,
+            ctypes.c_void_p(HWND_TOPMOST),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
         return True
     except Exception:
@@ -1785,6 +1824,8 @@ class DanmakuOverlay:
         self._destroyed = False
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._poll_after_id = None
+        self._topmost_after_id = None
+        self._win32_styled = False
         self._font_size = max(9, min(32, int(font_size or 13)))
         self._opacity = max(0.20, min(1.0, float(opacity if opacity is not None else 0.78)))
         self._width = max(220, int(width or 360))
@@ -1917,6 +1958,7 @@ class DanmakuOverlay:
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self._dock_right_middle()
         self._schedule_poll()
+        self._schedule_topmost_heartbeat()
 
     def _is_ui_thread(self) -> bool:
         return threading.get_ident() == self._tk_thread_id
@@ -2073,11 +2115,36 @@ class DanmakuOverlay:
         return target
 
     def _keep_topmost(self) -> None:
+        if self._closed:
+            return
         try:
             self.win.wm_attributes("-topmost", True)
-            self.win.lift()
+            if os.name == "nt":
+                hwnd_val = int(self.win.winfo_id())
+                if not self._win32_styled:
+                    self._win32_styled = _apply_win32_click_through(hwnd_val, self._click_through)
+                else:
+                    _assert_win32_topmost(hwnd_val)
+            else:
+                self.win.lift()
         except Exception:
             pass
+
+    def _schedule_topmost_heartbeat(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._topmost_after_id = self.win.after(TOPMOST_HEARTBEAT_MS, self._topmost_tick)
+        except Exception:
+            self._topmost_after_id = None
+
+    def _topmost_tick(self) -> None:
+        self._topmost_after_id = None
+        if self._closed:
+            return
+        if not self._dragging:
+            self._keep_topmost()
+        self._schedule_topmost_heartbeat()
 
     def _start_drag(self, event) -> None:
         self._dragging = True
@@ -2239,6 +2306,12 @@ class DanmakuOverlay:
         if self._destroyed:
             return
         self._destroyed = True
+        if self._topmost_after_id is not None:
+            try:
+                self.win.after_cancel(self._topmost_after_id)
+            except Exception:
+                pass
+            self._topmost_after_id = None
         if self._poll_after_id is not None:
             try:
                 self.win.after_cancel(self._poll_after_id)

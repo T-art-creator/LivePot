@@ -68,6 +68,16 @@ def resolve_caption_source(media_info=None, tcfg=None):
             "proxy": None,
             "headers": {},
             "realtime": True,
+            "start_sec": float(info.get("start_sec") or 0.0),
+        }
+
+    if route in ("vod-dash-stream", "vod-http-stream"):
+        return {
+            "stream_url": stream_url,
+            "proxy": None,
+            "headers": {},
+            "realtime": True,
+            "start_sec": float(info.get("start_sec") or 0.0),
         }
 
     if route == "streamlink-player" and source_url:
@@ -167,6 +177,7 @@ def start_live_caption(on_caption=None, on_status=None, tcfg=None,
         ffmpeg_path=config.FFMPEG,
         srt_out=srt_out,
         subtitle_mode=mode,
+        start_sec=float(media.get("start_sec") or 0.0),
     )
 
 

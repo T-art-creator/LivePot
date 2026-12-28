@@ -109,19 +109,23 @@ from .netproxy import (
     _PROXY_LOCK,
     _PROXY_SRV,
     _StreamProxyHandler,
+    _opener_for_proxy,
     _proxied,
     _stream_proxy_base,
+    register_dash_mpd,
 )
 from .players import (
     _LAST_MEDIA_INFO,
     _LAST_MEDIA_LOCK,
     _download_douyin,
     _download_vod,
+    _http_range_download,
     _media_ready,
     _play_douyin,
     _play_huya,
     _play_streamlink,
     _play_vod_cache,
+    _play_vod_stream,
     _play_ytdlp,
     _set_last_media,
     _ytdlp_format,
@@ -152,6 +156,7 @@ from .positions import (
 )
 from .quality import (
     _bili_cookie_header,
+    _bili_fast_info,
     _cookie_cfg,
     _cookie_error_hint,
     _netscape_cookies,
@@ -161,11 +166,14 @@ from .quality import (
     _ytdlp_cookie_args,
     _ytdlp_info,
     bili_login_check,
+    clear_ytdlp_info_cache,
     compute_part_sequence,
+    get_cached_ytdlp_info,
     list_qualities,
     list_qualities_with_timeout,
     pick_smart,
     resolve_bili_part_url,
+    select_dash_pair,
 )
 from .router import (
     detect_platform,
@@ -203,11 +211,12 @@ __all__ = [
     # quality
     "_pick_by_kbps", "pick_smart", "_cookie_cfg", "_ytdlp_cookie_args", "_netscape_cookies",
     "_streamlink_common", "_cookie_error_hint", "_vod_label", "_bili_cookie_header",
+    "_bili_fast_info", "clear_ytdlp_info_cache", "get_cached_ytdlp_info", "select_dash_pair",
     "bili_login_check", "_ytdlp_info", "list_qualities", "list_qualities_with_timeout",
     "resolve_bili_part_url", "compute_part_sequence",
     # netproxy
-    "_PROXY_SRV", "_PROXY_LOCK", "_NO_PROXY_OPENER",
-    "_StreamProxyHandler", "_stream_proxy_base", "_proxied",
+    "_PROXY_SRV", "_PROXY_LOCK", "_NO_PROXY_OPENER", "_opener_for_proxy",
+    "_StreamProxyHandler", "_stream_proxy_base", "_proxied", "register_dash_mpd",
     # positions
     "_cache_file", "_pot_ini_path", "_pot_positions", "_pot_saved_ms", "_fmt_ms",
     "load_favorites", "save_favorites", "export_favorites", "import_favorites", "load_queue_urls", "compute_watch_stats", "_HISTORY_LOCK",
@@ -215,8 +224,8 @@ __all__ = [
     "_sanitize", "quality_display_name", "desktop_dir", "create_shortcut",
     # players
     "_LAST_MEDIA_LOCK", "_LAST_MEDIA_INFO", "_media_ready",
-    "_set_last_media", "get_last_media", "_ytdlp_format",
-    "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache",
+    "_set_last_media", "get_last_media", "_ytdlp_format", "_http_range_download",
+    "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache", "_play_vod_stream",
     "_download_douyin", "_play_douyin", "_play_ytdlp", "play",
     # asr
     "resolve_caption_source", "start_live_caption", "export_srt_for_url", "start_live_recording",

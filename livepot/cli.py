@@ -43,9 +43,10 @@ def cli_main():
     parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
     parser.add_argument("--check-login", action="store_true",
                         help="验证 B 站 Cookie 登录状态与大会员权限")
-    parser.add_argument("--vod-mode", choices=["cache", "pipe"],
-                        help="点播播放方式：cache=先下载到本地（可拖进度条、可续播）；"
-                             "pipe=边下边播（起播快、不能拖）")
+    parser.add_argument("--vod-mode", choices=["cache", "stream", "pipe"],
+                        help="点播播放方式：cache=先多线程缓存到本地（可拖进度条、可续播，默认）；"
+                             "stream=本地 DASH/Range 极速秒开（约 1.5s 起播且可拖）；"
+                             "pipe=管道兜底（起播快、不能拖）")
     parser.add_argument("--translate", action="store_true",
                         help="开启实时英译中字幕（独立置顶字幕窗）")
     parser.add_argument("--danmaku", action="store_true",

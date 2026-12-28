@@ -276,10 +276,15 @@ def run_gui(force_new=False):
     qr_btn = ttk.Button(opt, text="扫码登录")
     qr_btn.pack(side="left", padx=(6, 0))
     ttk.Label(opt, text="点播：").pack(side="left", padx=(10, 0))
-    _vm = str(config._load_config().get("vod_mode") or "cache")
-    vod_var = tk.StringVar(value="先下载（可拖进度条）" if _vm == "cache" else "边下边播（省时间）")
+    _vm = str(config._load_config().get("vod_mode") or "cache").lower()
+    _vod_mode_labels = {
+        "cache": "先下载（可拖可续播）",
+        "stream": "极速秒开（边播可拖）",
+        "pipe": "边下边播（管道兜底）",
+    }
+    vod_var = tk.StringVar(value=_vod_mode_labels.get(_vm, _vod_mode_labels["cache"]))
     vod_box = ttk.Combobox(opt, textvariable=vod_var, width=20, state="readonly",
-                           values=["先下载（可拖进度条）", "边下边播（省时间）"])
+                           values=list(_vod_mode_labels.values()))
     vod_box.pack(side="left", padx=(0, 6))
     diag_btn = ttk.Button(opt, text="检测本机配置")
     diag_btn.pack(side="right")
@@ -915,7 +920,9 @@ def run_gui(force_new=False):
         if not enabled:
             _stop_caption()
         else:
-            config.log("已开启实时翻译（英→中）：直播延迟约 3~6 秒，抖音视频约 4~8 秒。")
+            config.log("已开启实时翻译（英→中）：正在后台预热语音与翻译模型，播放时秒开…")
+            if config.asr_engine is not None and hasattr(config.asr_engine, "prewarm_models"):
+                config.asr_engine.prewarm_models(tcfg, log_fn=config.log)
 
     def _open_translate_settings():
         tcfg = config._translate_cfg()
@@ -1325,7 +1332,16 @@ def run_gui(force_new=False):
         config.log(f"Cookie 来源：{v}（只读浏览器本地登录态，不接触账号密码）")
 
     def _save_vod_mode(*_):
-        mode = "cache" if vod_var.get().startswith("先下载") else "pipe"
+        v = vod_var.get()
+        if v.startswith("极速秒开"):
+            mode = "stream"
+            desc = "极速秒开（本地 DASH/Range 代理，约 1.5 秒起播且进度条可自由拖动）"
+        elif v.startswith("先下载"):
+            mode = "cache"
+            desc = "先下载到本地（多线程极速缓存，进度条可拖、支持 PotPlayer 续播）"
+        else:
+            mode = "pipe"
+            desc = "边下边播（ffmpeg 管道兜底，起播快、不能拖）"
         cfg = config._load_config()
         cfg["vod_mode"] = mode
         try:
@@ -1333,8 +1349,7 @@ def run_gui(force_new=False):
                                        encoding="utf-8")
         except Exception as exc:
             config.log(f"写 config.json 失败：{exc}")
-        config.log("点播模式：" + ("先下载到本地（进度条可拖、可续播）"
-                                   if mode == "cache" else "边下边播（起播快，不能拖）"))
+        config.log("点播模式：" + desc)
 
     vod_box.bind("<<ComboboxSelected>>", _save_vod_mode)
 
@@ -1503,12 +1518,21 @@ def run_gui(force_new=False):
         config.log(f"获取画质失败：{err}")
         messagebox.showerror("获取画质失败", err)
 
+    _last_play_req = {"key": None, "ts": 0.0}
+
     def _do_play(url=None, qual=None):
         url = (url or url_var.get()).strip()
         qual = qual or _selected_quality()
         if not url:
             messagebox.showwarning("提示", "请先粘贴直播间链接或选择收藏。")
             return
+        norm_key = (router.normalize_url(url), qual)
+        now_ts = time.monotonic()
+        if _last_play_req["key"] == norm_key and (now_ts - _last_play_req["ts"]) < 2.0:
+            config.log("已忽略 2 秒内对同一链接的重复播放点击（正在启动/缓存中，请稍候）。")
+            return
+        _last_play_req["key"] = norm_key
+        _last_play_req["ts"] = now_ts
         proxy = config.DEFAULT_PROXY if proxy_var.get() else None
         if router.needs_proxy(url) and not proxy_var.get():
             if not messagebox.askyesno("代理提醒", "该平台为海外平台，建议走代理。是否现在启用代理？"):
@@ -2068,6 +2092,8 @@ def run_gui(force_new=False):
     _apply_current_theme()
     if monitor_var.get():
         _start_live_monitor()
+    if translate_var.get() and config.asr_engine is not None and hasattr(config.asr_engine, "prewarm_models"):
+        config.asr_engine.prewarm_models(config._translate_cfg(), log_fn=config.log)
 
     _refresh_fav_list()
     _refresh_history_list()

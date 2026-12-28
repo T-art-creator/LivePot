@@ -1,14 +1,34 @@
 # -*- coding: utf-8 -*-
 """智能选档、Cookie 解析、B站登录校验/选集与全平台画质探测。"""
 import json
+import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import config, env, router
+from . import config, env, netproxy, router
+
+# 点播元信息短期内存缓存（避免 粘贴→取画质→智能选档→播放 重复调用 2~3 次 yt-dlp -J）
+_YTDLP_INFO_CACHE = {}  # (url, proxy, cookie_sig) -> (ts, info_dict)
+_YTDLP_INFO_LOCK = threading.Lock()
+_YTDLP_INFO_TTL = 240.0
+
+_BILI_QN_NOTES = {
+    127: "8K 超高清",
+    126: "杜比视界",
+    125: "HDR 真彩",
+    120: "4K 超清",
+    116: "1080P 60帧",
+    112: "1080P+ 高码率",
+    80: "1080P 高清",
+    64: "720P 高清",
+    32: "480P 清晰",
+    16: "360P 流畅",
+}
 
 
 def _pick_by_kbps(cands, limits):
@@ -211,13 +231,278 @@ def bili_login_check():
                    + ("，大会员有效" if vip else "，未检测到大会员")}
 
 
-def _ytdlp_info(url, proxy=None):
-    """用 yt-dlp 读取视频元信息（含格式列表），用于点播视频页。"""
+def _info_cache_key(url, proxy=None):
+    ck = _cookie_cfg()
+    ck_sig = f"{ck.get('file') or ''}|{ck.get('browser') or ''}"
+    return (router.normalize_url(url), proxy or "", ck_sig)
+
+
+def clear_ytdlp_info_cache():
+    with _YTDLP_INFO_LOCK:
+        _YTDLP_INFO_CACHE.clear()
+
+
+def get_cached_ytdlp_info(url, proxy=None):
+    """仅读取尚未过期的进程内点播元信息缓存，不触发网络或子进程。"""
+    key = _info_cache_key(url, proxy)
+    now = time.monotonic()
+    with _YTDLP_INFO_LOCK:
+        hit = _YTDLP_INFO_CACHE.get(key)
+        if hit and (now - hit[0]) < _YTDLP_INFO_TTL:
+            return hit[1]
+    return None
+
+
+def _parse_bili_bvid_and_page(url):
+    m = re.search(r"bilibili\.com/video/(BV[0-9A-Za-z]+)", url or "", re.IGNORECASE)
+    if not m:
+        return None, 1
+    bvid = m.group(1)
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    try:
+        page = max(1, int((qs.get("p") or ["1"])[0]))
+    except (TypeError, ValueError):
+        page = 1
+    return bvid, page
+
+
+def _bili_fast_info(url):
+    """直连 B 站开放接口快速获取视频元信息与 DASH 流（~0.25s，绕开代理，严格排除 av01）。
+
+    仅在普通 B 站 /video/BV... 且未配置浏览器直读 Cookie 时生效；异常或缺失 DASH 时返回 None 回退 yt-dlp。
+    """
+    bvid, page = _parse_bili_bvid_and_page(url)
+    if not bvid:
+        return None
+    ck_cfg = _cookie_cfg()
+    if not ck_cfg.get("file") and ck_cfg.get("browser"):
+        # 用户显式选了 browser cookie 时仍走 yt-dlp 读取浏览器登录态
+        return None
+
+    headers = {"User-Agent": config.UA, "Referer": "https://www.bilibili.com/"}
+    ck_hdr = _bili_cookie_header()
+    if ck_hdr:
+        headers["Cookie"] = ck_hdr
+
+    try:
+        req1 = urllib.request.Request(
+            f"https://api.bilibili.com/x/web-interface/view?bvid={urllib.parse.quote(bvid)}",
+            headers=headers,
+        )
+        with netproxy._NO_PROXY_OPENER.open(req1, timeout=6) as resp1:
+            j1 = json.loads(resp1.read().decode("utf-8", "replace"))
+        if j1.get("code") != 0 or not isinstance(j1.get("data"), dict):
+            return None
+        vd = j1["data"]
+        pages = vd.get("pages") or []
+        chosen_p = None
+        for p_item in pages:
+            if int(p_item.get("page") or 0) == page:
+                chosen_p = p_item
+                break
+        if chosen_p is None and pages:
+            chosen_p = pages[min(page - 1, len(pages) - 1)]
+        cid = (chosen_p or {}).get("cid") or vd.get("cid")
+        if not cid:
+            return None
+        dur = float((chosen_p or {}).get("duration") or vd.get("duration") or 0)
+
+        play_api = (
+            f"https://api.bilibili.com/x/player/playurl?"
+            f"bvid={urllib.parse.quote(bvid)}&cid={cid}&qn=127&fnval=4048&fourk=1"
+        )
+        req2 = urllib.request.Request(play_api, headers=headers)
+        with netproxy._NO_PROXY_OPENER.open(req2, timeout=6) as resp2:
+            j2 = json.loads(resp2.read().decode("utf-8", "replace"))
+        if j2.get("code") != 0 or not isinstance(j2.get("data"), dict):
+            return None
+        dash = (j2["data"].get("dash") or {})
+        v_list = dash.get("video") or []
+        a_list = dash.get("audio") or []
+        if not v_list or not a_list:
+            return None
+
+        formats = []
+        play_hdrs = {"User-Agent": config.UA, "Referer": "https://www.bilibili.com/"}
+        for v in v_list:
+            codec = str(v.get("codecs") or "")
+            # 严格遵守不变量 2：排除 AV1（av01 / codecid==13）
+            if codec.lower().startswith("av01") or int(v.get("codecid") or 0) == 13:
+                continue
+            v_url = v.get("baseUrl") or v.get("base_url") or ""
+            if not v_url:
+                continue
+            fps_raw = str(v.get("frameRate") or v.get("frame_rate") or "0")
+            try:
+                if "/" in fps_raw:
+                    num, den = fps_raw.split("/", 1)
+                    fps_val = float(num) / max(1.0, float(den))
+                else:
+                    fps_val = float(fps_raw)
+            except Exception:
+                fps_val = 0.0
+            qn_id = int(v.get("id") or 0)
+            sb = v.get("SegmentBase") or v.get("segment_base") or {}
+            tbr = float(v.get("bandwidth") or 0) / 1000.0
+            formats.append({
+                "format_id": f"bili_v_{qn_id}_{v.get('codecid') or 0}",
+                "ext": "mp4",
+                "width": int(v.get("width") or 0),
+                "height": int(v.get("height") or 0),
+                "fps": round(fps_val, 2),
+                "vcodec": codec or "avc1",
+                "acodec": "none",
+                "tbr": tbr,
+                "vbr": tbr,
+                "format_note": _BILI_QN_NOTES.get(qn_id, ""),
+                "dynamic_range": "HDR" if qn_id == 125 else ("DOLBY" if qn_id == 126 else "SDR"),
+                "url": v_url,
+                "http_headers": dict(play_hdrs),
+                "_bili_mime": v.get("mimeType") or v.get("mime_type") or "video/mp4",
+                "_bili_dash_init": sb.get("Initialization") or sb.get("initialization") or "",
+                "_bili_dash_index": sb.get("indexRange") or sb.get("index_range") or "",
+            })
+
+        for a in a_list:
+            a_url = a.get("baseUrl") or a.get("base_url") or ""
+            if not a_url:
+                continue
+            codec = str(a.get("codecs") or "mp4a.40.2")
+            sb = a.get("SegmentBase") or a.get("segment_base") or {}
+            abr = float(a.get("bandwidth") or 0) / 1000.0
+            formats.append({
+                "format_id": f"bili_a_{a.get('id') or 0}",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": codec,
+                "abr": abr,
+                "tbr": abr,
+                "url": a_url,
+                "http_headers": dict(play_hdrs),
+                "_bili_mime": a.get("mimeType") or a.get("mime_type") or "audio/mp4",
+                "_bili_dash_init": sb.get("Initialization") or sb.get("initialization") or "",
+                "_bili_dash_index": sb.get("indexRange") or sb.get("index_range") or "",
+            })
+
+        if not any(f.get("vcodec") != "none" for f in formats):
+            return None
+        owner = vd.get("owner") or {}
+        return {
+            "id": bvid,
+            "title": vd.get("title") or "",
+            "uploader": owner.get("name") or "",
+            "channel": owner.get("name") or "",
+            "duration": dur,
+            "formats": formats,
+            "_fast_source": "bilibili-api",
+        }
+    except Exception:
+        return None
+
+
+def select_dash_pair(info, height=None):
+    """从元信息 formats 中选出最佳非 av01 视频轨 + AAC 音轨，返回 (v_fmt, a_fmt) 或 (None, None)。
+
+    严格遵循不变量 2：排除 av01，同档优先高码率（H.264/HEVC 均可无损 remux/DASH）。
+    """
+    if not isinstance(info, dict):
+        return None, None
+    fmts = info.get("formats") or []
+    v_cands = [
+        f for f in fmts
+        if f.get("url")
+        and f.get("vcodec") not in (None, "none")
+        and not str(f.get("vcodec") or "").lower().startswith("av01")
+    ]
+    if height:
+        capped = [f for f in v_cands if int(f.get("height") or 0) <= int(height)]
+        if capped:
+            v_cands = capped
+    if not v_cands:
+        return None, None
+
+    # 若候选里有带音视频合一的流且没有独立音轨，交由调用方处理
+    a_cands = [
+        f for f in fmts
+        if f.get("url")
+        and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+    ]
+    v_only = [f for f in v_cands if f.get("acodec") in (None, "none")]
+
+    def _v_score(f):
+        vc = str(f.get("vcodec") or "").lower()
+        codec_pref = 2 if vc.startswith("avc1") or vc.startswith("h264") else (1 if vc.startswith(("hev1", "hvc1", "hevc")) else 0)
+        return (int(f.get("height") or 0), float(f.get("tbr") or f.get("vbr") or 0.0), codec_pref)
+
+    if v_only and a_cands:
+        v_best = max(v_only, key=_v_score)
+        aac_cands = [f for f in a_cands if str(f.get("acodec") or "").lower().startswith("mp4a")]
+        a_pool = aac_cands or a_cands
+        a_best = max(a_pool, key=lambda f: float(f.get("abr") or f.get("tbr") or 0.0))
+        return v_best, a_best
+
+    # 单流（音视频合一）
+    muxed = [f for f in v_cands if f.get("acodec") not in (None, "none")]
+    if muxed:
+        return max(muxed, key=_v_score), None
+    return None, None
+
+
+def _ytdlp_info(url, proxy=None, use_cache=True):
+    """读取点播视频元信息（含 4 分钟内存缓存 + B站直连极速解析 + 进程内 yt_dlp）。"""
+    key = _info_cache_key(url, proxy)
+    if use_cache:
+        cached = get_cached_ytdlp_info(url, proxy)
+        if cached is not None:
+            return cached
+
+    # 1) B 站普通视频直连官方接口（~0.24s，绕过代理与 yt-dlp 启动开销）
+    norm_u = router.normalize_url(url)
+    if not proxy and router.detect_platform(norm_u) == "bilibili" and "/video/BV" in norm_u:
+        t0 = time.monotonic()
+        fast = _bili_fast_info(norm_u)
+        if fast is not None:
+            config.log(f"B站极速解析完成（{time.monotonic() - t0:.2f}s，直连官方接口）。")
+            with _YTDLP_INFO_LOCK:
+                _YTDLP_INFO_CACHE[key] = (time.monotonic(), fast)
+            return fast
+
+    # 2) 进程内 yt_dlp（省去拉起新 Python 进程与重复 import 开销）
+    config.log("yt-dlp 读取视频信息 …")
+    try:
+        import yt_dlp
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+        }
+        ck_cfg = _cookie_cfg()
+        ck_file = ck_cfg.get("file")
+        if ck_file and Path(ck_file).exists():
+            ydl_opts["cookiefile"] = str(ck_file)
+        elif (ck_cfg.get("browser") or "").strip():
+            ydl_opts["cookiesfrombrowser"] = ((ck_cfg.get("browser") or "").strip(),)
+        if proxy:
+            ydl_opts["proxy"] = proxy
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if isinstance(info, dict):
+            with _YTDLP_INFO_LOCK:
+                _YTDLP_INFO_CACHE[key] = (time.monotonic(), info)
+            return info
+    except Exception as exc:
+        err_s = str(exc)
+        hint = _cookie_error_hint(err_s)
+        if hint:
+            config.log(hint)
+            raise RuntimeError(f"yt-dlp 解析失败：{err_s[-600:]}") from exc
+        # 非 Cookie 报错时回退到外部子进程（保持冻结版与特殊环境兼容）
+
     cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", url]
     cmd += _ytdlp_cookie_args()
     if proxy:
         cmd += ["--proxy", proxy]
-    config.log("yt-dlp 读取视频信息 …")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240,
                           creationflags=config.NO_WINDOW)
     if proc.returncode != 0:
@@ -226,7 +511,10 @@ def _ytdlp_info(url, proxy=None):
         if hint:
             config.log(hint)
         raise RuntimeError(f"yt-dlp 解析失败：{err[-600:]}")
-    return json.loads(proc.stdout)
+    info = json.loads(proc.stdout)
+    with _YTDLP_INFO_LOCK:
+        _YTDLP_INFO_CACHE[key] = (time.monotonic(), info)
+    return info
 
 
 def list_qualities(url, proxy=None):

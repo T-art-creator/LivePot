@@ -56,6 +56,18 @@ def normalize_url(url):
             return f"https://www.douyin.com/video/{m.group(1)}"
         return url
 
+    if "bilibili.com" in host:
+        m = re.match(r"^/video/(BV[0-9A-Za-z]+|av\d+)/?$", p.path, re.IGNORECASE)
+        if m:
+            vid = m.group(1)
+            qs = urllib.parse.parse_qs(p.query)
+            p_val = (qs.get("p") or [""])[0]
+            base = f"https://www.bilibili.com/video/{vid}"
+            if p_val.isdigit() and int(p_val) > 1:
+                return f"{base}?p={int(p_val)}"
+            return base
+        return url
+
     if "douyin.com" not in host:
         return url
 

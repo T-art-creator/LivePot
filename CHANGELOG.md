@@ -2,6 +2,22 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.1.0] — 2026-12-28
+
+### 修复与提速（三大实测痛点专项治理）
+1. **实时翻译模型秒开与 CUDA 缺库防卡死（`asr_engine.py` + `livepot/asr.py` + `livepot/gui.py`）**：
+   - 新增 `<5ms` 缓存探测 `_cuda_runtime_ready()`，启动前直接检查 `cublas64_12.dll` / `cudnn` 运行库，缺失时零延迟直走 `cpu/int8`（彻底消除旧版先耗 22 秒误载 CUDA、首句推理崩库再二次重载的 30 秒卡死与「等待语音输入…」假死）。
+   - `Transcriber._instantiate_whisper()` 优先 `local_files_only=True` 加载本地已缓存模型，消除每次联网探测 HuggingFace Hub；新增进程级 Whisper/Argos 模型内存缓存（`_WHISPER_MODEL_CACHE` / `_ARGOS_ENGINE_CACHE`），二次开播 `<0.5s` 秒就绪。
+   - `CaptionController` 并行初始化语音识别与翻译后端，新增 GUI 后台静默预热 `prewarm_models()`，并在点播续播时自动向 `AudioTap` 传入 `start_sec`（`ffmpeg -ss`）对齐 PotPlayer 续播进度。
+2. **播放器全屏时翻译字幕窗与弹幕窗始终置顶可见（`caption_window.py` + `danmaku.py`）**：
+   - 修复 64 位 Windows `GetWindowLongW` 句柄截断缺陷，统一使用 `GetWindowLongPtrW` / `SetWindowLongPtrW` 剥离 `GWLP_HWNDPARENT=0` 并施加 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`。
+   - 为 `CaptionWindow`（含已打开的历史抽屉）与 `DanmakuOverlay` 新增 `400ms` 非抢焦置顶保活心跳（`SetWindowPos(HWND_TOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)`），穿透全屏 PotPlayer 的 `WS_EX_TOPMOST` 遮挡且不抢占播放器键盘焦点。
+3. **新版 PotPlayer 粘贴链接起播提速与 `[-]` 报错弹窗根治（`livepot/players.py` + `livepot/quality.py` + `livepot/netproxy.py` + `livepot/router.py`）**：
+   - **根治「无法找到该文件 `[-]`」弹窗**：新版 PotPlayer 默认 `AllowMultiple=0` 单实例时，无 `/new` 传入管道参数 `-` 会转发给已有窗口导致报错与 1 秒闪退；现已为全部播放路线统一追加 `/new`（含 `streamlink --player-args "/new {playerinput}"`）。
+   - **B 站极速直连解析与 4 分钟信息缓存**：新增直连 B 站官方接口 `_bili_fast_info()`（`~0.22s`，较旧版 `yt-dlp -J` 的 `4.5s` 提速 **20 倍**，严格 `_NO_PROXY_OPENER` 绕系统代理并排除 `av01`），配合 `_YTDLP_INFO_CACHE` 与进程内 `yt_dlp` 调用，二次选档 `pick_smart` `<0.02s` 命中；同时归一化 B 站追踪参数（`spm_id_from`/`vd_source`/尾斜杠）避免缓存误击穿。
+   - **点播三模式与多线程缓存**：新增 `vod_mode="stream"`（GUI「极速秒开（边播可拖）」/ CLI `--vod-mode stream`），通过本地 ISO-BMFF MPEG-DASH `.mpd` 代理（`netproxy.register_dash_mpd()`）实现长视频 `~1–2s` 秒开且可拖进度条；默认 `cache` 模式升级为本地缓存零等待秒命中（`<1ms`）+ 按文件并发防重锁（消除 `WinError 32`）+ 8 线程 HTTP Range 并发下载与 `-c copy` 无损封装（同底层流硬链零重复下载）+ 2 秒连点防抖。
+- **自动化测试扩充**：离线单元测试由 42 项扩充至 **45 项**（覆盖模型缓存/本地优先/CUDA快检/`start_sec`、全屏置顶心跳/64位样式、DASH选流/`.mpd`代理/缓存秒命中与 `/new` 参数）。
+
 ## [2.0.0] — 2026-12-28
 
 ### 里程碑汇总（终极桌面完整版）

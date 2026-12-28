@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
-"""本地 HTTP 流代理：把需要 UA/Referer 的直链包一层 127.0.0.1 转发（支持 Range 拖动）。"""
+"""本地 HTTP 流代理：把需要 UA/Referer 的直链包一层 127.0.0.1 转发（支持 Range 拖动与本地 MPEG-DASH MPD 秒开）。"""
+import html
 import http.server
+import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,32 +14,80 @@ from . import config
 # ---------------------------------------------------------------------------
 # 本地流代理：把需要 UA/Referer 的直链包一层 http://127.0.0.1:PORT/p?u=…
 # PotPlayer 直接播这个地址即可 —— 它自己会发 Range 请求，所以进度条能拖，
-# 也不用先下载完整文件（抖音长视频动辄几个 G）。
+# 也不用先下载完整文件（抖音/B站长视频动辄几百 MB 到数 G）。
 # ---------------------------------------------------------------------------
 
 _PROXY_SRV = {"srv": None, "port": 0}
 _PROXY_LOCK = threading.Lock()
-# 上游请求要绕开系统代理（FlClash 等），否则 127.0.0.1 的请求也会被转发出去卡住
+_DASH_MANIFESTS = {}  # token -> (mpd_bytes, created_ts)
+_DASH_LOCK = threading.Lock()
+# 上游请求默认绕开系统代理（FlClash 等），否则国内直链与 127.0.0.1 会被转发卡住（不变量 5）
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _opener_for_proxy(proxy_url):
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    return _NO_PROXY_OPENER
 
 
 class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def do_HEAD(self):  # noqa: N802
+        self._handle_request(head_only=True)
+
     def do_GET(self):  # noqa: N802
-        qs = urllib.parse.urlparse(self.path).query
-        target = (urllib.parse.parse_qs(qs).get("u") or [""])[0]
+        self._handle_request(head_only=False)
+
+    def _handle_request(self, head_only=False):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/dash/") and parsed.path.endswith(".mpd"):
+            token = parsed.path[len("/dash/"):-len(".mpd")]
+            with _DASH_LOCK:
+                entry = _DASH_MANIFESTS.get(token)
+            if not entry:
+                self.send_error(404, "manifest not found")
+                return
+            mpd_bytes = entry[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/dash+xml")
+            self.send_header("Content-Length", str(len(mpd_bytes)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                try:
+                    self.wfile.write(mpd_bytes)
+                except Exception:
+                    pass
+            return
+
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("u") or [""])[0]
         if not target:
             self.send_error(400, "missing u")
             return
-        headers = {"User-Agent": config.UA, "Referer": "https://www.douyin.com/",
-                   "Accept": "*/*"}
+        referer = (qs.get("ref") or ["https://www.douyin.com/"])[0]
+        proxy_url = (qs.get("px") or [""])[0] or None
+        headers = {
+            "User-Agent": config.UA,
+            "Accept": "*/*",
+        }
+        if referer:
+            headers["Referer"] = referer
         rng = self.headers.get("Range")
         if rng:
             headers["Range"] = rng
         try:
-            req = urllib.request.Request(target, headers=headers)
-            resp = _NO_PROXY_OPENER.open(req, timeout=30)
+            req = urllib.request.Request(
+                target,
+                headers=headers,
+                method="HEAD" if head_only else "GET",
+            )
+            resp = _opener_for_proxy(proxy_url).open(req, timeout=30)
         except urllib.error.HTTPError as exc:
             try:
                 self.send_response(exc.code)
@@ -62,11 +113,12 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Connection", "close")
             self.end_headers()
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+            if not head_only:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
         except Exception:
             pass
         finally:
@@ -94,5 +146,76 @@ def _stream_proxy_base():
         return f"http://127.0.0.1:{_PROXY_SRV['port']}"
 
 
-def _proxied(url):
-    return _stream_proxy_base() + "/p?" + urllib.parse.urlencode({"u": url})
+def _proxied(url, referer=None, proxy=None):
+    params = {"u": url}
+    if referer is not None:
+        params["ref"] = referer
+    if proxy:
+        params["px"] = proxy
+    return _stream_proxy_base() + "/p?" + urllib.parse.urlencode(params)
+
+
+def register_dash_mpd(video_fmt, audio_fmt, duration_sec=0.0,
+                      referer="https://www.bilibili.com/", proxy=None):
+    """生成并注册本地 ISO-BMFF On-Demand MPEG-DASH .mpd 清单，供 PotPlayer 秒开与自由拖动进度条。
+
+    返回 (mpd_url, proxied_audio_url)。
+    """
+    base = _stream_proxy_base()
+    v_url = _proxied(video_fmt["url"], referer=referer, proxy=proxy)
+    a_url = _proxied(audio_fmt["url"], referer=referer, proxy=proxy)
+
+    dur = max(1.0, float(duration_sec or 0.0))
+    v_codec = video_fmt.get("vcodec") or "avc1.640033"
+    a_codec = audio_fmt.get("acodec") or "mp4a.40.2"
+    v_mime = video_fmt.get("_bili_mime") or "video/mp4"
+    a_mime = audio_fmt.get("_bili_mime") or "audio/mp4"
+    v_w = int(video_fmt.get("width") or 1920)
+    v_h = int(video_fmt.get("height") or 1080)
+    v_bw = max(100_000, int((video_fmt.get("tbr") or video_fmt.get("vbr") or 1000) * 1000))
+    a_bw = max(32_000, int((audio_fmt.get("abr") or audio_fmt.get("tbr") or 128) * 1000))
+
+    def _sb_xml(fmt):
+        idx_r = fmt.get("_bili_dash_index")
+        init_r = fmt.get("_bili_dash_init")
+        if idx_r and init_r:
+            return (
+                f'<SegmentBase indexRange="{html.escape(str(idx_r))}">'
+                f'<Initialization range="{html.escape(str(init_r))}"/>'
+                f"</SegmentBase>"
+            )
+        return ""
+
+    mpd = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" '
+        f'mediaPresentationDuration="PT{dur:.2f}S" minBufferTime="PT1.5S" '
+        f'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">\n'
+        "  <Period>\n"
+        f'    <AdaptationSet mimeType="{html.escape(v_mime)}" contentType="video">\n'
+        f'      <Representation id="v" codecs="{html.escape(str(v_codec))}" '
+        f'width="{v_w}" height="{v_h}" bandwidth="{v_bw}">\n'
+        f"        <BaseURL>{html.escape(v_url)}</BaseURL>\n"
+        f"        {_sb_xml(video_fmt)}\n"
+        "      </Representation>\n"
+        "    </AdaptationSet>\n"
+        f'    <AdaptationSet mimeType="{html.escape(a_mime)}" contentType="audio">\n'
+        f'      <Representation id="a" codecs="{html.escape(str(a_codec))}" bandwidth="{a_bw}">\n'
+        f"        <BaseURL>{html.escape(a_url)}</BaseURL>\n"
+        f"        {_sb_xml(audio_fmt)}\n"
+        "      </Representation>\n"
+        "    </AdaptationSet>\n"
+        "  </Period>\n"
+        "</MPD>\n"
+    ).encode("utf-8")
+
+    token = secrets.token_hex(8)
+    now = time.monotonic()
+    with _DASH_LOCK:
+        # 仅保留最近 32 个清单，防长跑内存增长
+        if len(_DASH_MANIFESTS) >= 32:
+            oldest = sorted(_DASH_MANIFESTS.items(), key=lambda kv: kv[1][1])[:8]
+            for k, _ in oldest:
+                _DASH_MANIFESTS.pop(k, None)
+        _DASH_MANIFESTS[token] = (mpd, now)
+    return f"{base}/dash/{token}.mpd", a_url

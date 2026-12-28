@@ -21,16 +21,16 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Douyin videos | Paste `www.douyin.com/video/<id>`, a leftover `modal_id=…` fragment, or a user/collection page; a warm local Edge pool fetches tiers in ~3s (no cookies) and plays via a seekable local proxy |
 | Quality picker | Auto / Smart (picks from your bandwidth and hardware) / explicit tiers (1080P, 4K, 60fps…) |
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
-| Seekable playback | Videos play from a local cache file, so the progress bar works |
+| Seekable playback | 3 VOD modes: 8-thread `cache` (default, instant hit & resume), `stream` (local MPEG-DASH `.mpd` ~1–2s instant seekable playback), and `pipe` fallback |
 | Resume | Remembers where you stopped and picks up there next time |
 | Favorites & History | Save rooms with groups/search, JSON/TXT batch import & export (auto URL extraction & dedupe), plus last-30 history (`history.json`) with resume position |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
 | Diagnostics & Bench | `--diagnose`, `--doctor` (16-item check incl. CUDA & Ollama), `--bench` (7-route millisecond latency bench), `--stats`, `--clean-cache`, live radar & background go-live tray monitor |
 | Lossless Recording | Zero-transcode (`ffmpeg -c copy`) crash-safe `.ts` live recording + lossless `.mp4` remux (`--record` / GUI button), auto-pairing PotPlayer scrolling `.ass` danmaku |
 | Modern UI & High-DPI | Per-Monitor DPI v2 crisp scaling on 2K/4K screens, live Dark/Light theme toggle (`Ctrl+D`) with native Windows 11 dark titlebar, plus `F5` / `Ctrl+Enter` / `Ctrl+R` shortcuts |
-| Automated Tests & CI | 42 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & full/lite portable zip releases |
-| Real-time captions (EN/JA/KO→ZH) | Works on live rooms and videos: `faster-whisper` (EN + multilingual JA/KO/auto) + 4-tier fallback + topmost bilingual overlay with 500-line searchable history & `.srt`/`.txt` export |
-| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili, Douyin, Douyu (zero-dep WSS) & Huya live streams with keyword/regex filter, anti-flood throttling, persistent geometry, `.ass`/`.txt` recording, and click-through |
+| Automated Tests & CI | 45 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & full/lite portable zip releases |
+| Real-time captions (EN/JA/KO→ZH) | Works on live rooms and videos: `faster-whisper` (local-first + memory cache + prewarm + CUDA fast-skip) + 4-tier fallback + **fullscreen-persistent** topmost bilingual overlay with 500-line searchable history & `.srt`/`.txt` export |
+| Live danmaku overlay | **Fullscreen-persistent** topmost right-docked translucent chat overlay for Bilibili, Douyin, Douyu (zero-dep WSS) & Huya live streams with keyword/regex filter, anti-flood throttling, persistent geometry, `.ass`/`.txt` recording, and click-through |
 
 ## Requirements
 
@@ -88,7 +88,7 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--queue-file FILE` | sequentially play a mixed cross-platform list of URLs / share texts from a text file |
 | `--record [PATH]` | lossless (`ffmpeg -c copy`) live recording to `.ts` (default `recordings\`; add `--record-mp4` for lossless `.mp4`) |
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
-| `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
+| `--vod-mode {cache,stream,pipe}` | how videos play: `cache` 8-thread download first so seeking & resume work (default) / `stream` local MPEG-DASH instant seekable playback / `pipe` stdin stream fallback |
 | `--translate` | enable real-time EN/JA/KO→ZH captions in a topmost borderless overlay window |
 | `--danmaku` | open right-docked topmost live danmaku overlay (Bilibili, Douyin, Douyu & Huya; add `--danmaku-out` for `.ass`/`.txt`) |
 | `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
@@ -105,7 +105,7 @@ PotPlayer cannot seek in a pipe (stdin) stream — there is no timeline to jump 
 LivePot lets yt-dlp merge the video into a file under `cache\` and then opens that file, so play/pause,
 scrubbing and speed control all behave normally.
 
-- Switch modes in the GUI (`点播：先下载 / 边下边播`) or with `--vod-mode`.
+- Switch modes in the GUI (`先下载（可拖可续播）` / `极速秒开（边播可拖）` / `边下边播（管道兜底）`) or with `--vod-mode {cache,stream,pipe}`. All PotPlayer launches pass `/new` so PotPlayer 2026 single-instance mode never throws a `[-]` pipe error.
 - The cache file is named `platform_quality_hash.mp4`; replaying the same link and quality reuses it.
 - Resume needs no setup: PotPlayer remembers the position of each file it played
   (`RememberPosition=1`, stored in the `[RememberFiles]` section of `PotPlayerMini64.ini`).
@@ -121,9 +121,9 @@ scrubbing and speed control all behave normally.
 - **Stability guards (0.5.1+)**: 45-second watchdogs for quality fetching and stalled VOD downloads, 20-second translator init cap with local `cache/argos_ready.json` readiness cache, and single-instance old-process detection on GUI startup.
 - **Phase 2 upgrades (0.6.0+)**: offline/auto bilingual `.srt` export (UTF-8-SIG, exact Whisper timestamps for 100% PotPlayer seek sync), `fast`/`balanced`/`accurate` presets, built-in + custom glossary, persistent overlay geometry/font/mode, bilingual/zh/en toggle, copy-last-line, and 50-line history drawer.
 
-## Architecture & Portable Build (2.0.0)
+## Architecture & Portable Build (2.1.0)
 
-LivePot `2.0.0` is organized into the 12-submodule `livepot/` package (`config`, `router`, `env`, `quality`, `netproxy`, `positions`, `players`, `asr`, `cli`, `gui`, `theme`, `__init__`) plus dedicated feature modules (`huya.py`, `douyin.py`, `danmaku.py`, `recorder.py`, `asr_engine.py`, `caption_window.py`, `live_radar.py`, `win_tray.py`), while `LivePot.pyw` stays a thin backward-compatible entrypoint.
+LivePot `2.1.0` is organized into the 12-submodule `livepot/` package (`config`, `router`, `env`, `quality`, `netproxy`, `positions`, `players`, `asr`, `cli`, `gui`, `theme`, `__init__`) plus dedicated feature modules (`huya.py`, `douyin.py`, `danmaku.py`, `recorder.py`, `asr_engine.py`, `caption_window.py`, `live_radar.py`, `win_tray.py`), while `LivePot.pyw` stays a thin backward-compatible entrypoint.
 
 Build ready-to-run Windows portable bundles (full offline edition ~190 MB, or `-Lite` edition ~50 MB without local AI/Playwright):
 

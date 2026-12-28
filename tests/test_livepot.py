@@ -68,6 +68,10 @@ class TestCoreRoutingAndInvariants(unittest.TestCase):
         self.assertEqual(LP.normalize_url(s1), "https://www.douyin.com/video/7716142592136566387")
         s2 = "【推荐视频】 https://www.bilibili.com/video/BV1GJ411x7h7 快来看"
         self.assertEqual(LP.normalize_url(s2), "https://www.bilibili.com/video/BV1GJ411x7h7")
+        s3 = "https://www.bilibili.com/video/BV1GJ411x7h7/?spm_id_from=333.1007&vd_source=abc&p=1"
+        self.assertEqual(LP.normalize_url(s3), "https://www.bilibili.com/video/BV1GJ411x7h7")
+        s4 = "https://www.bilibili.com/video/BV1GJ411x7h7/?p=3&spm_id_from=333.788"
+        self.assertEqual(LP.normalize_url(s4), "https://www.bilibili.com/video/BV1GJ411x7h7?p=3")
         self.assertEqual(win_tray.extract_supported_url("纯文本没有任何网址 1234567890123456789"), "")
 
     def test_platform_and_vod_detection(self):
@@ -377,7 +381,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "2.0.0")
+        self.assertEqual(LP.VERSION, "2.1.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -630,7 +634,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "2.0.0")
+        self.assertEqual(LP.VERSION, "2.1.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -667,6 +671,110 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
                 self.assertIn("欢迎使用 LivePot 2.0", txt_p.read_text(encoding="utf-8-sig"))
         finally:
             win.close()
+
+    def test_v210_asr_cache_local_first_cuda_skip_and_start_sec(self):
+        # 1) AudioTap start_sec 应把 -ss 放在 -i 之前实现续播字幕同步
+        tap = asr_engine.AudioTap("demo.mp4", ffmpeg_path="ffmpeg", realtime=True, start_sec=21.5)
+        cmd = tap.build_cmd()
+        self.assertIn("-ss", cmd)
+        self.assertLess(cmd.index("-ss"), cmd.index("-i"))
+        self.assertEqual(cmd[cmd.index("-ss") + 1], "21.50")
+
+        # 2) Transcriber 跳过残缺 CUDA、优先 local_files_only=True 并命中进程内模型缓存
+        asr_engine.clear_model_caches()
+        calls = []
+
+        class _FakeWhisper:
+            def __init__(self, model_name, device="cpu", compute_type="int8", local_files_only=False):
+                calls.append((model_name, device, compute_type, local_files_only))
+
+        fake_fw = type(sys)("faster_whisper")
+        fake_fw.WhisperModel = _FakeWhisper
+        try:
+            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw}), \
+                 mock.patch.object(asr_engine, "_cuda_runtime_ready", return_value=(False, "缺少 CUDA 12 运行库（cublas64_12.dll）")):
+                tr1 = asr_engine.Transcriber(model_name="small.en", device="auto")
+                m1 = tr1.ensure_loaded()
+                self.assertEqual(tr1.device_used, "cpu")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0], ("small.en", "cpu", "int8", True))
+
+                # 第二次构造同配置 Transcriber 应直接命中内存缓存，不再实例化 WhisperModel
+                tr2 = asr_engine.Transcriber(model_name="small.en", device="auto")
+                m2 = tr2.ensure_loaded()
+                self.assertIs(m1, m2)
+                self.assertEqual(len(calls), 1)
+        finally:
+            asr_engine.clear_model_caches()
+
+    def test_v210_fullscreen_topmost_heartbeat_and_styles(self):
+        import os
+        cwin = caption_window.CaptionWindow(parent=None)
+        dwin = danmaku.DanmakuOverlay(parent=None)
+        try:
+            cwin.win.update()
+            dwin.win.update()
+            self.assertIsNotNone(cwin._topmost_after)
+            self.assertIsNotNone(dwin._topmost_after_id)
+            if os.name == "nt":
+                self.assertTrue(cwin._win32_styled)
+                self.assertTrue(dwin._win32_styled)
+        finally:
+            cwin.close()
+            dwin.close()
+        self.assertIsNone(cwin._topmost_after)
+        self.assertIsNone(dwin._topmost_after_id)
+
+    def test_v210_dash_select_mpd_proxy_cache_hit_and_pot_new_args(self):
+        # 1) select_dash_pair 严禁 av01，遵循不变量 2
+        fake_info = {
+            "duration": 120.0,
+            "formats": [
+                {"format_id": "av1", "height": 2160, "width": 3840, "vcodec": "av01.0.08M.08", "acodec": "none", "tbr": 9000, "url": "https://cdn/av1.m4s"},
+                {"format_id": "h264_1080", "height": 1080, "width": 1920, "vcodec": "avc1.640033", "acodec": "none", "tbr": 3200, "url": "https://cdn/v1080.m4s", "_bili_dash_init": "0-900", "_bili_dash_index": "901-2000"},
+                {"format_id": "h264_720", "height": 720, "width": 1280, "vcodec": "avc1.64001f", "acodec": "none", "tbr": 1500, "url": "https://cdn/v720.m4s"},
+                {"format_id": "aac", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128, "url": "https://cdn/a.m4s", "_bili_dash_init": "0-700", "_bili_dash_index": "701-1500"},
+            ],
+        }
+        v_best, a_best = LP.select_dash_pair(fake_info, height=None)
+        self.assertEqual(v_best["format_id"], "h264_1080")
+        self.assertEqual(a_best["format_id"], "aac")
+        v_720, _ = LP.select_dash_pair(fake_info, height=720)
+        self.assertEqual(v_720["format_id"], "h264_720")
+
+        # 2) 本地 MPD 注册与 HTTP 响应校验
+        mpd_url, audio_url = LP.register_dash_mpd(v_best, a_best, duration_sec=120.0)
+        self.assertIn("/dash/", mpd_url)
+        self.assertIn("/p?", audio_url)
+        with LP._NO_PROXY_OPENER.open(mpd_url, timeout=5) as resp:
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.headers.get("Content-Type"), "application/dash+xml")
+            self.assertIn("<SegmentBase", body)
+            self.assertIn("avc1.640033", body)
+            self.assertIn("mp4a.40.2", body)
+
+        # 3) _download_vod 命中已有本地缓存时零子进程秒返回
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "bilibili_best_hit.mp4"
+            dest.write_bytes(b"X" * 4096)
+            with mock.patch("subprocess.Popen", side_effect=AssertionError("不应触发下载子进程")):
+                got = LP._download_vod("https://www.bilibili.com/video/BV1test", "best", dest=dest)
+            self.assertEqual(got, dest)
+
+        # 4) _play_streamlink 必传 --player-args "/new {playerinput}"（消灭 AllowMultiple=0 [-] 弹窗）
+        captured_cmds = []
+
+        class _FakeProc:
+            pid = 12345
+            stdout = iter([])
+            returncode = 0
+            def wait(self): return 0
+
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: (captured_cmds.append(cmd), _FakeProc())[1]):
+            LP._play_streamlink("https://live.bilibili.com/6", "best", None)
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("--player-args", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--player-args") + 1], "/new {playerinput}")
 
 
 if __name__ == "__main__":

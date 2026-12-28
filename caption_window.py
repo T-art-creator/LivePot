@@ -19,10 +19,107 @@ from tkinter import filedialog
 
 
 GWL_EXSTYLE = -20
-WS_EX_LAYERED = 0x00080000
+GWLP_HWNDPARENT = -8
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 
+TOPMOST_HEARTBEAT_MS = 400
 HISTORY_MAXLEN = 500
+
+
+def _resolve_win32_hwnd(user32, hwnd_val):
+    get_parent = user32.GetParent
+    get_parent.argtypes = [ctypes.c_void_p]
+    get_parent.restype = ctypes.c_void_p
+    parent_hwnd = get_parent(ctypes.c_void_p(hwnd_val))
+    return ctypes.c_void_p(parent_hwnd if parent_hwnd else hwnd_val)
+
+
+def _win32_long_ptr_funcs(user32):
+    is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+    long_ptr = ctypes.c_ssize_t
+    if is_64bit and hasattr(user32, "GetWindowLongPtrW") and hasattr(user32, "SetWindowLongPtrW"):
+        get_long = user32.GetWindowLongPtrW
+        set_long = user32.SetWindowLongPtrW
+    else:
+        get_long = user32.GetWindowLongW
+        set_long = user32.SetWindowLongW
+    get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    get_long.restype = long_ptr
+    set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, long_ptr]
+    set_long.restype = long_ptr
+    return get_long, set_long
+
+
+def _apply_win32_overlay_styles(hwnd_val, click_through=False, detach_owner=True):
+    """64 位安全设置浮窗扩展样式（置顶、不抢焦点、不占任务栏、可选点击穿透），兼容全屏播放器覆盖。"""
+    if os.name != "nt" or not hwnd_val:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        get_long, set_long = _win32_long_ptr_funcs(user32)
+        target_hwnd = _resolve_win32_hwnd(user32, hwnd_val)
+
+        if detach_owner:
+            # 解除与主窗口的 owner 绑定，防止主窗口被全屏播放器覆盖或最小化时连带隐藏字幕窗
+            set_long(target_hwnd, GWLP_HWNDPARENT, 0)
+
+        style = int(get_long(target_hwnd, GWL_EXSTYLE))
+        new_style = style | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if click_through:
+            new_style |= WS_EX_TRANSPARENT
+        else:
+            new_style &= ~WS_EX_TRANSPARENT
+        set_long(target_hwnd, GWL_EXSTYLE, new_style)
+
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        set_window_pos.restype = ctypes.c_int
+        set_window_pos(
+            target_hwnd,
+            ctypes.c_void_p(HWND_TOPMOST),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _assert_win32_topmost(hwnd_val):
+    """非激活重申 HWND_TOPMOST Z 序，保证在 PotPlayer 全屏/点击后仍保持浮于最前且不抢焦点。"""
+    if os.name != "nt" or not hwnd_val:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        target_hwnd = _resolve_win32_hwnd(user32, hwnd_val)
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        set_window_pos.restype = ctypes.c_int
+        set_window_pos(
+            target_hwnd,
+            ctypes.c_void_p(HWND_TOPMOST),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        return True
+    except Exception:
+        return False
 
 DISPLAY_MODES = ("bilingual", "zh", "en")
 DISPLAY_MODE_LABELS = {
@@ -113,6 +210,8 @@ class CaptionWindow:
         self._last_zh = ""
         self._last_status = "LivePot 实时翻译准备中…（可拖动；点 × 关闭）"
         self._status_flash_after = None
+        self._topmost_after = None
+        self._win32_styled = False
         self._history_win = None
         self._history_text = None
         self._history_search_var = None
@@ -211,6 +310,7 @@ class CaptionWindow:
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.reposition(x=x, y=y, width=width)
         self._render_caption()
+        self._schedule_topmost_heartbeat()
 
     def _en_font_px(self):
         return max(12, int(round(self._font_size * 0.58)))
@@ -960,13 +1060,8 @@ class CaptionWindow:
             if os.name == "nt":
                 try:
                     self.win.update_idletasks()
-                    hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
-                    style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                    if self._click_through:
-                        style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
-                    else:
-                        style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
-                    ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+                    _apply_win32_overlay_styles(int(self.win.winfo_id()), click_through=self._click_through)
+                    self._win32_styled = True
                 except Exception:
                     pass
 
@@ -1013,11 +1108,45 @@ class CaptionWindow:
         _apply()
 
     def _keep_topmost(self):
+        if self._closed:
+            return
         try:
             self.win.wm_attributes("-topmost", True)
-            self.win.lift()
+            if os.name == "nt":
+                hwnd_val = int(self.win.winfo_id())
+                if not self._win32_styled:
+                    self._win32_styled = _apply_win32_overlay_styles(
+                        hwnd_val, click_through=self._click_through, detach_owner=True
+                    )
+                else:
+                    _assert_win32_topmost(hwnd_val)
+                # 若字幕历史抽屉已打开，同步保持其在全屏播放器与字幕栏之上（且不抢搜索框焦点）
+                if self._history_win is not None:
+                    try:
+                        if self._history_win.winfo_exists():
+                            _assert_win32_topmost(int(self._history_win.winfo_id()))
+                    except Exception:
+                        pass
+            else:
+                self.win.lift()
         except Exception:
             pass
+
+    def _schedule_topmost_heartbeat(self):
+        if self._closed:
+            return
+        try:
+            self._topmost_after = self.win.after(TOPMOST_HEARTBEAT_MS, self._topmost_tick)
+        except Exception:
+            self._topmost_after = None
+
+    def _topmost_tick(self):
+        self._topmost_after = None
+        if self._closed:
+            return
+        if not self._dragging:
+            self._keep_topmost()
+        self._schedule_topmost_heartbeat()
 
     def close(self):
         if self._closed:
@@ -1030,12 +1159,21 @@ class CaptionWindow:
                 cb()
             except Exception:
                 pass
-        try:
-            self.win.after(0, self._destroy_now)
-        except Exception:
+        if self._is_main_thread():
             self._destroy_now()
+        else:
+            try:
+                self.win.after(0, self._destroy_now)
+            except Exception:
+                self._destroy_now()
 
     def _destroy_now(self):
+        if self._topmost_after is not None:
+            try:
+                self.win.after_cancel(self._topmost_after)
+            except Exception:
+                pass
+            self._topmost_after = None
         if self._status_flash_after is not None:
             try:
                 self.win.after_cancel(self._status_flash_after)

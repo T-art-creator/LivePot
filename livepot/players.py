@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""播放后端：虎牙管道、streamlink、yt-dlp 直链/合成、点播缓存与抖音流代理。"""
+"""播放后端：虎牙管道、streamlink、yt-dlp 直链/合成、点播极速缓存/DASH 秒开与抖音流代理。"""
+import concurrent.futures
+import os
 import re
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from . import config, netproxy, positions, quality, router
@@ -15,9 +18,24 @@ _LAST_MEDIA_LOCK = threading.Lock()
 _LAST_MEDIA_INFO = {}
 _media_ready = threading.Event()
 
+# 点播缓存防并发冲突锁与同流跨档硬链复用表（消灭重复点播导致 WinError 32 .part 冲突）
+_DL_LOCKS_GUARD = threading.Lock()
+_DL_LOCKS = {}          # str(dest).lower() -> threading.Lock
+_FORMAT_FILE_MAP = {}   # (norm_url, fmt_sig) -> Path
+
+
+def _dest_lock(dest):
+    key = str(dest).lower()
+    with _DL_LOCKS_GUARD:
+        lk = _DL_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _DL_LOCKS[key] = lk
+        return lk
+
 
 def _set_last_media(stream_url, proxy, platform, quality, route, is_vod_flag,
-                    source_url="", headers=None):
+                    source_url="", headers=None, start_sec=0.0):
     with _LAST_MEDIA_LOCK:
         _LAST_MEDIA_INFO.clear()
         _LAST_MEDIA_INFO.update({
@@ -29,6 +47,7 @@ def _set_last_media(stream_url, proxy, platform, quality, route, is_vod_flag,
             "is_vod": bool(is_vod_flag),
             "source_url": source_url,
             "headers": dict(headers) if headers else {},
+            "start_sec": max(0.0, float(start_sec or 0.0)),
             "ts": time.time(),
         })
     _media_ready.set()
@@ -111,7 +130,7 @@ def _play_huya(url, quality_name, proxy, on_done=None):
         transport = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL,
                                      creationflags=config.NO_WINDOW)
-        player = subprocess.Popen([config.POTPLAYER, "-"], stdin=transport.stdout,
+        player = subprocess.Popen([config.POTPLAYER, "/new", "-"], stdin=transport.stdout,
                                   cwd=str(Path(config.POTPLAYER).parent),
                                   creationflags=config.NO_WINDOW)
         transport.stdout.close()
@@ -133,8 +152,11 @@ def _play_huya(url, quality_name, proxy, on_done=None):
 
 
 def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None):
+    # 传入 --player-args "/new {playerinput}"：防止 PotPlayer 单实例模式(AllowMultiple=0)
+    # 把标准输入占位符 "-" 转发给已有实例导致弹窗「无法找到该文件 [-]」
     cmd = [sys.executable, "-m", "streamlink", url, quality_name,
            "--player", config.POTPLAYER,
+           "--player-args", "/new {playerinput}",
            "--stream-segment-threads", "4", "--ringbuffer-size", "32M",
            "--retry-open", "3", "--retry-streams", "2"]
     cmd += quality._streamlink_common(proxy, url)
@@ -189,88 +211,356 @@ def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None):
     return "streamlink-player"
 
 
+def _http_range_download(url, out_path, headers, proxy=None, workers=8,
+                         progress_cb=None, timeout=25.0):
+    """多线程 HTTP Range 分片下载单个媒体轨（不变量 5：国内走 _NO_PROXY_OPENER）。"""
+    opener = netproxy._opener_for_proxy(proxy)
+    base_hdrs = dict(headers or {})
+    base_hdrs.setdefault("User-Agent", config.UA)
+    base_hdrs.setdefault("Accept", "*/*")
+
+    # 探测文件总大小与 Range 支持
+    probe_h = dict(base_hdrs)
+    probe_h["Range"] = "bytes=0-0"
+    req = urllib.request.Request(url, headers=probe_h)
+    with opener.open(req, timeout=timeout) as resp:
+        cr = resp.headers.get("Content-Range") or ""
+        m = re.search(r"/(\d+)$", cr)
+        if not m:
+            cl = resp.headers.get("Content-Length")
+            total = int(cl) if (cl and cl.isdigit()) else 0
+            supports_range = False
+        else:
+            total = int(m.group(1))
+            supports_range = True
+        resp.read(1)
+
+    if total <= 0 or not supports_range or total < 4 * 1024 * 1024:
+        # 小文件或不支持 Range 时单连接直下
+        req_all = urllib.request.Request(url, headers=base_hdrs)
+        got = 0
+        with opener.open(req_all, timeout=timeout) as resp, open(out_path, "wb") as fp:
+            while True:
+                buf = resp.read(131072)
+                if not buf:
+                    break
+                fp.write(buf)
+                got += len(buf)
+                if progress_cb and total > 0:
+                    progress_cb(got, total)
+        return got
+
+    # 预分配目标文件并按 2MB 分片并发下载，兼顾速度与进度平滑
+    chunk_sz = max(2 * 1024 * 1024, min(8 * 1024 * 1024, total // (workers * 3) or 2 * 1024 * 1024))
+    ranges = []
+    pos = 0
+    while pos < total:
+        end = min(total - 1, pos + chunk_sz - 1)
+        ranges.append((pos, end))
+        pos = end + 1
+
+    with open(out_path, "wb") as fp:
+        fp.truncate(total)
+
+    done_bytes = [0]
+    done_lock = threading.Lock()
+
+    def _fetch_chunk(start, end):
+        last_exc = None
+        for attempt in range(3):
+            try:
+                h = dict(base_hdrs)
+                h["Range"] = f"bytes={start}-{end}"
+                req_c = urllib.request.Request(url, headers=h)
+                with opener.open(req_c, timeout=timeout) as r:
+                    data = r.read()
+                if len(data) != (end - start + 1):
+                    raise IOError(f"分片长度不匹配：{len(data)} != {end - start + 1}")
+                with open(out_path, "r+b") as fp:
+                    fp.seek(start)
+                    fp.write(data)
+                with done_lock:
+                    done_bytes[0] += len(data)
+                    cur = done_bytes[0]
+                if progress_cb:
+                    progress_cb(cur, total)
+                return len(data)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+        raise last_exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as ex:
+        futs = [ex.submit(_fetch_chunk, s, e) for s, e in ranges]
+        for f in futs:
+            f.result()
+    return total
+
+
+def _fast_download_dash(url, quality_name, proxy, dest, height):
+    """利用已解析/极速获取的 DASH 音视频轨进行 8 线程并发下载 + ffmpeg 无损封装（提速 3~5 倍）。
+
+    成功返回 (dest, total_duration)；不适用或失败返回 (None, None) 由 yt-dlp 兜底。
+    """
+    if not config.FFMPEG:
+        return None, None
+    info = quality.get_cached_ytdlp_info(url, proxy)
+    if info is None and not proxy and router.detect_platform(url) == "bilibili" and "/video/BV" in url:
+        try:
+            info = quality._ytdlp_info(url, proxy)
+        except Exception:
+            info = None
+    if not info:
+        return None, None
+    v_fmt, a_fmt = quality.select_dash_pair(info, height=height)
+    if not v_fmt or not a_fmt:
+        return None, None
+    # 仅对常规 HTTPS 单文件 DASH 流启用多线程 Range 下载（HLS/m3u8 交由 yt-dlp -N 8）
+    if any(k in (v_fmt.get("url") or "").lower() for k in (".m3u8", ".mpd")):
+        return None, None
+
+    norm_u = router.normalize_url(url)
+    fmt_sig = f"{v_fmt.get('format_id')}+{a_fmt.get('format_id')}"
+    # 若相同视频+相同底层 format_id 已在本地其他档位名下缓存（如 best 与 1080p 实际相同），直接硬链秒复用
+    with _DL_LOCKS_GUARD:
+        existing = _FORMAT_FILE_MAP.get((norm_u, fmt_sig))
+    if existing and existing.exists() and existing.stat().st_size >= 1024 and existing != dest:
+        try:
+            if not dest.exists():
+                os.link(existing, dest)
+            config.log(f"复用同画质已缓存文件：{existing.name} → {dest.name}（零重复下载）")
+            return dest, info.get("duration")
+        except OSError:
+            pass
+
+    tag = f"{os.getpid()}_{threading.get_ident()}"
+    v_tmp = dest.with_name(f"{dest.stem}.{tag}.v.tmp")
+    a_tmp = dest.with_name(f"{dest.stem}.{tag}.a.tmp")
+    m_tmp = dest.with_name(f"{dest.stem}.{tag}.mux.mp4")
+    origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(url))
+    v_hdrs = dict(v_fmt.get("http_headers") or {"User-Agent": config.UA, "Referer": origin})
+    a_hdrs = dict(a_fmt.get("http_headers") or {"User-Agent": config.UA, "Referer": origin})
+    t0 = time.monotonic()
+    last_pct = [-15.0]
+    v_note = f"{v_fmt.get('height') or '?'}p {v_fmt.get('vcodec') or ''}"
+    config.log(f"极速多线程缓存：{dest.name}（8 线程并发，选流 {v_note}）")
+
+    def _on_v_prog(cur, tot):
+        pct = (cur / tot) * 90.0 if tot > 0 else 0.0
+        if pct - last_pct[0] >= 15.0:
+            last_pct[0] = pct
+            config.log(f"极速下载中 {pct:.0f}%")
+
+    try:
+        # 音轨较小与视频轨并行下载，省去串行等待
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pair_ex:
+            fv = pair_ex.submit(_http_range_download, v_fmt["url"], v_tmp, v_hdrs, proxy, 8, _on_v_prog)
+            fa = pair_ex.submit(_http_range_download, a_fmt["url"], a_tmp, a_hdrs, proxy, 4, None)
+            fv.result()
+            fa.result()
+
+        # 严格遵守不变量 1：只换封装不转码（-c copy）
+        mux_cmd = [
+            config.FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", str(v_tmp), "-i", str(a_tmp),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c", "copy", "-movflags", "+faststart",
+            str(m_tmp),
+        ]
+        pr = subprocess.run(mux_cmd, capture_output=True, text=True, timeout=180,
+                            creationflags=config.NO_WINDOW)
+        if pr.returncode != 0 or not m_tmp.exists() or m_tmp.stat().st_size < 1024:
+            raise RuntimeError((pr.stderr or "").strip()[-300:] or f"ffmpeg remux rc={pr.returncode}")
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        m_tmp.replace(dest)
+        with _DL_LOCKS_GUARD:
+            _FORMAT_FILE_MAP[(norm_u, fmt_sig)] = dest
+        dt = max(0.01, time.monotonic() - t0)
+        size_mb = dest.stat().st_size / 1048576
+        total = info.get("duration")
+        config.log(
+            f"极速缓存完成：{dest.name}（{size_mb:.1f} MB，耗时 {dt:.1f}s，均速 {size_mb / dt:.1f} MB/s"
+            + (f"，时长约 {positions._fmt_ms(total * 1000)}" if total else "") + "）"
+        )
+        return dest, total
+    except Exception as exc:
+        config.log(f"多线程直下回退 yt-dlp：{exc}")
+        return None, None
+    finally:
+        for tmp_f in (v_tmp, a_tmp, m_tmp):
+            try:
+                if tmp_f.exists():
+                    tmp_f.unlink()
+            except OSError:
+                pass
+
+
 def _download_vod(url, quality_name, proxy=None, dest=None, stall_timeout=45.0):
-    """用 yt-dlp 合并下载到本地缓存文件，返回 Path（内置 45 秒无输出看门狗）。"""
+    """合并下载到本地缓存文件，返回 Path（秒级命中缓存 + 并发防重锁 + 8 线程极速下载 + 45 秒看门狗）。"""
     dest = dest or positions._cache_file(url, quality_name or "best")
+    dest.parent.mkdir(parents=True, exist_ok=True)
     height = None
     m = re.match(r"(\d+)[pP]", quality_name or "")
     if m:
         height = int(m.group(1))
-    total = None
-    try:
-        info = quality._ytdlp_info(url, proxy)
-        total = info.get("duration")
-    except Exception:
-        pass
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-u", "-m", "yt_dlp", "--no-warnings", "--newline",
-           "-S", "tbr", "-f", _ytdlp_format(height),
-           "-o", str(dest), url]
-    cmd += quality._ytdlp_cookie_args()
-    if proxy:
-        cmd += ["--proxy", proxy]
-    config.log(f"缓存到本地：{dest.name}（下载完成后进度条可自由拖动）")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, encoding="utf-8", errors="replace",
-                            creationflags=config.NO_WINDOW)
-    last_out = [time.monotonic()]
-    stalled = [False]
-    done_ev = threading.Event()
 
-    def _watchdog():
-        lim = max(5.0, float(stall_timeout))
-        while not done_ev.wait(timeout=1.0):
-            if proc.poll() is not None:
-                return
-            if time.monotonic() - last_out[0] >= lim:
-                stalled[0] = True
-                config.log(f"点播下载超过 {int(lim)} 秒无进度输出，看门狗已自动中止。")
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
+    with _dest_lock(dest):
+        # 1) 本地已完整缓存：零网络开销秒开（消灭原先重复跑 yt-dlp -J + yt-dlp 浪费 9 秒）
+        has_part = any(dest.parent.glob(f"{dest.stem}*.part"))
+        if dest.exists() and dest.stat().st_size >= 1024 and not has_part:
+            size_mb = dest.stat().st_size / 1048576
+            config.log(f"命中本地缓存：{dest.name}（{size_mb:.1f} MB，零等待秒开）")
+            return dest
+
+        # 2) 优先走 8 线程并发 HTTP Range 下载 + ffmpeg -c copy 封装（提速 3~5 倍）
+        fast_dest, _fast_dur = _fast_download_dash(url, quality_name, proxy, dest, height)
+        if fast_dest is not None:
+            return fast_dest
+
+        # 3) 兜底走 yt-dlp（附带 -N 8 并发分片，不再额外跑阻塞的 yt-dlp -J）
+        cached_info = quality.get_cached_ytdlp_info(url, proxy)
+        total = cached_info.get("duration") if isinstance(cached_info, dict) else None
+        cmd = [sys.executable, "-u", "-m", "yt_dlp", "--no-warnings", "--newline",
+               "-N", "8", "-S", "tbr", "-f", _ytdlp_format(height),
+               "-o", str(dest), url]
+        cmd += quality._ytdlp_cookie_args()
+        if proxy:
+            cmd += ["--proxy", proxy]
+        config.log(f"缓存到本地：{dest.name}（下载完成后进度条可自由拖动）")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=config.NO_WINDOW)
+        last_out = [time.monotonic()]
+        stalled = [False]
+        done_ev = threading.Event()
+
+        def _watchdog():
+            lim = max(5.0, float(stall_timeout))
+            while not done_ev.wait(timeout=1.0):
+                if proc.poll() is not None:
+                    return
+                if time.monotonic() - last_out[0] >= lim:
+                    stalled[0] = True
+                    config.log(f"点播下载超过 {int(lim)} 秒无进度输出，看门狗已自动中止。")
                     try:
-                        proc.kill()
+                        proc.terminate()
+                        proc.wait(timeout=3)
                     except Exception:
-                        pass
-                return
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    return
 
-    threading.Thread(target=_watchdog, name="LivePot-VOD-Watchdog", daemon=True).start()
-    last = -10.0
-    tail = []
-    try:
-        for line in proc.stdout:
-            last_out[0] = time.monotonic()
-            line = line.rstrip()
-            if line.startswith("PICKED:"):
-                config.log(f"实际选流：{line[7:].strip()}")
-                continue
-            if line.startswith("[download]"):
-                m = re.search(r"(\d+(?:\.\d+)?)%", line)
-                if m:
-                    pct = float(m.group(1))
-                    if pct - last >= 10:
-                        last = pct
-                        config.log(f"下载中 {pct:.0f}%")
-                continue
-            if line:
-                tail.append(line)
-                del tail[:-40]
-        rc = proc.wait()
-    finally:
-        done_ev.set()
-    if stalled[0]:
-        raise TimeoutError(f"点播下载超过 {int(stall_timeout)} 秒无输出，已中止（可重试或改用边下边播）。")
-    if rc != 0 or not dest.exists() or dest.stat().st_size < 1024:
-        err = "\n".join(tail)[-600:]
-        hint = quality._cookie_error_hint(err)
-        if hint:
-            config.log(hint)
-        raise RuntimeError(f"下载失败（code={rc}）：{err}")
-    size_mb = dest.stat().st_size / 1048576
-    config.log(f"缓存完成：{dest.name}（{size_mb:.1f} MB"
-               + (f"，时长约 {positions._fmt_ms(total * 1000)}" if total else "") + "）")
-    return dest
+        threading.Thread(target=_watchdog, name="LivePot-VOD-Watchdog", daemon=True).start()
+        last = -10.0
+        tail = []
+        try:
+            for line in proc.stdout:
+                last_out[0] = time.monotonic()
+                line = line.rstrip()
+                if line.startswith("PICKED:"):
+                    config.log(f"实际选流：{line[7:].strip()}")
+                    continue
+                if line.startswith("[download]"):
+                    m_pct = re.search(r"(\d+(?:\.\d+)?)%", line)
+                    if m_pct:
+                        pct = float(m_pct.group(1))
+                        if pct - last >= 10:
+                            last = pct
+                            config.log(f"下载中 {pct:.0f}%")
+                    continue
+                if line:
+                    tail.append(line)
+                    del tail[:-40]
+            rc = proc.wait()
+        finally:
+            done_ev.set()
+        if stalled[0]:
+            raise TimeoutError(f"点播下载超过 {int(stall_timeout)} 秒无输出，已中止（可重试或改用极速秒开/边下边播）。")
+        if rc != 0 or not dest.exists() or dest.stat().st_size < 1024:
+            err = "\n".join(tail)[-600:]
+            hint = quality._cookie_error_hint(err)
+            if hint:
+                config.log(hint)
+            raise RuntimeError(f"下载失败（code={rc}）：{err}")
+        size_mb = dest.stat().st_size / 1048576
+        config.log(f"缓存完成：{dest.name}（{size_mb:.1f} MB"
+                   + (f"，时长约 {positions._fmt_ms(total * 1000)}" if total else "") + "）")
+        return dest
+
+
+def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None):
+    """点播极速秒开模式：本地 MPEG-DASH .mpd / HTTP Range 代理 → PotPlayer（~1.5s 秒开且可自由拖动进度条）。"""
+
+    def _run():
+        try:
+            height = None
+            m = re.match(r"(\d+)[pP]", quality_name or "")
+            if m:
+                height = int(m.group(1))
+            t0 = time.monotonic()
+            info = quality._ytdlp_info(url, proxy)
+            v_fmt, a_fmt = quality.select_dash_pair(info, height=height)
+            if not v_fmt:
+                raise RuntimeError("未找到可直连代理的视频轨")
+            origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(url))
+            ref = (v_fmt.get("http_headers") or {}).get("Referer") or origin
+            if a_fmt is not None:
+                play_target, audio_url = netproxy.register_dash_mpd(
+                    v_fmt,
+                    a_fmt,
+                    duration_sec=info.get("duration") or 0.0,
+                    referer=ref,
+                    proxy=proxy,
+                )
+                route_tag = "vod-dash-stream"
+            else:
+                play_target = netproxy._proxied(v_fmt["url"], referer=ref, proxy=proxy)
+                audio_url = play_target
+                route_tag = "vod-http-stream"
+        except Exception as exc:
+            config.log(f"极速秒开解析失败（{exc}），自动回退管道播放。")
+            try:
+                _play_ytdlp(url, proxy, on_done, quality_name)
+            except Exception as exc2:
+                config.log(f"管道播放也失败：{exc2}")
+                if on_error:
+                    on_error(f"极速秒开与管道播放均失败：\n秒开：{exc}\n管道：{exc2}")
+                if on_done:
+                    on_done()
+                config._play_done.set()
+            return
+
+        _set_last_media(
+            stream_url=audio_url,
+            proxy=None,
+            platform=router.detect_platform(url),
+            quality=quality_name or "best",
+            route=route_tag,
+            is_vod_flag=True,
+            source_url=url,
+            headers={},
+            start_sec=0.0,
+        )
+        v_desc = f"{v_fmt.get('height') or '?'}P {v_fmt.get('vcodec') or ''}".strip()
+        config.log(f"极速秒开就绪（{time.monotonic() - t0:.2f}s，{v_desc}），交给 PotPlayer 播放（进度条可拖动）")
+        player = subprocess.Popen([config.POTPLAYER, "/new", play_target],
+                                  cwd=str(Path(config.POTPLAYER).parent),
+                                  creationflags=config.NO_WINDOW)
+        player.wait()
+        config.log("播放结束。")
+        if on_done:
+            on_done()
+        config._play_done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return "vod-dash-stream"
 
 
 def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None):
@@ -331,9 +621,10 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
             route="vod-cache-file",
             is_vod_flag=True,
             source_url=url,
+            start_sec=(saved / 1000.0) if saved > 5000 else 0.0,
         )
         config.log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
-        player = subprocess.Popen([config.POTPLAYER, str(dest)],
+        player = subprocess.Popen([config.POTPLAYER, "/new", str(dest)],
                                   cwd=str(Path(config.POTPLAYER).parent),
                                   creationflags=config.NO_WINDOW)
         player.wait()
@@ -450,7 +741,7 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
         )
         config.log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
         started = time.time()
-        player = subprocess.Popen([config.POTPLAYER, local],
+        player = subprocess.Popen([config.POTPLAYER, "/new", local],
                                   cwd=str(Path(config.POTPLAYER).parent),
                                   creationflags=config.NO_WINDOW)
         player.wait()
@@ -522,7 +813,7 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
                                          stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL,
                                          creationflags=config.NO_WINDOW)
-            player = subprocess.Popen([config.POTPLAYER, "-"], stdin=transport.stdout,
+            player = subprocess.Popen([config.POTPLAYER, "/new", "-"], stdin=transport.stdout,
                                       cwd=str(Path(config.POTPLAYER).parent),
                                       creationflags=config.NO_WINDOW)
             transport.stdout.close()
@@ -547,13 +838,13 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
         stream_url=direct,
         proxy=proxy,
         platform=router.detect_platform(url),
-        quality_name=quality_name or "best",
+        quality=quality_name or "best",
         route="ytdlp-direct",
         is_vod_flag=router.is_vod(url),
         source_url=url,
     )
     config.log("取到直链，交给 PotPlayer 播放。")
-    player = subprocess.Popen([config.POTPLAYER, direct], cwd=str(Path(config.POTPLAYER).parent),
+    player = subprocess.Popen([config.POTPLAYER, "/new", direct], cwd=str(Path(config.POTPLAYER).parent),
                               creationflags=config.NO_WINDOW)
 
     def _watch():
@@ -603,6 +894,8 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
         mode = str(config._load_config().get("vod_mode") or "cache").lower()
         if mode == "cache":
             return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error))
+        if mode == "stream":
+            return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error))
         try:
             return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
         except Exception as exc:
