@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import asr, config, env, players, positions, quality, router
+from . import asr, config, env, players, positions, quality, router, theme
 
 
 def first_run_setup():
@@ -193,10 +193,11 @@ def run_gui(force_new=False):
     import tkinter as tk
     from tkinter import ttk, messagebox
 
+    dpi_mode = theme.enable_high_dpi()
     root = tk.Tk()
     root.title(f"{config.APP_TITLE}  v{config.VERSION}")
-    root.geometry("820x740")
-    root.minsize(740, 660)
+    root.geometry("860x760")
+    root.minsize(760, 660)
 
     # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
     if not force_new:
@@ -224,12 +225,9 @@ def run_gui(force_new=False):
     first_run_setup()
 
     style = ttk.Style(root)
-    try:
-        style.theme_use("vista")
-    except Exception:
-        pass
-    for kind in ("TLabel", "TRadiobutton", "TButton", "TEntry", "TCheckbutton"):
-        style.configure(kind, font=("Microsoft YaHei UI", 10))
+    cur_theme = {"name": str(config._ui_cfg().get("theme") or "light").lower()}
+    if cur_theme["name"] not in theme.THEMES:
+        cur_theme["name"] = "light"
 
     # 状态提示
     status_var = tk.StringVar(value=f"v{config.VERSION} · PID={os.getpid()}　PotPlayer：{'已找到' if config.POTPLAYER else '未找到'}"
@@ -247,7 +245,15 @@ def run_gui(force_new=False):
     proxy_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(top, text="走代理（海外）", variable=proxy_var).pack(side="left", padx=(0, 6))
     fetch_btn = ttk.Button(top, text="获取画质")
-    fetch_btn.pack(side="left")
+    fetch_btn.pack(side="left", padx=(0, 4))
+    queue_btn = ttk.Button(top, text="队列连播…")
+    queue_btn.pack(side="left", padx=(0, 4))
+    theme_btn = ttk.Button(
+        top,
+        text=("☀️ 浅色" if cur_theme["name"] == "dark" else "🌙 深色"),
+        width=7,
+    )
+    theme_btn.pack(side="left")
 
     # --- 登录 Cookie / 本机配置 ---
     opt = ttk.Frame(root, padding=(12, 0, 12, 6))
@@ -405,7 +411,9 @@ def run_gui(force_new=False):
     clean_cache_btn = ttk.Button(log_bar, text="清理缓存")
     clean_cache_btn.pack(side="left", padx=(0, 4))
     doctor_btn = ttk.Button(log_bar, text="全项体检")
-    doctor_btn.pack(side="left")
+    doctor_btn.pack(side="left", padx=(0, 4))
+    stats_btn = ttk.Button(log_bar, text="观看统计")
+    stats_btn.pack(side="left")
     _ucfg_init = config._ui_cfg()
     tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
     hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
@@ -430,6 +438,72 @@ def run_gui(force_new=False):
     last_clip_seen = {"url": ""}
     tray_holder = {"ctrl": None}
     caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
+    def _apply_current_theme():
+        theme.apply_theme(root, cur_theme["name"], style=style)
+        theme_btn.config(text=("☀️ 浅色" if cur_theme["name"] == "dark" else "🌙 深色"))
+
+    def _toggle_theme():
+        cur_theme["name"] = "light" if cur_theme["name"] == "dark" else "dark"
+        _apply_current_theme()
+        ucfg = config._ui_cfg()
+        ucfg["theme"] = cur_theme["name"]
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        config.log(f"界面主题已切换为：{'深色模式' if cur_theme['name'] == 'dark' else '浅色模式'}（DPI={dpi_mode}）。")
+
+    def _show_watch_stats():
+        st = positions.compute_watch_stats()
+        config.log("观看统计：" + st["report"].replace("\n", " | "))
+        messagebox.showinfo("观看与存储统计", st["report"], parent=root)
+
+    custom_queue_state = {"urls": [], "idx": -1, "active": False}
+
+    def _open_queue_dialog():
+        dlg = tk.Toplevel(root)
+        dlg.title("跨平台自定义队列连播")
+        dlg.geometry("540x360")
+        dlg.transient(root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="每行粘贴一个视频/直播链接（支持 B站 / YouTube / 抖音 混排及手机分享口令）：").pack(anchor="w", pady=(0, 6))
+        q_txt = tk.Text(frm, height=12, font=("Consolas", 9))
+        q_txt.pack(fill="both", expand=True, pady=(0, 8))
+        if custom_queue_state["urls"]:
+            q_txt.insert("1.0", "\n".join(custom_queue_state["urls"]))
+
+        def _load_file():
+            from tkinter import filedialog
+            p = filedialog.askopenfilename(title="选择链接列表文件", filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")], parent=dlg)
+            if p:
+                urls = positions.load_queue_urls(p)
+                if urls:
+                    q_txt.delete("1.0", "end")
+                    q_txt.insert("1.0", "\n".join(urls))
+
+        def _start_queue():
+            urls = positions.load_queue_urls(q_txt.get("1.0", "end").splitlines())
+            if not urls:
+                messagebox.showwarning("提示", "未识别到有效链接。", parent=dlg)
+                return
+            custom_queue_state["urls"] = urls
+            custom_queue_state["idx"] = 0
+            custom_queue_state["active"] = True
+            dlg.destroy()
+            first = urls[0]
+            url_var.set(first)
+            config.log(f"开始跨平台队列连播（共 {len(urls)} 条）：[1/{len(urls)}] {first}")
+            _do_play(first, _selected_quality())
+
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="从 .txt 导入…", command=_load_file).pack(side="left")
+        ttk.Button(bar, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="▶ 开始顺序连播", command=_start_queue).pack(side="right")
+        theme.apply_theme(root, cur_theme["name"], style=style)
+
     danmaku_state = {"ctrl": None, "win": None}
     rec_state = {"rec": None, "stop": threading.Event()}
     live_monitor_state = {"mon": None}
@@ -1400,6 +1474,18 @@ def run_gui(force_new=False):
             _stop_recording(silent=False)
             if play_session["id"] != my_sid:
                 return
+            if custom_queue_state["active"] and custom_queue_state["urls"]:
+                nxt_i = custom_queue_state["idx"] + 1
+                if nxt_i < len(custom_queue_state["urls"]):
+                    custom_queue_state["idx"] = nxt_i
+                    nxt_u = custom_queue_state["urls"][nxt_i]
+                    url_var.set(nxt_u)
+                    config.log(f"队列自动连播 [{nxt_i + 1}/{len(custom_queue_state['urls'])}]：{nxt_u}")
+                    root.after(600, lambda u=nxt_u, q=qual: _do_play(u, q))
+                    return
+                custom_queue_state["active"] = False
+                config.log("自定义播放队列已全部播完。")
+                return
             if auto_next_var.get() and len(bili_parts_items) > 1:
                 cur_norm = router.normalize_url(url)
                 cur_idx = next(
@@ -1870,6 +1956,8 @@ def run_gui(force_new=False):
     # 绑定
     paste_btn.config(command=_paste_and_fetch)
     fetch_btn.config(command=_do_fetch)
+    queue_btn.config(command=_open_queue_dialog)
+    theme_btn.config(command=_toggle_theme)
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
     danmaku_chk.config(command=_save_danmaku_toggle)
@@ -1908,6 +1996,7 @@ def run_gui(force_new=False):
     open_rec_btn.config(command=_open_recordings_dir)
     clean_cache_btn.config(command=_do_clean_cache)
     doctor_btn.config(command=_do_doctor)
+    stats_btn.config(command=_show_watch_stats)
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())
@@ -1915,12 +2004,13 @@ def run_gui(force_new=False):
     root.bind("<Unmap>", _on_unmap)
     root.protocol("WM_DELETE_WINDOW", _on_main_close)
 
+    _apply_current_theme()
     if monitor_var.get():
         _start_live_monitor()
 
     _refresh_fav_list()
     _refresh_history_list()
-    config.log(f"LivePot v{config.VERSION} 启动（PID={os.getpid()}，{time.strftime('%Y-%m-%d %H:%M:%S')}）。"
+    config.log(f"LivePot v{config.VERSION} 启动（PID={os.getpid()}，DPI={dpi_mode}，主题={cur_theme['name']}，{time.strftime('%Y-%m-%d %H:%M:%S')}）。"
                f"PotPlayer={'OK' if config.POTPLAYER else '缺失'}，ffmpeg={'OK' if config.FFMPEG else '缺失'}，"
                f"托盘={'OK' if tray_holder.get('ctrl') else '关闭'}。")
     root.after(200, _poll_log)

@@ -70,7 +70,7 @@ RECORDINGS_DIR = BASE / "recordings"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -269,6 +269,7 @@ def _ui_cfg():
         "live_monitor_enabled": False,
         "live_monitor_interval": 120,
         "auto_remux_mp4": False,
+        "theme": "light",
     }
     base.update({k: v for k, v in raw.items() if v is not None})
     return base

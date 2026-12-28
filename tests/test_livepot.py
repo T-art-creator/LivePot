@@ -376,7 +376,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "1.3.0")
+        self.assertEqual(LP.VERSION, "1.4.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -538,6 +538,55 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         mon.stop()
         self.assertLess(time.monotonic() - t0, 1.0)
         self.assertFalse(mon.is_running)
+
+    def test_load_queue_urls_mixed_share_and_dedupe(self):
+        lines = [
+            "# comment",
+            "B站MV | https://www.bilibili.com/video/BV1GJ411x7h7 | 1080P",
+            "复制打开抖音 https://www.douyin.com/video/7716142592136566387",
+            "https://www.bilibili.com/video/BV1GJ411x7h7",  # dup
+            "https://www.huya.com/660000",
+        ]
+        urls = LP.load_queue_urls(lines)
+        self.assertEqual(urls, [
+            "https://www.bilibili.com/video/BV1GJ411x7h7",
+            "https://www.douyin.com/video/7716142592136566387",
+            "https://www.huya.com/660000",
+        ])
+
+    def test_compute_watch_stats_offline(self):
+        with tempfile.TemporaryDirectory() as td:
+            c_dir = pathlib.Path(td) / "cache"
+            r_dir = pathlib.Path(td) / "recordings"
+            c_dir.mkdir()
+            r_dir.mkdir()
+            (c_dir / "a.mp4").write_bytes(b"0" * 1048576)
+            (r_dir / "b.ts").write_bytes(b"1" * 2097152)
+            st = LP.compute_watch_stats(
+                history=[
+                    {"url": "https://www.huya.com/660000", "platform": "huya"},
+                    {"url": "https://www.bilibili.com/video/BV1GJ411x7h7", "platform": "bilibili"},
+                    {"url": "https://www.huya.com/998", "platform": "huya"},
+                ],
+                favorites=[{"name": "A", "url": "https://www.huya.com/660000"}],
+                cache_dir=c_dir,
+                recordings_dir=r_dir,
+            )
+            self.assertEqual(st["favorites_count"], 1)
+            self.assertEqual(st["history_count"], 3)
+            self.assertEqual(st["cache_files"], 1)
+            self.assertAlmostEqual(st["cache_mb"], 1.0, places=2)
+            self.assertAlmostEqual(st["rec_mb"], 2.0, places=2)
+            self.assertIn("虎牙 2次", st["report"])
+
+    def test_theme_palettes_and_dpi_api(self):
+        self.assertIn("dark", LP.THEMES)
+        self.assertIn("light", LP.THEMES)
+        for k in ("bg", "panel", "input_bg", "fg", "muted", "accent", "select_bg"):
+            self.assertIn(k, LP.THEMES["dark"])
+            self.assertIn(k, LP.THEMES["light"])
+        mode = LP.enable_high_dpi()
+        self.assertIn(mode, ("per-monitor-v2", "per-monitor", "system", "none"))
 
 
 if __name__ == "__main__":

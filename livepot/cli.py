@@ -64,6 +64,10 @@ def cli_main():
                         help="导出收藏列表到指定 JSON 或 TXT 文件后退出")
     parser.add_argument("--import-favs",
                         help="从 JSON 备份或 TXT 链接清单批量导入收藏（自动归一化与去重）")
+    parser.add_argument("--queue-file",
+                        help="从文本文件读取多个链接按顺序依次连播（支持跨平台点播/分享文案）")
+    parser.add_argument("--stats", action="store_true",
+                        help="输出收藏数、最近播放分布与缓存/录制存储占用统计后退出")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -100,6 +104,34 @@ def cli_main():
         print(f"导入收藏完成：新增 {r['added']} 条，跳过重复 {r['skipped']} 条，当前共 {r['total']} 条。", flush=True)
         if not args.url:
             return
+
+    if getattr(args, "stats", False):
+        st = positions.compute_watch_stats()
+        print(st["report"], flush=True)
+        if not args.url and not getattr(args, "queue_file", None):
+            return
+
+    if getattr(args, "queue_file", None):
+        q_urls = positions.load_queue_urls(args.queue_file)
+        if not q_urls:
+            print(f"队列文件中未解析到有效链接：{args.queue_file}", flush=True)
+            sys.exit(1)
+        config.log(f"开始跨平台队列连播（共 {len(q_urls)} 条）…")
+        try:
+            for idx_q, q_url in enumerate(q_urls, 1):
+                q_proxy = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(q_url)) else None
+                config.log(f"[队列 {idx_q}/{len(q_urls)}] 播放：{q_url}")
+                try:
+                    route = players.play(q_url, args.quality, q_proxy)
+                    config.log(f"[队列 {idx_q}/{len(q_urls)}] 已用路线：{route}")
+                except Exception as exc:
+                    config.log(f"[队列 {idx_q}/{len(q_urls)}] 跳过失败链接：{exc}")
+                    continue
+                while not config._play_done.is_set():
+                    time.sleep(0.5)
+        except KeyboardInterrupt:
+            config.log("用户中断队列连播，退出。")
+        return
 
     if getattr(args, "doctor", False):
         doc = env.run_doctor()

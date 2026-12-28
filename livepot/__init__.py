@@ -11,6 +11,7 @@ from . import (
     positions,
     quality,
     router,
+    theme,
 )
 from .asr import (
     export_srt_for_url,
@@ -134,12 +135,14 @@ from .positions import (
     _pot_positions,
     _pot_saved_ms,
     _sanitize,
+    compute_watch_stats,
     create_shortcut,
     desktop_dir,
     export_favorites,
     import_favorites,
     load_favorites,
     load_history,
+    load_queue_urls,
     quality_display_name,
     record_history,
     save_favorites,
@@ -170,10 +173,16 @@ from .router import (
     normalize_url,
     platform_name,
 )
+from .theme import (
+    THEMES,
+    apply_theme,
+    enable_high_dpi,
+    set_win11_dark_titlebar,
+)
 
 __all__ = [
     # submodules
-    "asr", "cli", "config", "env", "gui", "netproxy", "players", "positions", "quality", "router",
+    "asr", "cli", "config", "env", "gui", "netproxy", "players", "positions", "quality", "router", "theme",
     # config
     "BASE", "FAV_FILE", "HISTORY_FILE", "HISTORY_LIMIT", "LOG_FILE", "CFG_FILE", "CACHE_DIR", "RECORDINGS_DIR", "TOOLS_DIR",
     "APP_NAME", "APP_TITLE", "VERSION", "FFMPEG_NAMES", "POTPLAYER_CANDIDATES", "DEFAULT_PROXY",
@@ -200,7 +209,7 @@ __all__ = [
     "_StreamProxyHandler", "_stream_proxy_base", "_proxied",
     # positions
     "_cache_file", "_pot_ini_path", "_pot_positions", "_pot_saved_ms", "_fmt_ms",
-    "load_favorites", "save_favorites", "export_favorites", "import_favorites", "_HISTORY_LOCK",
+    "load_favorites", "save_favorites", "export_favorites", "import_favorites", "load_queue_urls", "compute_watch_stats", "_HISTORY_LOCK",
     "load_history", "save_history", "record_history", "update_history_position",
     "_sanitize", "quality_display_name", "desktop_dir", "create_shortcut",
     # players
@@ -215,4 +224,6 @@ __all__ = [
     # gui
     "_GUI_PID_FILE", "first_run_setup", "_pid_alive", "_find_other_gui_instances",
     "_terminate_pid", "_write_gui_pid", "_clear_gui_pid", "run_gui",
+    # theme
+    "THEMES", "enable_high_dpi", "set_win11_dark_titlebar", "apply_theme",
 ]

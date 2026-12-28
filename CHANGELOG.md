@@ -2,6 +2,20 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] — 2026-12-28
+
+### 新增
+- **Windows 高 DPI 感知与深色/浅色主题引擎（`livepot/theme.py`）**：
+  - 启动前自动开启 64 位安全的 `Per-Monitor DPI v2` 感知，在 2K/4K 屏下消除 Tkinter 模糊。
+  - 内置 `dark` / `light` 现代双主题配色（`ttk.Style("clam")` + 全量 `Listbox`/`Text`/`Combobox` 下拉列表递归换肤 + Windows 11 原生深色标题栏 `DwmSetWindowAttribute`，自动跳过透明置顶字幕/弹幕浮窗）。
+  - 主界面顶部新增「🌙 深色 / ☀️ 浅色」一键实时切换按钮，持久化至 `config.json` 的 `ui.theme`。
+- **跨平台自定义播放队列连播（`livepot/positions.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 新增 `load_queue_urls()`，支持混排 B站 / YouTube / 抖音 链接与手机分享口令，自动提链去重。
+  - GUI 新增「队列连播…」弹窗（支持粘贴或导入 `.txt` 顺序连播）；CLI 新增 `--queue-file FILE`。
+- **观看与存储统计仪表板**：
+  - 新增 `compute_watch_stats()` 汇总收藏数、最近播放平台分布以及 `cache\` / `recordings\` 磁盘占用；GUI 日志栏新增「观看统计」按钮，CLI 新增 `--stats`。
+- **自动化测试与 CI 升级**：离线单测扩充至 **38 项**，CI 编译列表纳入 `livepot/theme.py`。
+
 ## [1.3.0] — 2026-12-28
 
 ### 新增

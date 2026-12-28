@@ -221,6 +221,94 @@ def import_favorites(path, existing=None, merge=True, save=True):
     return {"added": added, "skipped": skipped, "total": len(base_list), "favorites": base_list}
 
 
+def load_queue_urls(path_or_lines):
+    """解析自定义播放队列（文件路径或文本行列表），自动从分享文案提取并归一化全部链接。"""
+    if isinstance(path_or_lines, (str, Path)):
+        p = Path(path_or_lines).expanduser()
+        if p.is_file():
+            raw_lines = p.read_text(encoding="utf-8-sig").splitlines()
+        else:
+            raw_lines = str(path_or_lines).splitlines()
+    else:
+        raw_lines = list(path_or_lines or [])
+
+    urls = []
+    seen = set()
+    for raw in raw_lines:
+        line = str(raw or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        cand = line
+        if "|" in line:
+            cols = [c.strip() for c in line.split("|")]
+            if len(cols) >= 2 and ("http" in cols[1].lower() or "." in cols[1]):
+                cand = cols[1]
+        if config.win_tray is not None:
+            ext = config.win_tray.extract_supported_url(cand)
+            if ext:
+                cand = ext
+        u = router.normalize_url(cand)
+        if not u or ("://" not in u and "." not in u):
+            continue
+        if u not in seen:
+            seen.add(u)
+            urls.append(u)
+    return urls
+
+
+def compute_watch_stats(history=None, favorites=None, cache_dir=None, recordings_dir=None):
+    """统计本机观看记录、各平台分布、收藏数及缓存/录制目录占用，返回结构化字典与可读报告。"""
+    hist = list(load_history() if history is None else history)
+    favs = list(load_favorites() if favorites is None else favorites)
+    c_dir = Path(cache_dir) if cache_dir is not None else config.CACHE_DIR
+    r_dir = Path(recordings_dir) if recordings_dir is not None else config.RECORDINGS_DIR
+
+    plat_counts = {}
+    for it in hist:
+        p = it.get("platform") or router.detect_platform(it.get("url", ""))
+        pname = router.platform_name(p)
+        plat_counts[pname] = plat_counts.get(pname, 0) + 1
+
+    def _dir_usage(d: Path):
+        cnt, total = 0, 0
+        if d.is_dir():
+            for f in d.iterdir():
+                if f.is_file():
+                    cnt += 1
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+        return cnt, round(total / 1048576.0, 2)
+
+    cache_files, cache_mb = _dir_usage(c_dir)
+    rec_files, rec_mb = _dir_usage(r_dir)
+
+    lines = [
+        f"# LivePot v{config.VERSION} 观看与存储统计",
+        "",
+        f"- 收藏总数：{len(favs)} 条",
+        f"- 最近播放记录：{len(hist)} 条（上限 {config.HISTORY_LIMIT}）",
+        f"- 缓存目录（cache\\）：{cache_files} 个文件，共 {cache_mb:.2f} MB",
+        f"- 录制目录（recordings\\）：{rec_files} 个文件，共 {rec_mb:.2f} MB",
+    ]
+    if plat_counts:
+        top_p = " / ".join(
+            f"{k} {v}次" for k, v in sorted(plat_counts.items(), key=lambda kv: -kv[1])
+        )
+        lines.append(f"- 平台分布：{top_p}")
+    return {
+        "favorites_count": len(favs),
+        "history_count": len(hist),
+        "platform_counts": plat_counts,
+        "cache_files": cache_files,
+        "cache_mb": cache_mb,
+        "rec_files": rec_files,
+        "rec_mb": rec_mb,
+        "report": "\n".join(lines),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 播放历史（最近 30 条，按 url+quality 去重，支持回填点播续播位置）
 # ---------------------------------------------------------------------------
