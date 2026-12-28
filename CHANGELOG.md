@@ -2,6 +2,21 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] — 2026-12-28
+
+### 新增
+- **弹幕关键词/正则屏蔽、防刷屏节流与浮窗记忆（`danmaku.py` + `livepot/config.py` + `livepot/gui.py`）**：
+  - 新增 `DanmakuFilter`：支持普通子串（不区分大小写）与 `/正则/` 屏蔽规则，支持滚动时间窗重复文案刷屏节流（默认 3 秒内同文案最多放行 2 条）并统计拦截数。
+  - `DanmakuOverlay` 升级：顶部控制条新增 `[过滤:开/关]` 快捷切换，拖动、改字号、改透明度与切换过滤时自动持久化写入 `config.json` 的 `danmaku` 块（`win_x`/`win_y`/`win_w`/`win_h`/`font_size`/`opacity`/`filter_enabled`），下次打开自动恢复并夹紧至屏幕边界。
+  - GUI 新增「弹幕设置…」弹窗（支持逐行编辑屏蔽词、节流窗口、字号/透明度与一键「重置浮窗位置」）。
+- **多语言实时翻译扩展（英 / 日 / 韩 / 自动 → 中文，`asr_engine.py`）**：
+  - 新增 `SOURCE_LANGS` 与 `resolve_asr_model_and_lang()`：源语言为 `en` 时保持 `small.en` 与零性能损耗；切至 `ja`/`ko`/`auto` 时自动切换 Whisper 多语孪生模型（如 `small.en → small`），Ollama/HTTP 系统提示词按源语言动态切换；当离线回落至 `argos(en→zh)` 时自动启用 Whisper `task="translate"` 两段离线中继（日/韩语音 → 英文 → 离线中文）。
+  - GUI「翻译设置…」新增「源语言」下拉与多语模型选项；CLI 新增 `--source-lang {en,ja,ko,auto}`（同时适用于 `--translate` 与 `--srt-out`）。
+- **收藏批量导入与导出（`livepot/positions.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 新增 `export_favorites()` 与 `import_favorites()`：支持 JSON 完整备份与 TXT 链接清单（含手机 App 分享口令自动提链、URL 归一化与按 URL 自动去重合并）。
+  - GUI 收藏区新增「导入收藏」「导出收藏」按钮；CLI 新增 `--export-favs FILE` 与 `--import-favs FILE`。
+- **自动化测试扩充（`tests/test_livepot.py`）**：由 28 项扩充至 **33 项**零网络离线单元测试。
+
 ## [1.1.0] — 2026-12-28
 
 ### 新增

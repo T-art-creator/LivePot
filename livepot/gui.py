@@ -309,6 +309,8 @@ def run_gui(force_new=False):
     danmaku_var = tk.BooleanVar(value=bool(config._ui_cfg().get("danmaku_enabled", False)))
     danmaku_chk = ttk.Checkbutton(play_frame, text="直播弹幕", variable=danmaku_var)
     danmaku_chk.pack(side="left", padx=(0, 4), pady=(0, 8))
+    danmaku_cfg_btn = ttk.Button(play_frame, text="弹幕设置…")
+    danmaku_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
     translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
@@ -357,6 +359,10 @@ def run_gui(force_new=False):
     del_fav_btn.pack(side="left", padx=(0, 6))
     shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
     shortcut_btn.pack(side="left")
+    export_fav_btn = ttk.Button(fav_btns, text="导出收藏")
+    export_fav_btn.pack(side="right", padx=(6, 0))
+    import_fav_btn = ttk.Button(fav_btns, text="导入收藏")
+    import_fav_btn.pack(side="right")
 
     # Tab 2：播放历史
     hist_frame = ttk.Frame(nb, padding=8)
@@ -453,6 +459,14 @@ def run_gui(force_new=False):
         else:
             config.log("已开启直播弹幕浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播，右侧半透明停靠，支持点击穿透）。")
 
+    def _save_dm_win_state(st):
+        try:
+            cur = config._danmaku_cfg()
+            cur.update(st)
+            config._save_danmaku_cfg(cur)
+        except Exception:
+            pass
+
     def _start_danmaku_for_gui(url):
         _stop_danmaku(silent=True)
         if config.danmaku_mod is None:
@@ -462,9 +476,24 @@ def run_gui(force_new=False):
         if router.is_vod(norm_u):
             config.log("当前为点播视频，自动跳过直播弹幕浮窗。")
             return
+        dcfg = config._danmaku_cfg()
+        dm_flt = config.danmaku_mod.DanmakuFilter(
+            blocked_keywords=dcfg.get("blocked_keywords", []),
+            dedupe_window_sec=dcfg.get("dedupe_window_sec", 3.0),
+            max_same_text=dcfg.get("max_same_text", 2),
+            enabled=bool(dcfg.get("filter_enabled", True)),
+        )
         win = config.danmaku_mod.DanmakuOverlay(
             parent=root,
+            font_size=dcfg.get("font_size", 13),
+            opacity=dcfg.get("opacity", 0.78),
+            width=dcfg.get("win_w", 360),
+            height=dcfg.get("win_h", 440),
+            x=dcfg.get("win_x"),
+            y=dcfg.get("win_y"),
             on_close=lambda: _stop_danmaku(silent=False),
+            on_state_change=_save_dm_win_state,
+            dm_filter=dm_flt,
         )
         danmaku_state["win"] = win
         ctrl = config.danmaku_mod.start_danmaku(
@@ -474,6 +503,106 @@ def run_gui(force_new=False):
             log_fn=config.log,
         )
         danmaku_state["ctrl"] = ctrl
+
+    def _open_danmaku_settings():
+        dcfg = config._danmaku_cfg()
+        dlg = tk.Toplevel(root)
+        dlg.title("直播弹幕设置（过滤 · 记忆位置）")
+        dlg.geometry("460x430")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        flt_en_var = tk.BooleanVar(value=bool(dcfg.get("filter_enabled", True)))
+        ttk.Checkbutton(frm, text="启用关键词屏蔽与重复刷屏节流", variable=flt_en_var).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        ttk.Label(frm, text="刷屏节流窗口（秒，0=关闭）：").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        win_sec_var = tk.DoubleVar(value=float(dcfg.get("dedupe_window_sec", 3.0)))
+        ttk.Entry(frm, textvariable=win_sec_var).grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="同文案窗口内最多显示条数：").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 8))
+        max_same_var = tk.IntVar(value=int(dcfg.get("max_same_text", 2)))
+        ttk.Spinbox(frm, from_=1, to=20, textvariable=max_same_var).grid(row=2, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="弹幕字号（9~32 px）：").grid(row=3, column=0, sticky="w", pady=3, padx=(0, 8))
+        dm_font_var = tk.IntVar(value=int(dcfg.get("font_size", 13)))
+        ttk.Spinbox(frm, from_=9, to=32, textvariable=dm_font_var).grid(row=3, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="弹幕窗透明度（0.2~1.0）：").grid(row=4, column=0, sticky="w", pady=3, padx=(0, 8))
+        dm_op_var = tk.DoubleVar(value=float(dcfg.get("opacity", 0.78)))
+        ttk.Entry(frm, textvariable=dm_op_var).grid(row=4, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="屏蔽关键词（每行一条，支持 /正则/ 语法）：").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        kw_text = tk.Text(frm, height=7, font=("Consolas", 9))
+        kw_text.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        if dcfg.get("blocked_keywords"):
+            kw_text.insert("1.0", "\n".join(str(x) for x in dcfg["blocked_keywords"]))
+
+        def _reset_pos():
+            cur = config._danmaku_cfg()
+            cur["win_x"] = None
+            cur["win_y"] = None
+            cur["win_w"] = 360
+            cur["win_h"] = 440
+            config._save_danmaku_cfg(cur)
+            config.log("已重置弹幕浮窗默认停靠位置（下次打开生效）。")
+            messagebox.showinfo("已重置", "弹幕浮窗位置已重置为屏幕右侧中部。", parent=dlg)
+
+        def _save_dm():
+            kws = [ln.strip() for ln in kw_text.get("1.0", "end").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            try:
+                wsec = max(0.0, float(win_sec_var.get()))
+            except Exception:
+                wsec = 3.0
+            try:
+                msame = max(1, int(max_same_var.get()))
+            except Exception:
+                msame = 2
+            try:
+                fsz = max(9, min(32, int(dm_font_var.get())))
+            except Exception:
+                fsz = 13
+            try:
+                opa = max(0.20, min(1.0, float(dm_op_var.get())))
+            except Exception:
+                opa = 0.78
+            new_d = config._danmaku_cfg()
+            new_d.update({
+                "filter_enabled": bool(flt_en_var.get()),
+                "blocked_keywords": kws,
+                "dedupe_window_sec": round(wsec, 2),
+                "max_same_text": msame,
+                "font_size": fsz,
+                "opacity": round(opa, 2),
+            })
+            config._save_danmaku_cfg(new_d)
+            dwin = danmaku_state.get("win")
+            if dwin is not None:
+                try:
+                    dwin._filter.update_rules(
+                        blocked_keywords=kws,
+                        dedupe_window_sec=wsec,
+                        max_same_text=msame,
+                        enabled=bool(flt_en_var.get()),
+                    )
+                    dwin.set_font(fsz)
+                    dwin.set_opacity(opa)
+                except Exception:
+                    pass
+            config.log(f"弹幕设置已保存（过滤={'开' if new_d['filter_enabled'] else '关'}，屏蔽词 {len(kws)} 条，节流窗 {wsec}s）。")
+            dlg.destroy()
+
+        bbar = ttk.Frame(frm)
+        bbar.grid(row=7, column=0, columnspan=2, sticky="ew")
+        ttk.Button(bbar, text="重置浮窗位置", command=_reset_pos).pack(side="left")
+        ttk.Button(bbar, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bbar, text="保存", command=_save_dm).pack(side="right")
 
     def _stop_caption(silent=False, sync=False):
         caption_state["stop"].set()
@@ -513,8 +642,8 @@ def run_gui(force_new=False):
     def _open_translate_settings():
         tcfg = config._translate_cfg()
         dlg = tk.Toplevel(root)
-        dlg.title("实时翻译设置（英→中 · Phase 2）")
-        dlg.geometry("540x655")
+        dlg.title("实时翻译设置（多语→中）")
+        dlg.geometry("540x695")
         dlg.resizable(False, False)
         dlg.transient(root)
         dlg.grab_set()
@@ -534,6 +663,18 @@ def run_gui(force_new=False):
 
         frm.columnconfigure(1, weight=1)
 
+        lang_labels = {
+            "en": "en（英语 → 中文，默认）",
+            "ja": "ja（日语 → 中文，自动切多语模型）",
+            "ko": "ko（韩语 → 中文，自动切多语模型）",
+            "auto": "auto（自动检测语言 → 中文）",
+        }
+        cur_lang = str(tcfg.get("source_lang") or "en")
+        lang_var = tk.StringVar(value=lang_labels.get(cur_lang, lang_labels["en"]))
+        _add_row("源语言：", lambda p: ttk.Combobox(
+            p, textvariable=lang_var, state="readonly",
+            values=list(lang_labels.values())))
+
         preset_labels = {
             "fast": "fast（极速低延迟 · tiny.en）",
             "balanced": "balanced（均衡推荐 · small.en）",
@@ -548,7 +689,7 @@ def run_gui(force_new=False):
         model_var = tk.StringVar(value=str(tcfg.get("model") or "small.en"))
         _add_row("ASR 模型：", lambda p: ttk.Combobox(
             p, textvariable=model_var, state="readonly",
-            values=["tiny.en", "base.en", "small.en", "medium.en"]))
+            values=["tiny.en", "base.en", "small.en", "medium.en", "tiny", "base", "small", "medium"]))
 
         def _on_preset_pick(*_):
             key = preset_var.get().split("（", 1)[0].strip()
@@ -667,9 +808,11 @@ def run_gui(force_new=False):
                 op = 0.85
             p_key = preset_var.get().split("（", 1)[0].strip() or "balanced"
             m_key = mode_var.get().split("（", 1)[0].strip() or "bilingual"
+            l_key = lang_var.get().split("（", 1)[0].strip() or "en"
             out = config._translate_cfg()
             out.update({
                 "enabled": bool(translate_var.get()),
+                "source_lang": l_key,
                 "quality_preset": p_key,
                 "display_mode": m_key,
                 "model": model_var.get().strip() or "small.en",
@@ -1313,6 +1456,42 @@ def run_gui(force_new=False):
         except Exception as exc:
             messagebox.showerror("失败", str(exc))
 
+    def _export_favorites_gui():
+        p = filedialog.asksaveasfilename(
+            title="导出收藏列表",
+            initialdir=str(config.BASE),
+            initialfile="livepot_favorites.json",
+            defaultextension=".json",
+            filetypes=[("LivePot JSON 备份", "*.json"), ("纯文本链接清单", "*.txt")],
+        )
+        if not p:
+            return
+        try:
+            r = positions.export_favorites(p, items=favorites)
+            config.log(f"已导出 {r['count']} 条收藏：{r['path']}")
+            messagebox.showinfo("导出完成", f"已导出 {r['count']} 条收藏到：\n{r['path']}")
+        except Exception as exc:
+            messagebox.showerror("导出失败", str(exc))
+
+    def _import_favorites_gui():
+        nonlocal favorites
+        p = filedialog.askopenfilename(
+            title="导入收藏（JSON 备份或 TXT 链接清单）",
+            initialdir=str(config.BASE),
+            filetypes=[("JSON / TXT 文件", "*.json *.txt"), ("所有文件", "*.*")],
+        )
+        if not p:
+            return
+        try:
+            r = positions.import_favorites(p, existing=favorites, merge=True, save=True)
+            favorites = r["favorites"]
+            _refresh_fav_list()
+            msg = f"新增 {r['added']} 条，跳过重复 {r['skipped']} 条，当前共 {r['total']} 条收藏。"
+            config.log(f"导入收藏完成：{msg}")
+            messagebox.showinfo("导入完成", msg)
+        except Exception as exc:
+            messagebox.showerror("导入失败", str(exc))
+
     # --- 播放历史操作 ---
     def _refresh_history_list():
         nonlocal history_items
@@ -1541,6 +1720,7 @@ def run_gui(force_new=False):
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
     danmaku_chk.config(command=_save_danmaku_toggle)
+    danmaku_cfg_btn.config(command=_open_danmaku_settings)
     translate_cfg_btn.config(command=_open_translate_settings)
     export_srt_btn.config(command=_do_export_srt)
     stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
@@ -1555,6 +1735,8 @@ def run_gui(force_new=False):
     radar_btn.config(command=_check_fav_live_status)
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
+    export_fav_btn.config(command=_export_favorites_gui)
+    import_fav_btn.config(command=_import_favorites_gui)
     part_box.bind("<<ComboboxSelected>>", _on_part_selected)
     fav_filter_var.trace_add("write", _refresh_fav_list)
     fav_list.bind("<Double-Button-1>", _play_favorite)

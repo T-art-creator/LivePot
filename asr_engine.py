@@ -114,8 +114,40 @@ _LITERAL_MISTRANSLATIONS = {
     "patch notes": ("修补程序说明", "补丁笔记", "补丁说明"),
 }
 
+SOURCE_LANGS = {
+    "en": "英语 (en)",
+    "ja": "日语 (ja)",
+    "ko": "韩语 (ko)",
+    "auto": "自动检测 (auto)",
+}
+
+_SOURCE_LANG_PROMPT_NAME = {
+    "en": "English",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "auto": "foreign language",
+}
+
+
+def resolve_asr_model_and_lang(model_name, source_lang="en", use_pivot_translate=False):
+    """根据源语言解析 Whisper 模型名、language 参数与 task（英→保持 *.en，日/韩/自动→切换多语孪生模型）。"""
+    lang_key = str(source_lang or "en").strip().lower()
+    if lang_key not in SOURCE_LANGS:
+        lang_key = "en"
+    eff_model = (model_name or "small.en").strip()
+    if lang_key == "en":
+        return eff_model, "en", "transcribe"
+    # 日/韩/自动检测不可用纯英文 *.en 模型，自动切换对应多语模型
+    if eff_model.endswith(".en"):
+        eff_model = eff_model[:-3]
+    whisper_lang = None if lang_key == "auto" else lang_key
+    whisper_task = "translate" if use_pivot_translate else "transcribe"
+    return eff_model, whisper_lang, whisper_task
+
+
 DEFAULT_TRANSLATE_CFG = {
     "enabled": False,
+    "source_lang": "en",           # en | ja | ko | auto
     "model": "small.en",
     "device": "auto",
     "translator": "ollama",
@@ -631,10 +663,19 @@ class Segmenter:
 # ---------------------------------------------------------------------------
 
 class Transcriber:
-    """faster-whisper 英文转写封装（懒加载、CUDA 失败单行警告自动回退 CPU int8）。"""
+    """faster-whisper 多语语音转写封装（懒加载、CUDA 失败单行警告自动回退 CPU int8）。"""
 
-    def __init__(self, model_name="small.en", device="auto", log_fn=None, beam_size=1):
-        self.model_name = model_name or "small.en"
+    def __init__(self, model_name="small.en", device="auto", log_fn=None, beam_size=1,
+                 source_lang="en", task="transcribe"):
+        eff_model, whisper_lang, eff_task = resolve_asr_model_and_lang(
+            model_name or "small.en",
+            source_lang=source_lang,
+            use_pivot_translate=(task == "translate"),
+        )
+        self.model_name = eff_model
+        self.source_lang = str(source_lang or "en").strip().lower()
+        self.language = whisper_lang
+        self.task = eff_task
         self.requested_device = (device or "auto").lower()
         self.beam_size = max(1, int(beam_size or 1))
         self.log = log_fn or (lambda msg: None)
@@ -693,7 +734,8 @@ class Transcriber:
     def _run_transcribe(self, model, audio_f32):
         segments, _info = model.transcribe(
             audio_f32,
-            language="en",
+            language=self.language,
+            task=self.task,
             beam_size=self.beam_size,
             best_of=1,
             vad_filter=True,
@@ -705,12 +747,14 @@ class Transcriber:
             txt = (getattr(seg, "text", "") or "").strip()
             if txt:
                 parts.append(txt)
-        return _clean_en_text(" ".join(parts))
+        joined = " ".join(parts)
+        return _clean_en_text(joined) if (self.language == "en" or self.task == "translate") else joined.strip()
 
     def _run_transcribe_segments(self, model, audio_f32):
         segments, _info = model.transcribe(
             audio_f32,
-            language="en",
+            language=self.language,
+            task=self.task,
             beam_size=self.beam_size,
             best_of=1,
             vad_filter=True,
@@ -718,9 +762,11 @@ class Transcriber:
             no_speech_threshold=0.6,
         )
         out = []
+        is_en_out = (self.language == "en" or self.task == "translate")
         for seg in segments:
-            txt = _clean_en_text(getattr(seg, "text", "") or "")
-            if not txt:
+            raw_txt = (getattr(seg, "text", "") or "").strip()
+            txt = _clean_en_text(raw_txt) if is_en_out else raw_txt
+            if not txt or len(txt) < 2:
                 continue
             start = float(getattr(seg, "start", 0.0) or 0.0)
             end = float(getattr(seg, "end", start) or start)
@@ -1109,7 +1155,9 @@ class Translator:
             return self.backend
 
     def _system_prompt_for(self, text):
-        sys_prompt = "Translate English speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."
+        src_key = str(self.cfg.get("source_lang") or "en").strip().lower()
+        lang_en = _SOURCE_LANG_PROMPT_NAME.get(src_key, "English")
+        sys_prompt = f"Translate {lang_en} speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."
         hint = _glossary_prompt_hint(
             text,
             custom_glossary=self.cfg.get("glossary"),
@@ -1445,28 +1493,36 @@ def export_bilingual_srt(media_source, srt_path, cfg=None, ffmpeg_path=None,
     duration_sec = float(len(audio_f32)) / 16000.0
     log(f"音频解码完成：时长 {duration_sec:.2f}s（{len(audio_f32)} 采样点）")
 
+    src_lang = str(eff_cfg.get("source_lang") or "en").strip().lower()
+    backend = "none"
+    trans_sec = 0.0
+    translator = None
+    if sub_mode != "en":
+        _report_progress(on_progress, "translate_init", 0.20, "正在初始化翻译后端…")
+        translator = Translator(cfg=eff_cfg, log_fn=log)
+        backend = translator.init_backend()
+
+    # 若源语言为日/韩/自动且当前离线翻译落在 argos(en→zh)，自动启用 Whisper task='translate' 两段离线中继
+    use_pivot = (src_lang != "en" and backend == "argos")
+    if use_pivot:
+        log(f"多语言离线中继：Whisper({src_lang}→en) + Argos(en→zh)")
+
     transcriber = Transcriber(
         model_name=eff_cfg.get("model", "small.en"),
         device=eff_cfg.get("device", "auto"),
         log_fn=log,
         beam_size=eff_cfg.get("beam_size", 1),
+        source_lang=src_lang,
+        task="translate" if use_pivot else "transcribe",
     )
 
     asr_sec = 0.0
     raw_segments = []
     if len(audio_f32) > 0:
-        _report_progress(on_progress, "asr", 0.25, f"正在语音识别（{transcriber.model_name}）…")
+        _report_progress(on_progress, "asr", 0.30, f"正在语音识别（{transcriber.model_name} · {src_lang}）…")
         raw_segments, asr_sec = transcriber.transcribe_segments(audio_f32)
     else:
         transcriber.ensure_loaded()
-
-    backend = "none"
-    trans_sec = 0.0
-    translator = None
-    if sub_mode != "en" and raw_segments:
-        _report_progress(on_progress, "translate_init", 0.55, "正在初始化翻译后端…")
-        translator = Translator(cfg=eff_cfg, log_fn=log)
-        backend = translator.init_backend()
 
     total = len(raw_segments)
     with SrtRecorder(out_path, mode=sub_mode) as rec:
@@ -1534,11 +1590,13 @@ class CaptionController:
                 self.log(f"警告：无法创建实时字幕录制文件 {self.srt_out}（{exc}），已跳过录制。")
                 self._srt_recorder = None
 
+        src_lang = str(self.cfg.get("source_lang") or "en").strip().lower()
         self.transcriber = Transcriber(
             model_name=self.cfg.get("model", "small.en"),
             device=self.cfg.get("device", "auto"),
             log_fn=self.log,
             beam_size=self.cfg.get("beam_size", 1),
+            source_lang=src_lang,
         )
         self.translator = Translator(
             cfg=self.cfg,
@@ -1745,9 +1803,12 @@ class CaptionController:
         backend = self.translator.init_backend()
         with self._stats_lock:
             self._stats["backend"] = backend
+        if self.transcriber.source_lang != "en" and backend == "argos":
+            self.transcriber.task = "translate"
+            self.log(f"多语言离线中继：Whisper({self.transcriber.source_lang}→en) + Argos(en→zh)")
         self._model_ready.set()
         self.on_status(
-            f"实时翻译就绪（{self.transcriber.model_name}/{self.transcriber.device_used} · {backend}）"
+            f"实时翻译就绪（{self.transcriber.model_name}/{self.transcriber.device_used} · {self.transcriber.source_lang} · {backend}）"
         )
 
         while not self._stop_event.is_set():

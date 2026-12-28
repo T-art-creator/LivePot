@@ -48,8 +48,10 @@ from .config import (
     _log_queue,
     _play_done,
     _print_to_stdout,
+    _save_danmaku_cfg,
     _save_translate_cfg,
     _save_ui_cfg,
+    _danmaku_cfg,
     _translate_cfg,
     _ui_cfg,
     _write_log,
@@ -131,6 +133,8 @@ from .positions import (
     _sanitize,
     create_shortcut,
     desktop_dir,
+    export_favorites,
+    import_favorites,
     load_favorites,
     load_history,
     quality_display_name,
@@ -175,7 +179,7 @@ __all__ = [
     "_load_config", "detect_potplayer", "_find_tool", "detect_ffmpeg", "detect_ffprobe", "detect_pythonw",
     "POTPLAYER", "FFMPEG", "FFPROBE", "PYTHONW", "refresh_paths",
     "_log_lock", "_log_queue", "_print_to_stdout", "_play_done",
-    "_translate_cfg", "_save_translate_cfg", "_ui_cfg", "_save_ui_cfg",
+    "_danmaku_cfg", "_save_danmaku_cfg", "_translate_cfg", "_save_translate_cfg", "_ui_cfg", "_save_ui_cfg",
     "_write_log", "_URL_RE", "_SECRET_RE", "sanitize", "log", "drain_log",
     # router
     "detect_platform", "normalize_url", "is_vod", "needs_proxy", "platform_name",
@@ -193,7 +197,7 @@ __all__ = [
     "_StreamProxyHandler", "_stream_proxy_base", "_proxied",
     # positions
     "_cache_file", "_pot_ini_path", "_pot_positions", "_pot_saved_ms", "_fmt_ms",
-    "load_favorites", "save_favorites", "_HISTORY_LOCK",
+    "load_favorites", "save_favorites", "export_favorites", "import_favorites", "_HISTORY_LOCK",
     "load_history", "save_history", "record_history", "update_history_position",
     "_sanitize", "quality_display_name", "desktop_dir", "create_shortcut",
     # players

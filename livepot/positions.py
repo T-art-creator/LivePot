@@ -119,6 +119,108 @@ def save_favorites(items):
                                encoding="utf-8")
 
 
+def export_favorites(path, items=None):
+    """导出收藏列表到 JSON（结构完整）或 TXT（每行 名称 | 链接 | 画质 | 分组）。"""
+    out_path = Path(path).expanduser()
+    favs = list(load_favorites() if items is None else items)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() == ".txt":
+        lines = [f"# LivePot v{config.VERSION} Favorites Export ({time.strftime('%Y-%m-%d %H:%M:%S')})"]
+        for it in favs:
+            name = str(it.get("name") or "").strip()
+            url = str(it.get("url") or "").strip()
+            qual = str(it.get("quality") or "best").strip()
+            grp = str(it.get("group") or "").strip()
+            if not url:
+                continue
+            parts = [name or url, url, qual]
+            if grp:
+                parts.append(grp)
+            lines.append(" | ".join(parts))
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        fmt = "txt"
+    else:
+        payload = {
+            "app": config.APP_NAME,
+            "version": config.VERSION,
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "favorites": favs,
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        fmt = "json"
+    return {"path": str(out_path), "count": len(favs), "format": fmt}
+
+
+def import_favorites(path, existing=None, merge=True, save=True):
+    """从 JSON 备份或 TXT 链接清单批量导入收藏（自动提链、归一化、按 URL 去重）。"""
+    in_path = Path(path).expanduser()
+    raw_text = in_path.read_text(encoding="utf-8-sig")
+    parsed_items = []
+    stripped = raw_text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        data = json.loads(raw_text)
+        rows = data.get("favorites", []) if isinstance(data, dict) else data
+        if isinstance(rows, list):
+            for it in rows:
+                if not isinstance(it, dict):
+                    continue
+                u = router.normalize_url(str(it.get("url") or "").strip())
+                if not u:
+                    continue
+                parsed_items.append({
+                    "name": str(it.get("name") or u).strip(),
+                    "url": u,
+                    "quality": str(it.get("quality") or "best").strip() or "best",
+                    "proxy": bool(it.get("proxy", router.needs_proxy(u))),
+                    "group": str(it.get("group") or "").strip(),
+                })
+    else:
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, qual, grp = "", "best", ""
+            url_cand = line
+            if "|" in line:
+                cols = [c.strip() for c in line.split("|")]
+                if len(cols) >= 2 and ("http" in cols[1].lower() or "." in cols[1]):
+                    name, url_cand = cols[0], cols[1]
+                    if len(cols) >= 3 and cols[2]:
+                        qual = cols[2]
+                    if len(cols) >= 4:
+                        grp = cols[3]
+            if config.win_tray is not None:
+                ext = config.win_tray.extract_supported_url(url_cand)
+                if ext:
+                    url_cand = ext
+            u = router.normalize_url(url_cand)
+            if not u or ("://" not in u and "." not in u):
+                continue
+            parsed_items.append({
+                "name": name or f"{router.platform_name(router.detect_platform(u))}-{u.rsplit('/', 1)[-1][:16]}",
+                "url": u,
+                "quality": qual,
+                "proxy": router.needs_proxy(u),
+                "group": grp,
+            })
+
+    base_list = list(load_favorites() if existing is None else existing) if merge else []
+    seen_urls = {router.normalize_url(it.get("url", "")) for it in base_list if it.get("url")}
+    added = 0
+    skipped = 0
+    for item in parsed_items:
+        u = item["url"]
+        if u in seen_urls:
+            skipped += 1
+            continue
+        seen_urls.add(u)
+        base_list.append(item)
+        added += 1
+    if save:
+        save_favorites(base_list)
+    return {"added": added, "skipped": skipped, "total": len(base_list), "favorites": base_list}
+
+
 # ---------------------------------------------------------------------------
 # 播放历史（最近 30 条，按 url+quality 去重，支持回填点播续播位置）
 # ---------------------------------------------------------------------------

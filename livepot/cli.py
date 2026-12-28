@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import asr, config, env, gui, players, quality, router
+from . import asr, config, env, gui, players, positions, quality, router
 
 
 def cli_main():
@@ -54,6 +54,12 @@ def cli_main():
                         help="字幕显示/导出模式：bilingual=双语 / zh=仅中文 / en=仅英文")
     parser.add_argument("--translate-preset", choices=["fast", "balanced", "accurate"],
                         help="翻译质量档位：fast=极速 / balanced=均衡 / accurate=高精度")
+    parser.add_argument("--source-lang", choices=["en", "ja", "ko", "auto"],
+                        help="实时翻译源语言：en=英语(默认) / ja=日语 / ko=韩语 / auto=自动检测")
+    parser.add_argument("--export-favs",
+                        help="导出收藏列表到指定 JSON 或 TXT 文件后退出")
+    parser.add_argument("--import-favs",
+                        help="从 JSON 备份或 TXT 链接清单批量导入收藏（自动归一化与去重）")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -77,6 +83,18 @@ def cli_main():
         r = env.clean_cache(keep_meta=True)
         print(f"缓存清理完成：删除 {r['deleted']} 个文件，释放 {r['freed_mb']:.2f} MB。", flush=True)
         if not args.url and not args.diagnose and not getattr(args, "doctor", False):
+            return
+
+    if getattr(args, "export_favs", None):
+        r = positions.export_favorites(args.export_favs)
+        print(f"已导出 {r['count']} 条收藏到：{r['path']}（格式={r['format']}）", flush=True)
+        if not args.url and not getattr(args, "import_favs", None):
+            return
+
+    if getattr(args, "import_favs", None):
+        r = positions.import_favorites(args.import_favs, merge=True, save=True)
+        print(f"导入收藏完成：新增 {r['added']} 条，跳过重复 {r['skipped']} 条，当前共 {r['total']} 条。", flush=True)
+        if not args.url:
             return
 
     if getattr(args, "doctor", False):
@@ -140,6 +158,8 @@ def cli_main():
             tcfg["display_mode"] = args.subtitle_mode
         if getattr(args, "translate_preset", None):
             tcfg["quality_preset"] = args.translate_preset
+        if getattr(args, "source_lang", None):
+            tcfg["source_lang"] = args.source_lang
         try:
             res = asr.export_srt_for_url(
                 args.url,
@@ -191,7 +211,34 @@ def cli_main():
                     except Exception:
                         pass
 
-            dm_win = config.danmaku_mod.DanmakuOverlay(parent=None, on_close=_cli_stop_dm)
+            dcfg = config._danmaku_cfg()
+            dm_flt = config.danmaku_mod.DanmakuFilter(
+                blocked_keywords=dcfg.get("blocked_keywords", []),
+                dedupe_window_sec=dcfg.get("dedupe_window_sec", 3.0),
+                max_same_text=dcfg.get("max_same_text", 2),
+                enabled=bool(dcfg.get("filter_enabled", True)),
+            )
+
+            def _cli_save_dm_state(st):
+                try:
+                    cur = config._danmaku_cfg()
+                    cur.update(st)
+                    config._save_danmaku_cfg(cur)
+                except Exception:
+                    pass
+
+            dm_win = config.danmaku_mod.DanmakuOverlay(
+                parent=None,
+                font_size=dcfg.get("font_size", 13),
+                opacity=dcfg.get("opacity", 0.78),
+                width=dcfg.get("win_w", 360),
+                height=dcfg.get("win_h", 440),
+                x=dcfg.get("win_x"),
+                y=dcfg.get("win_y"),
+                on_close=_cli_stop_dm,
+                on_state_change=_cli_save_dm_state,
+                dm_filter=dm_flt,
+            )
 
             def _on_dm(user, text, _meta):
                 dm_win.push(user, text)
@@ -243,6 +290,8 @@ def cli_main():
                 tcfg["display_mode"] = args.subtitle_mode
             if getattr(args, "translate_preset", None):
                 tcfg["quality_preset"] = args.translate_preset
+            if getattr(args, "source_lang", None):
+                tcfg["source_lang"] = args.source_lang
             cap_state = {"ctrl": None, "stop": threading.Event()}
 
             def _cli_stop_caption():

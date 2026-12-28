@@ -375,7 +375,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "1.1.0")
+        self.assertEqual(LP.VERSION, "1.2.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -387,6 +387,97 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
             self.assertEqual(len(names), 16)
             self.assertIn("GPU/CUDA 加速(ASR)", names)
             self.assertIn("本地 Ollama 服务", names)
+
+    def test_danmaku_filter_keywords_regex_and_antiflood(self):
+        flt = danmaku.DanmakuFilter(
+            blocked_keywords=["加微", "/vx[:：]?\\d+/"],
+            dedupe_window_sec=3.0,
+            max_same_text=2,
+            enabled=True,
+        )
+        self.assertFalse(flt.allow("u1", "扫码加微领皮肤", now=10.0))
+        self.assertFalse(flt.allow("u2", "联系VX:12345", now=10.1))
+        self.assertTrue(flt.allow("u3", "666666", now=10.2))
+        self.assertTrue(flt.allow("u4", "666666！", now=10.5))
+        # 第 3 条同文案在 3s 窗口内被刷屏节流拦截
+        self.assertFalse(flt.allow("u5", "666666", now=11.0))
+        # 超过 3s 窗口后恢复放行
+        self.assertTrue(flt.allow("u6", "666666", now=14.0))
+        self.assertEqual(flt.dropped_count, 3)
+        # 关闭过滤后全部放行
+        flt.set_enabled(False)
+        self.assertTrue(flt.allow("u7", "扫码加微领皮肤", now=14.1))
+
+    def test_danmaku_cfg_defaults_and_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_cfg = LP.CFG_FILE
+            try:
+                LP.CFG_FILE = pathlib.Path(td) / "config.json"
+                d0 = LP._danmaku_cfg()
+                self.assertTrue(d0["filter_enabled"])
+                self.assertEqual(d0["font_size"], 13)
+                d0["win_x"] = 1200
+                d0["win_y"] = 220
+                d0["blocked_keywords"] = ["广告", "/test\\d+/"]
+                LP._save_danmaku_cfg(d0)
+                d1 = LP._danmaku_cfg()
+                self.assertEqual(d1["win_x"], 1200)
+                self.assertEqual(d1["win_y"], 220)
+                self.assertEqual(d1["blocked_keywords"], ["广告", "/test\\d+/"])
+            finally:
+                LP.CFG_FILE = old_cfg
+
+    def test_multilingual_resolve_asr_model_and_lang(self):
+        self.assertEqual(asr_engine.resolve_asr_model_and_lang("small.en", "en"), ("small.en", "en", "transcribe"))
+        self.assertEqual(asr_engine.resolve_asr_model_and_lang("small.en", "ja"), ("small", "ja", "transcribe"))
+        self.assertEqual(asr_engine.resolve_asr_model_and_lang("tiny.en", "ko", use_pivot_translate=True), ("tiny", "ko", "translate"))
+        self.assertEqual(asr_engine.resolve_asr_model_and_lang("base.en", "auto"), ("base", None, "transcribe"))
+
+    def test_multilingual_translator_prompt(self):
+        tr_ja = asr_engine.Translator(cfg={"source_lang": "ja", "translator": "none"})
+        self.assertIn("Japanese", tr_ja._system_prompt_for("こんにちは"))
+        tr_ko = asr_engine.Translator(cfg={"source_lang": "ko", "translator": "none"})
+        self.assertIn("Korean", tr_ko._system_prompt_for("안녕하세요"))
+        tr_en = asr_engine.Translator(cfg={"source_lang": "en", "translator": "none"})
+        self.assertIn("English", tr_en._system_prompt_for("hello"))
+
+    def test_favorites_export_import_json_and_txt_dedupe(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            old_fav = LP.FAV_FILE
+            try:
+                LP.FAV_FILE = td_p / "favorites.json"
+                sample = [
+                    {"name": "虎牙赛事", "url": "https://www.huya.com/660000", "quality": "蓝光10M", "proxy": False, "group": "赛事"},
+                    {"name": "B站MV", "url": "https://www.bilibili.com/video/BV1GJ411x7h7", "quality": "1080P", "proxy": False, "group": "音乐"},
+                ]
+                j_out = td_p / "backup.json"
+                t_out = td_p / "backup.txt"
+                r_j = LP.export_favorites(j_out, items=sample)
+                r_t = LP.export_favorites(t_out, items=sample)
+                self.assertEqual(r_j["count"], 2)
+                self.assertEqual(r_t["count"], 2)
+
+                # JSON 导入到空库
+                imp1 = LP.import_favorites(j_out, existing=[], merge=True, save=True)
+                self.assertEqual(imp1["added"], 2)
+                self.assertEqual(imp1["skipped"], 0)
+                self.assertEqual(len(LP.load_favorites()), 2)
+
+                # TXT 混合导入（含重复项 + 抖音分享口令新项）
+                messy = td_p / "messy.txt"
+                messy.write_text(
+                    "# 注释\n"
+                    "虎牙赛事 | https://www.huya.com/660000 | best | 赛事\n"
+                    "7.56 复制打开抖音，看看【TED】 https://www.douyin.com/video/7716142592136566387\n",
+                    encoding="utf-8",
+                )
+                imp2 = LP.import_favorites(messy, existing=None, merge=True, save=True)
+                self.assertEqual(imp2["added"], 1)
+                self.assertEqual(imp2["skipped"], 1)
+                self.assertEqual(imp2["total"], 3)
+            finally:
+                LP.FAV_FILE = old_fav
 
 
 if __name__ == "__main__":

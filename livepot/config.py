@@ -64,7 +64,7 @@ CACHE_DIR = BASE / "cache"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -221,6 +221,7 @@ def _translate_cfg():
         return asr_engine.merge_translate_cfg(raw)
     base = {
         "enabled": False,
+        "source_lang": "en",
         "model": "small.en",
         "device": "auto",
         "translator": "ollama",
@@ -267,6 +268,33 @@ def _ui_cfg():
 def _save_ui_cfg(ucfg):
     cfg = _load_config()
     cfg["ui"] = dict(ucfg)
+    CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _danmaku_cfg():
+    cfg = _load_config()
+    raw = cfg.get("danmaku") if isinstance(cfg.get("danmaku"), dict) else {}
+    base = {
+        "font_size": 13,
+        "opacity": 0.78,
+        "win_x": None,
+        "win_y": None,
+        "win_w": 360,
+        "win_h": 440,
+        "filter_enabled": True,
+        "blocked_keywords": [],
+        "dedupe_window_sec": 3.0,
+        "max_same_text": 2,
+    }
+    for k, v in raw.items():
+        if v is not None:
+            base[k] = list(v) if k == "blocked_keywords" and isinstance(v, list) else v
+    return base
+
+
+def _save_danmaku_cfg(dcfg):
+    cfg = _load_config()
+    cfg["danmaku"] = dict(dcfg)
     CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

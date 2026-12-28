@@ -9,8 +9,9 @@
     DouyinDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
     DouyuDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
     HuyaDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
+    DanmakuFilter(blocked_keywords=(), dedupe_window_sec=3.0, max_same_text=2, min_len=1, enabled=True)
     start_danmaku(url, on_danmaku, on_status=None, log_fn=None)
-    DanmakuOverlay(parent=None, font_size=13, opacity=0.78, width=360, height=440, on_close=None)
+    DanmakuOverlay(parent=None, font_size=13, opacity=0.78, width=360, height=440, x=None, y=None, on_close=None, on_state_change=None, dm_filter=None)
 """
 from __future__ import annotations
 
@@ -90,6 +91,113 @@ class _BoundedDedupe:
 
     def __len__(self) -> int:
         return len(self._seen)
+
+
+class DanmakuFilter:
+    """弹幕关键词/正则屏蔽 + 滚动时间窗防刷屏节流器（线程安全、零外部依赖）。"""
+
+    def __init__(
+        self,
+        blocked_keywords=(),
+        dedupe_window_sec: float = 3.0,
+        max_same_text: int = 2,
+        min_len: int = 1,
+        enabled: bool = True,
+    ):
+        self._lock = threading.Lock()
+        self._enabled = bool(enabled)
+        self._dedupe_window_sec = max(0.0, float(dedupe_window_sec or 0.0))
+        self._max_same_text = max(1, int(max_same_text or 1))
+        self._min_len = max(0, int(min_len or 0))
+        self._substrs: list[str] = []
+        self._regexes: list[re.Pattern] = []
+        self._recent: dict[str, collections.deque] = {}
+        self._dropped = 0
+        self.update_rules(blocked_keywords=blocked_keywords)
+
+    def update_rules(
+        self,
+        blocked_keywords=None,
+        dedupe_window_sec=None,
+        max_same_text=None,
+        enabled=None,
+    ) -> None:
+        with self._lock:
+            if enabled is not None:
+                self._enabled = bool(enabled)
+            if dedupe_window_sec is not None:
+                self._dedupe_window_sec = max(0.0, float(dedupe_window_sec))
+            if max_same_text is not None:
+                self._max_same_text = max(1, int(max_same_text))
+            if blocked_keywords is not None:
+                substrs: list[str] = []
+                regexes: list[re.Pattern] = []
+                for raw in blocked_keywords:
+                    kw = str(raw or "").strip()
+                    if not kw or kw.startswith("#"):
+                        continue
+                    if len(kw) >= 2 and kw.startswith("/") and kw.endswith("/"):
+                        try:
+                            regexes.append(re.compile(kw[1:-1], re.IGNORECASE))
+                        except re.error:
+                            substrs.append(kw.lower())
+                    else:
+                        substrs.append(kw.lower())
+                self._substrs = substrs
+                self._regexes = regexes
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._enabled
+
+    def set_enabled(self, flag: bool) -> bool:
+        with self._lock:
+            self._enabled = bool(flag)
+            return self._enabled
+
+    @property
+    def dropped_count(self) -> int:
+        with self._lock:
+            return self._dropped
+
+    def allow(self, user: str, text: str, now: float | None = None) -> bool:
+        """返回 True 表示放行展示，False 表示被关键词或刷屏节流拦截。"""
+        with self._lock:
+            if not self._enabled:
+                return True
+            t = re.sub(r"\s+", " ", str(text or "")).strip()
+            if len(t) < self._min_len:
+                self._dropped += 1
+                return False
+            low = t.lower()
+            u_low = str(user or "").lower()
+            for kw in self._substrs:
+                if kw in low or kw in u_low:
+                    self._dropped += 1
+                    return False
+            for pat in self._regexes:
+                if pat.search(t) or pat.search(str(user or "")):
+                    self._dropped += 1
+                    return False
+            if self._dedupe_window_sec > 0.0:
+                ts = time.monotonic() if now is None else float(now)
+                norm = re.sub(r"[\s！!？?。.,，~～]+", "", low) or low
+                dq = self._recent.get(norm)
+                if dq is None:
+                    if len(self._recent) >= 400:
+                        # 惰性清理最旧键避免长期运行内存增长
+                        self._recent.pop(next(iter(self._recent)))
+                    dq = collections.deque()
+                    self._recent[norm] = dq
+                cutoff = ts - self._dedupe_window_sec
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                if len(dq) >= self._max_same_text:
+                    self._dropped += 1
+                    return False
+                dq.append(ts)
+            return True
 
 
 def _safe_call(fn, *args, **kwargs) -> None:
@@ -1658,12 +1766,18 @@ class DanmakuOverlay:
         opacity=0.78,
         width=360,
         height=440,
+        x=None,
+        y=None,
         on_close=None,
+        on_state_change=None,
+        dm_filter=None,
     ):
         self._owns_root = parent is None
         self._tk_thread_id = threading.get_ident()
         self.win = tk.Tk() if self._owns_root else tk.Toplevel(parent)
         self._on_close = on_close
+        self._on_state_change = on_state_change
+        self._filter = dm_filter if dm_filter is not None else DanmakuFilter(enabled=False)
         self._closed = False
         self._destroyed = False
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
@@ -1672,6 +1786,8 @@ class DanmakuOverlay:
         self._opacity = max(0.20, min(1.0, float(opacity if opacity is not None else 0.78)))
         self._width = max(220, int(width or 360))
         self._height = max(180, int(height or 440))
+        self._init_x = x
+        self._init_y = y
         self._click_through = False
         self._drag_x = 0
         self._drag_y = 0
@@ -1737,6 +1853,13 @@ class DanmakuOverlay:
             command=self.clear,
             **btn_style,
         ).pack(side="left", padx=1)
+        self._filter_btn = tk.Button(
+            self._bar,
+            text=f"过滤:{'开' if self._filter.enabled else '关'}",
+            command=self.toggle_filter,
+            **btn_style,
+        )
+        self._filter_btn.pack(side="left", padx=1)
         self._ct_btn = tk.Button(
             self._bar,
             text="穿透:关",
@@ -1876,18 +1999,22 @@ class DanmakuOverlay:
         )
 
     def _dock_right_middle(self) -> None:
-        """默认停靠在屏幕右侧中部，避开底部居中的 CaptionWindow。"""
+        """恢复已保存位置（自动夹紧到当前屏幕），首次或越界时停靠在屏幕右侧中部。"""
         try:
             self.win.update_idletasks()
             sw = max(320, self.win.winfo_screenwidth())
             sh = max(240, self.win.winfo_screenheight())
             w = min(self._width, max(220, sw - 20))
             h = min(self._height, max(180, sh - 160))
-            px = max(0, sw - w - 24)
-            py = max(24, (sh - h) // 2 - 36)
-            if sh >= h + 180:
-                py = min(py, sh - h - 160)
-            py = max(0, min(py, max(0, sh - h)))
+            if self._init_x is not None and self._init_y is not None:
+                px = max(0, min(int(self._init_x), max(0, sw - w)))
+                py = max(0, min(int(self._init_y), max(0, sh - h)))
+            else:
+                px = max(0, sw - w - 24)
+                py = max(24, (sh - h) // 2 - 36)
+                if sh >= h + 180:
+                    py = min(py, sh - h - 160)
+                py = max(0, min(py, max(0, sh - h)))
             geo = f"{w}x{h}+{px}+{py}"
             try:
                 self.win.wm_attributes("-alpha", 0.0)
@@ -1903,6 +2030,44 @@ class DanmakuOverlay:
             self._keep_topmost()
         except Exception:
             pass
+
+    def _emit_state(self) -> None:
+        if self._on_state_change is None or self._closed:
+            return
+        try:
+            st = {
+                "win_x": int(self.win.winfo_x()),
+                "win_y": int(self.win.winfo_y()),
+                "win_w": int(self.win.winfo_width() or self._width),
+                "win_h": int(self.win.winfo_height() or self._height),
+                "font_size": int(self._font_size),
+                "opacity": round(float(self._opacity), 2),
+                "filter_enabled": bool(self._filter.enabled),
+            }
+            _safe_call(self._on_state_change, st)
+        except Exception:
+            pass
+
+    def toggle_filter(self, enabled=None) -> bool:
+        """切换弹幕关键词/刷屏过滤开关。"""
+        target = (not self._filter.enabled) if enabled is None else bool(enabled)
+        self._filter.set_enabled(target)
+
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self._filter_btn.config(text=f"过滤:{'开' if target else '关'}")
+                self._emit_state()
+            except Exception:
+                pass
+
+        if self._is_ui_thread():
+            self._drain_ui_queue()
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return target
 
     def _keep_topmost(self) -> None:
         try:
@@ -1935,16 +2100,21 @@ class DanmakuOverlay:
 
     def _end_drag(self, event=None) -> None:
         del event
+        was_dragging = self._dragging
         self._dragging = False
+        if was_dragging:
+            self._emit_state()
 
     def push(self, user: str, text: str, meta=None) -> None:
-        """线程安全：追加一条弹幕并保持最多 120 行（UI 线程 after(0, ...) 立即刷新，后台线程零阻塞入队）。"""
+        """线程安全：过滤后追加一条弹幕并保持最多 120 行（UI 线程 after(0, ...) 立即刷新，后台线程零阻塞入队）。"""
         del meta
         if self._closed:
             return
         u = re.sub(r"[\r\n]+", " ", str(user or "")).strip()
         t = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
         if not t and not u:
+            return
+        if self._filter is not None and not self._filter.allow(u, t):
             return
         self._ui_queue.put(("push", u, t))
         if self._is_ui_thread():
@@ -1977,6 +2147,7 @@ class DanmakuOverlay:
                 return
             try:
                 self._configure_text_tags()
+                self._emit_state()
             except Exception:
                 pass
 
@@ -1997,6 +2168,7 @@ class DanmakuOverlay:
                 return
             try:
                 self.win.wm_attributes("-alpha", self._opacity)
+                self._emit_state()
             except Exception:
                 pass
 

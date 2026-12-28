@@ -23,12 +23,12 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
 | Seekable playback | Videos play from a local cache file, so the progress bar works |
 | Resume | Remembers where you stopped and picks up there next time |
-| Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
+| Favorites & History | Save rooms with groups/search, JSON/TXT batch import & export (auto URL extraction & dedupe), plus last-30 history (`history.json`) with resume position |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
 | Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 16-item health check (incl. CUDA & Ollama probe), `--clean-cache`, and concurrent live-status radar for favorites |
-| Automated Tests & CI | 28 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & full/lite portable zip releases |
-| Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
-| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili, Douyin, Douyu (zero-dep WSS) & Huya live streams (click-through, drag, font resize) |
+| Automated Tests & CI | 33 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & full/lite portable zip releases |
+| Real-time captions (EN/JA/KO→ZH) | Works on live rooms and videos: `faster-whisper` (English + auto multilingual model switch for JA/KO/auto) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` w/ pivot → source-only) + topmost bilingual overlay |
+| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili, Douyin, Douyu (zero-dep WSS) & Huya live streams with keyword/regex filter, anti-flood throttling, persistent window geometry, and click-through |
 
 ## Requirements
 
@@ -88,6 +88,9 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
 | `--subtitle-mode {bilingual,zh,en}` | caption display/export mode (`bilingual` / `zh` / `en`) |
 | `--translate-preset {fast,balanced,accurate}` | translation quality preset (`fast` / `balanced` / `accurate`) |
+| `--source-lang {en,ja,ko,auto}` | caption source language (`en` default / `ja` / `ko` / `auto`) |
+| `--export-favs FILE` | export favorites to a JSON backup or TXT URL list |
+| `--import-favs FILE` | batch-import favorites from JSON or TXT (auto-normalizes & deduplicates) |
 | `--force-new` | bypass single-instance check and open a second GUI window |
 
 ## Videos: cache mode and resume

@@ -23,14 +23,14 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
-| 收藏 | 保存主播链接、分组与首选画质，支持搜索筛选、双击一键播、生成桌面快捷方式 |
+| 收藏 | 保存主播链接、分组与首选画质，支持搜索筛选、双击一键播、生成桌面快捷方式，以及 JSON/TXT 批量导入导出（自动提链去重） |
 | 播放历史 | 记录最近 30 条播放（`history.json` 自动去重并回填点播续播位置），支持双击重播与转入收藏 |
 | 分享文案 & 托盘热键 | 支持整段粘贴手机 App 分享口令自动提链；纯 Win32 零依赖系统托盘（最小化到托盘）+ 全局热键 `Ctrl+Alt+P` 一键播剪贴板链接 |
 | 智能画质 | 首次使用探测 CPU/内存/GPU/屏幕/带宽，写入 `env.json` 缓存 6 小时 |
 | 诊断报告 | `--diagnose --out report.md` 生成硬件/带宽脱敏报告；`--doctor` 16 项全项体检（含 GPU/CUDA 与 Ollama 自检）；`--clean-cache` 一键清理媒体缓存 |
 | 收藏开播雷达 | 收藏页一键并发检测虎牙 / B站 / 斗鱼 / 抖音开播状态与人气，直播中主播自动置顶高亮 |
-| 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
-| 直播弹幕浮窗 | B站 / 抖音 / 斗鱼 / 虎牙 四平台直播通用：右侧半透明置顶弹幕窗（与底部字幕窗互不遮挡），支持拖动、调字号、清空与 64 位点击穿透 |
+| 实时翻译（多语→中） | 直播与点播通用：支持英/日/韩/自动检测源语 + `faster-whisper` + 四级翻译回退（Ollama → API → 离线 `argos` 含日韩两段中继 → 仅原文）+ 置顶半透明双语字幕窗 |
+| 直播弹幕浮窗 | B站 / 抖音 / 斗鱼 / 虎牙 四平台直播通用：右侧半透明置顶弹幕窗，支持关键词/正则屏蔽、防刷屏节流、窗体位置记忆、改字号与 64 位点击穿透 |
 
 > 截图 / 演示 GIF 待补：`docs/screenshots/main.png`、`docs/screenshots/demo.gif`
 
@@ -121,6 +121,9 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--srt-out 文件` | 导出时间轴对齐的双语 `.srt`（点播可单独离线导出，PotPlayer 同名自动挂载；配合 `--translate` 时边播边录） |
 | `--subtitle-mode {bilingual,zh,en}` | 字幕显示/导出模式：`bilingual` 双语 / `zh` 仅中文 / `en` 仅英文 |
 | `--translate-preset {fast,balanced,accurate}` | 翻译质量预设：`fast` 极速 / `balanced` 均衡 / `accurate` 高精度 |
+| `--source-lang {en,ja,ko,auto}` | 实时翻译源语言：`en` 英语（默认）/ `ja` 日语 / `ko` 韩语 / `auto` 自动检测 |
+| `--export-favs 文件` | 导出收藏列表为 JSON 备份或 TXT 链接清单 |
+| `--import-favs 文件` | 从 JSON 或 TXT（含分享口令）批量导入收藏并自动去重 |
 | `--force-new` | 跳过单实例检测，强制新开一个 GUI 窗口（调试用） |
 
 ---
@@ -171,7 +174,7 @@ history.json         最近 30 条播放历史（不入库）
 run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
 .github\             Issue 模板、CI 自动测试与 Release 工作流
-tests\               28 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
+tests\               33 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
 
 ### 构建 Windows 绿色便携版（1.0.0+ / 1.1.0 轻量版）
