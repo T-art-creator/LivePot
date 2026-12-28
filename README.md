@@ -30,6 +30,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 诊断报告 | `--diagnose --out report.md` 生成硬件/带宽脱敏报告；`--doctor` 全项健康体检；`--clean-cache` 一键清理媒体缓存 |
 | 收藏开播雷达 | 收藏页一键并发检测虎牙 / B站 / 斗鱼 / 抖音开播状态与人气，直播中主播自动置顶高亮 |
 | 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
+| 直播弹幕浮窗 | B 站与抖音直播通用：右侧半透明置顶弹幕窗（与底部字幕窗互不遮挡），支持拖动、调字号、清空与 64 位点击穿透 |
 
 > 截图 / 演示 GIF 待补：`docs/screenshots/main.png`、`docs/screenshots/demo.gif`
 
@@ -115,6 +116,7 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
 | `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
 | `--translate` | 开启实时英译中字幕（独立置顶无边框字幕窗；直播延迟约 3~6 秒，抖音视频约 4~8 秒） |
+| `--danmaku` | 开启右侧置顶半透明直播弹幕浮窗（支持 B 站 / 抖音直播） |
 | `--srt-out 文件` | 导出时间轴对齐的双语 `.srt`（点播可单独离线导出，PotPlayer 同名自动挂载；配合 `--translate` 时边播边录） |
 | `--subtitle-mode {bilingual,zh,en}` | 字幕显示/导出模式：`bilingual` 双语 / `zh` 仅中文 / `en` 仅英文 |
 | `--translate-preset {fast,balanced,accurate}` | 翻译质量预设：`fast` 极速 / `balanced` 均衡 / `accurate` 高精度 |
@@ -153,6 +155,7 @@ LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
 douyin.py            抖音视频解析（常驻预热 Edge 池 + 主页最新一条解析）
 live_radar.py        收藏主播并发开播雷达、B站多P/番剧选集与全平台中文档位映射
+danmaku.py           B站 / 抖音直播弹幕采集与右侧置顶半透明弹幕浮窗
 asr_engine.py        实时语音转写与四级英译中引擎（faster-whisper + Ollama/API/Argos）
 caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透/模式切换/历史）
 win_tray.py          纯 Win32 系统托盘、Ctrl+Alt+P 全局热键与分享文案提链（零外部依赖）

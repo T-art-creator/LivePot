@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.10.0] — 2026-12-28
+
+### 新增
+- **直播弹幕置顶浮窗（`danmaku.py`，B 站 + 抖音直播）**：
+  - `BiliDanmakuClient`：全国内请求走 `_NO_PROXY_OPENER` 绕开系统代理，自动解析真实房间号并读取本地 B 站 Cookie，每 1.5s 轮询 `dM/gethistory` 并有界去重，支持实时流式上屏与 `<1ms` 回收。
+  - `DouyinDanmakuClient`：独立线程驱动本机 headless Edge（静音）监听抖音直播间聊天室 DOM 变化（`MutationObserver` + 轮询），异常与未开播友好提示，停机在 `finally` 彻底关闭浏览器确保零孤儿 `msedge` 进程。
+  - `DanmakuOverlay`：右侧停靠半透明无边框置顶窗（与底部 `CaptionWindow` 互不遮挡），支持拖动、改字号、透明度、清空、64 位 Win32 点击穿透与 120 行上限保护。
+  - GUI 新增「直播弹幕」勾选框，主窗「解除穿透」同时覆盖字幕窗与弹幕窗，托盘菜单增「关闭直播弹幕」；CLI 新增 `--danmaku`。
+
 ## [0.9.0] — 2026-12-27
 
 ### 新增

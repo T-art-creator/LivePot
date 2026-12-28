@@ -28,6 +28,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 14-item health check, `--clean-cache`, and concurrent live-status radar for favorites |
 | Automated Tests & CI | 21 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
+| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili & Douyin live streams (click-through, drag, font resize) |
 
 ## Requirements
 
@@ -82,6 +83,7 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
 | `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
 | `--translate` | enable real-time English-to-Chinese captions in a topmost borderless overlay window |
+| `--danmaku` | open right-docked topmost live danmaku overlay (Bilibili & Douyin live) |
 | `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
 | `--subtitle-mode {bilingual,zh,en}` | caption display/export mode (`bilingual` / `zh` / `en`) |
 | `--translate-preset {fast,balanced,accurate}` | translation quality preset (`fast` / `balanced` / `accurate`) |

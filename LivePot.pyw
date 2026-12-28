@@ -64,6 +64,11 @@ try:
 except Exception:
     live_radar = None
 
+try:
+    import danmaku as danmaku_mod
+except Exception:
+    danmaku_mod = None
+
 BASE = Path(__file__).resolve().parent
 FAV_FILE = BASE / "favorites.json"
 HISTORY_FILE = BASE / "history.json"
@@ -73,7 +78,7 @@ CFG_FILE = BASE / "config.json"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -281,6 +286,7 @@ def _ui_cfg():
         "minimize_to_tray": False,
         "hotkey_enabled": False,
         "clipboard_hint": True,
+        "danmaku_enabled": False,
     }
     base.update({k: v for k, v in raw.items() if v is not None})
     return base
@@ -2269,6 +2275,8 @@ def cli_main():
                              "pipe=边下边播（起播快、不能拖）")
     parser.add_argument("--translate", action="store_true",
                         help="开启实时英译中字幕（独立置顶字幕窗）")
+    parser.add_argument("--danmaku", action="store_true",
+                        help="开启直播弹幕置顶浮窗（支持 B站 / 抖音直播）")
     parser.add_argument("--srt-out",
                         help="导出双语 .srt 字幕路径（点播可单独导出时间轴对齐 .srt；配合 --translate 时直播边播边录）")
     parser.add_argument("--subtitle-mode", choices=["bilingual", "zh", "en"],
@@ -2377,6 +2385,67 @@ def cli_main():
         sys.exit(1)
 
     # 播放由后台线程/子进程承载；命令行阻塞直到播放结束（用户关闭播放器），Ctrl+C 可中断。
+    dm_cli_ctrl = None
+    if getattr(args, "danmaku", False):
+        if danmaku_mod is None:
+            log("未加载 danmaku 模块，跳过弹幕。")
+        elif not getattr(args, "translate", False):
+            # 仅开启弹幕模式：主线程承载 DanmakuOverlay 独立右侧弹幕窗
+            dm_holder = {"ctrl": None, "stop": threading.Event()}
+
+            def _cli_stop_dm():
+                dm_holder["stop"].set()
+                c = dm_holder.get("ctrl")
+                dm_holder["ctrl"] = None
+                if c is not None:
+                    try:
+                        c.stop()
+                    except Exception:
+                        pass
+
+            dm_win = danmaku_mod.DanmakuOverlay(parent=None, on_close=_cli_stop_dm)
+
+            def _on_dm(user, text, _meta):
+                dm_win.push(user, text)
+                log(f"[弹幕] {user}: {text}")
+
+            dm_holder["ctrl"] = danmaku_mod.start_danmaku(
+                normalize_url(args.url),
+                on_danmaku=_on_dm,
+                on_status=dm_win.set_status,
+                log_fn=log,
+            )
+
+            def _poll_dm_done():
+                if _play_done.is_set() or dm_holder["stop"].is_set():
+                    _cli_stop_dm()
+                    dm_win.close()
+                    return
+                dm_win.win.after(300, _poll_dm_done)
+
+            dm_win.win.after(300, _poll_dm_done)
+            try:
+                dm_win.mainloop()
+            except KeyboardInterrupt:
+                log("用户中断，退出。")
+            finally:
+                _cli_stop_dm()
+                dm_win.close()
+            try:
+                while not _play_done.is_set():
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                log("用户中断，退出。")
+            return
+        else:
+            # 同时开了 --translate 与 --danmaku：弹幕在 CLI 实时输出日志，字幕窗由下方主循环承载
+            dm_cli_ctrl = danmaku_mod.start_danmaku(
+                normalize_url(args.url),
+                on_danmaku=lambda u, t, _m: log(f"[弹幕] {u}: {t}"),
+                on_status=lambda s: log(f"[弹幕状态] {s}"),
+                log_fn=log,
+            )
+
     if getattr(args, "translate", False):
         if asr_engine is None:
             log("未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）")
@@ -2455,6 +2524,11 @@ def cli_main():
                     log("用户中断，退出。")
                 finally:
                     _cli_stop_caption()
+                    if dm_cli_ctrl is not None:
+                        try:
+                            dm_cli_ctrl.stop()
+                        except Exception:
+                            pass
                     win.close()
                 # 若字幕窗先被关掉，继续等到主播放结束
                 try:
@@ -2793,6 +2867,9 @@ def run_gui(force_new=False):
     translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
     translate_chk = ttk.Checkbutton(play_frame, text="实时翻译（英→中）", variable=translate_var)
     translate_chk.pack(side="left", padx=(8, 4), pady=(0, 8))
+    danmaku_var = tk.BooleanVar(value=bool(_ui_cfg().get("danmaku_enabled", False)))
+    danmaku_chk = ttk.Checkbutton(play_frame, text="直播弹幕", variable=danmaku_var)
+    danmaku_chk.pack(side="left", padx=(0, 4), pady=(0, 8))
     translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
     translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
@@ -2901,6 +2978,63 @@ def run_gui(force_new=False):
     last_clip_seen = {"url": ""}
     tray_holder = {"ctrl": None}
     caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
+    danmaku_state = {"ctrl": None, "win": None}
+
+    def _stop_danmaku(silent=False, sync=False):
+        ctrl = danmaku_state.get("ctrl")
+        win = danmaku_state.get("win")
+        danmaku_state["ctrl"] = None
+        danmaku_state["win"] = None
+        if ctrl is not None:
+            if sync:
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+            else:
+                threading.Thread(target=ctrl.stop, daemon=True).start()
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+        if not silent and (ctrl is not None or win is not None):
+            log("直播弹幕浮窗已关闭。")
+
+    def _save_danmaku_toggle():
+        enabled = bool(danmaku_var.get())
+        ucfg = _ui_cfg()
+        ucfg["danmaku_enabled"] = enabled
+        try:
+            _save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        if not enabled:
+            _stop_danmaku()
+        else:
+            log("已开启直播弹幕浮窗（支持 B站 / 抖音直播，右侧半透明停靠，支持点击穿透）。")
+
+    def _start_danmaku_for_gui(url):
+        _stop_danmaku(silent=True)
+        if danmaku_mod is None:
+            log("未加载 danmaku 模块，无法开启弹幕。")
+            return
+        norm_u = normalize_url(url)
+        if is_vod(norm_u):
+            log("当前为点播视频，自动跳过直播弹幕浮窗。")
+            return
+        win = danmaku_mod.DanmakuOverlay(
+            parent=root,
+            on_close=lambda: _stop_danmaku(silent=False),
+        )
+        danmaku_state["win"] = win
+        ctrl = danmaku_mod.start_danmaku(
+            norm_u,
+            on_danmaku=lambda user, text, _m: win.push(user, text),
+            on_status=win.set_status,
+            log_fn=log,
+        )
+        danmaku_state["ctrl"] = ctrl
 
     def _stop_caption(silent=False, sync=False):
         caption_state["stop"].set()
@@ -3171,12 +3305,19 @@ def run_gui(force_new=False):
             pass
 
     def _unlock_caption_click_through():
+        hit = False
         win = caption_state.get("win")
         if win is not None:
             win.toggle_click_through(False)
-            log("已解除字幕窗点击穿透，可正常拖动或调整字号。")
+            hit = True
+        dwin = danmaku_state.get("win")
+        if dwin is not None:
+            dwin.toggle_click_through(False)
+            hit = True
+        if hit:
+            log("已解除字幕窗/弹幕窗点击穿透，可正常拖动或调整字号。")
         else:
-            log("当前没有打开的字幕窗。")
+            log("当前没有打开的字幕窗或弹幕窗。")
 
     def _do_export_srt():
         from tkinter import filedialog
@@ -3493,13 +3634,15 @@ def run_gui(force_new=False):
 
         log(f"开始播放：{url}，画质={quality}，代理={'开' if proxy else '关'}")
         want_translate = bool(translate_var.get())
+        want_danmaku = bool(danmaku_var.get())
         _stop_caption(silent=True)
+        _stop_danmaku(silent=True)
 
         def worker():
             try:
                 route = play(
                     url, quality, proxy,
-                    on_done=lambda: root.after(0, lambda: _stop_caption(silent=True)),
+                    on_done=lambda: root.after(0, lambda: (_stop_caption(silent=True), _stop_danmaku(silent=True))),
                     on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
                 )
                 log(f"已用播放路线：{route}")
@@ -3515,6 +3658,8 @@ def run_gui(force_new=False):
                 root.after(0, _refresh_history_list)
                 if want_translate:
                     root.after(0, _start_caption_for_gui)
+                if want_danmaku:
+                    root.after(0, lambda u=norm_u: _start_danmaku_for_gui(u))
             except huya.OfflineError as exc:
                 log(f"未开播：{exc}")
                 root.after(0, lambda: messagebox.showinfo("未开播", str(exc)))
@@ -3862,6 +4007,7 @@ def run_gui(force_new=False):
 
     def _on_main_close():
         _stop_caption(silent=True, sync=True)
+        _stop_danmaku(silent=True, sync=True)
         if douyin_mod is not None and hasattr(douyin_mod, "shutdown_pool"):
             try:
                 douyin_mod.shutdown_pool()
@@ -3888,6 +4034,7 @@ def run_gui(force_new=False):
                     ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
                     ("---", None),
                     ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
+                    ("关闭直播弹幕", lambda: root.after(0, lambda: _stop_danmaku(silent=False))),
                     ("---", None),
                     ("退出 LivePot", lambda: root.after(0, _on_main_close)),
                 ],
@@ -3906,6 +4053,7 @@ def run_gui(force_new=False):
     fetch_btn.config(command=_do_fetch)
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
+    danmaku_chk.config(command=_save_danmaku_toggle)
     translate_cfg_btn.config(command=_open_translate_settings)
     export_srt_btn.config(command=_do_export_srt)
     stop_cap_btn.config(command=lambda: _stop_caption(silent=False))

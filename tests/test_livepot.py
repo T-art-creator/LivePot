@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import asr_engine
+import danmaku
 import douyin
 import live_radar
 import win_tray
@@ -309,6 +310,20 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         st = live_radar.check_live_status("https://www.bilibili.com/video/BV1GJ411x7h7")
         self.assertIsNone(st["live"])
         self.assertEqual(st["status_text"], "🎬 点播")
+
+    def test_danmaku_unsupported_and_dedupe_offline(self):
+        statuses = []
+        c = danmaku.start_danmaku("https://www.huya.com/660000", on_danmaku=lambda *a: None, on_status=statuses.append)
+        self.assertFalse(c.is_running)
+        c.stop()
+        self.assertTrue(any("暂不支持" in s for s in statuses))
+        d = danmaku._BoundedDedupe(maxlen=3)
+        self.assertTrue(d.add("a"))
+        self.assertFalse(d.add("a"))
+        self.assertTrue(d.add("b"))
+        self.assertTrue(d.add("c"))
+        self.assertTrue(d.add("d"))
+        self.assertTrue(d.add("a"))  # evicted after maxlen=3
 
 
 if __name__ == "__main__":

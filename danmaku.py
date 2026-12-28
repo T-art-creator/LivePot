@@ -1,0 +1,1420 @@
+# -*- coding: utf-8 -*-
+"""LivePot 实时弹幕采集与置顶半透明侧边弹幕窗。
+
+零额外第三方依赖（仅使用 Python 标准库 + 现有 playwright + tkinter + ctypes）。
+所有 B 站 HTTP 请求一律通过 `_NO_PROXY_OPENER` 直连，避开 Clash/TUN 误代理国内流量。
+
+对外接口：
+    BiliDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
+    DouyinDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
+    start_danmaku(url, on_danmaku, on_status=None, log_fn=None)
+    DanmakuOverlay(parent=None, font_size=13, opacity=0.78, width=360, height=440, on_close=None)
+"""
+from __future__ import annotations
+
+import atexit
+import collections
+import ctypes
+import gzip
+import json
+import os
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.parse
+import urllib.request
+import weakref
+from pathlib import Path
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# 严格直连 opener：所有国内平台请求不经过系统代理（防 Clash/TUN 劫持国内接口）
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+_BASE_DIR = Path(__file__).resolve().parent
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
+_ACTIVE_DOUYIN_CLIENTS: weakref.WeakSet = weakref.WeakSet()
+_ACTIVE_CLIENTS_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# 通用辅助
+# ---------------------------------------------------------------------------
+
+class _BoundedDedupe:
+    """保序有界去重集合（O(1) 查找 + 固定上限淘汰最旧键）。"""
+
+    def __init__(self, maxlen: int = 500):
+        self._maxlen = max(1, int(maxlen))
+        self._order: collections.deque = collections.deque()
+        self._seen: set = set()
+
+    def add(self, key) -> bool:
+        """若 key 未出现过则记录并返回 True；已存在返回 False。"""
+        if key in self._seen:
+            return False
+        if len(self._order) >= self._maxlen:
+            oldest = self._order.popleft()
+            self._seen.discard(oldest)
+        self._order.append(key)
+        self._seen.add(key)
+        return True
+
+    def contains(self, key) -> bool:
+        return key in self._seen
+
+    def clear(self) -> None:
+        self._order.clear()
+        self._seen.clear()
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+def _safe_call(fn, *args, **kwargs) -> None:
+    if fn is None:
+        return
+    try:
+        fn(*args, **kwargs)
+    except Exception:
+        pass
+
+
+def _http_get_json(url: str, headers: dict | None = None, timeout: float = 4.0) -> dict:
+    hdrs = {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, identity",
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read()
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        charset = resp.headers.get_content_charset() or "utf-8"
+        text = raw.decode(charset, errors="replace")
+    data = json.loads(text)
+    return data if isinstance(data, dict) else {}
+
+
+def _load_bili_cookie_header(explicit_cookie: str = "") -> str:
+    """读取 B 站 Cookie（优先调用方传入，其次 config.json / 同目录 cookies.txt）。"""
+    if explicit_cookie and explicit_cookie.strip():
+        return explicit_cookie.strip()
+
+    candidates: list[Path] = []
+    cfg_path = _BASE_DIR / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            ck_file = ((cfg.get("cookies") or {}).get("file") or "").strip()
+            if ck_file:
+                candidates.append(Path(ck_file))
+        except Exception:
+            pass
+    default_ck = _BASE_DIR / "cookies.txt"
+    if default_ck not in candidates:
+        candidates.append(default_ck)
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        pairs: dict[str, str] = {}
+        try:
+            content = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            domain = parts[0].lstrip(".").lower()
+            if domain == "bilibili.com" or domain.endswith(".bilibili.com"):
+                name = parts[5].strip()
+                value = parts[6].strip()
+                if name:
+                    pairs[name] = value
+        if pairs:
+            return "; ".join(f"{k}={v}" for k, v in pairs.items())
+    return ""
+
+
+def _parse_bili_room_id(room_url: str) -> str:
+    s = str(room_url or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    candidate = s if "://" in s else f"https://{s}"
+    p = urllib.parse.urlparse(candidate)
+    m = re.search(r"/(\d+)(?:[/?#]|$)", p.path or "")
+    if m:
+        return m.group(1)
+    qs = urllib.parse.parse_qs(p.query or "")
+    for key in ("roomid", "room_id", "id"):
+        vals = qs.get(key)
+        if vals and vals[0].isdigit():
+            return vals[0]
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 1. Bilibili Live 弹幕采集器
+# ---------------------------------------------------------------------------
+
+class BiliDanmakuClient:
+    """B 站直播间实时弹幕采集器（直连 gethistory 轮询，零代理污染）。"""
+
+    platform = "bilibili"
+
+    def __init__(
+        self,
+        room_url: str,
+        on_danmaku,
+        on_status=None,
+        log_fn=None,
+        poll_interval: float = 1.5,
+        timeout: float = 4.0,
+        cookie_header: str = "",
+    ):
+        self.room_url = str(room_url or "").strip()
+        self._on_danmaku = on_danmaku
+        self._on_status = on_status
+        self._log_fn = log_fn
+        self._poll_interval = max(0.5, float(poll_interval))
+        self._timeout = max(1.0, float(timeout))
+        self._cookie_header = str(cookie_header or "").strip()
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._dedupe = _BoundedDedupe(maxlen=500)
+        self.real_room_id: str | None = None
+
+    def _log(self, msg: str) -> None:
+        _safe_call(self._log_fn, f"[弹幕/B站] {msg}")
+
+    def _status(self, msg: str) -> None:
+        _safe_call(self._on_status, msg)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "BiliDanmakuClient":
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop_event.clear()
+            self._dedupe.clear()
+            t = threading.Thread(
+                target=self._run,
+                name="BiliDanmakuClient",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+        return self
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """幂等停止：置位 stop_event 并在 timeout 内回收轮询线程。"""
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=max(0.1, float(timeout)))
+            except Exception:
+                pass
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+
+    def _resolve_real_room(self, rid: str) -> tuple[str, int | None]:
+        url = f"https://api.live.bilibili.com/room/v1/Room/room_init?id={urllib.parse.quote(rid)}"
+        try:
+            data = _http_get_json(
+                url,
+                headers={"Referer": f"https://live.bilibili.com/{rid}"},
+                timeout=self._timeout,
+            )
+            if data.get("code") == 0 and isinstance(data.get("data"), dict):
+                info = data["data"]
+                real_id = str(info.get("room_id") or rid)
+                live_status = info.get("live_status")
+                return real_id, int(live_status) if live_status is not None else None
+        except Exception as exc:
+            self._log(f"room_init 解析失败，回退使用房间号 {rid}：{exc}")
+        return rid, None
+
+    def _poll_history(self, real_rid: str, cookie_hdr: str) -> list[dict]:
+        url = f"https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory?roomid={urllib.parse.quote(real_rid)}"
+        headers = {
+            "Referer": f"https://live.bilibili.com/{real_rid}",
+            "Origin": "https://live.bilibili.com",
+        }
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        data = _http_get_json(url, headers=headers, timeout=self._timeout)
+        if data.get("code") != 0:
+            raise RuntimeError(f"gethistory 返回异常 code={data.get('code')} msg={data.get('message')}")
+        inner = data.get("data")
+        if not isinstance(inner, dict):
+            return []
+        room_msgs = inner.get("room")
+        return room_msgs if isinstance(room_msgs, list) else []
+
+    def _run(self) -> None:
+        rid = _parse_bili_room_id(self.room_url)
+        if not rid:
+            self._status("无法识别 B 站直播间号")
+            self._log(f"无效的 B 站房间链接：{self.room_url}")
+            return
+
+        self._status(f"正在连接 B站直播间 {rid}…")
+        real_rid, live_status = self._resolve_real_room(rid)
+        self.real_room_id = real_rid
+        if self._stop_event.is_set():
+            return
+
+        cookie_hdr = _load_bili_cookie_header(self._cookie_header)
+        connected_msg = (
+            f"B站直播间 {real_rid}（未开播，监听中）"
+            if live_status == 0
+            else f"已连接 B站直播间 {real_rid}"
+        )
+        self._status(connected_msg)
+        self._log(f"开始轮询房间 {real_rid}（原始={rid}，已加载Cookie={'是' if cookie_hdr else '否'}）")
+
+        seeded = False
+        err_streak = 0
+        no_cookie_hinted = False
+
+        while not self._stop_event.is_set():
+            try:
+                raw_items = self._poll_history(real_rid, cookie_hdr)
+                if self._stop_event.is_set():
+                    break
+
+                if err_streak > 0:
+                    err_streak = 0
+                    self._status(connected_msg)
+
+                parsed = []
+                for item in raw_items:
+                    if not isinstance(item, dict):
+                        continue
+                    text = str(item.get("text") or "").strip()
+                    if not text:
+                        continue
+                    timeline = str(item.get("timeline") or "").strip()
+                    uid = str(item.get("uid") or "").strip()
+                    nickname = str(item.get("nickname") or "").strip()
+                    user = nickname or (f"UID:{uid}" if uid else "观众")
+                    key = (timeline, uid, text)
+                    meta = {
+                        "platform": "bilibili",
+                        "room_id": real_rid,
+                        "uid": uid,
+                        "timeline": timeline,
+                        "is_admin": bool(item.get("isadmin")),
+                        "medal": item.get("medal") or [],
+                        "initial": not seeded,
+                    }
+                    parsed.append((key, user, text, meta))
+
+                if not seeded:
+                    # 首次轮询：全部历史键写入去重集合，仅展示最近 3 条，避免旧弹幕刷屏
+                    for key, _u, _t, _m in parsed:
+                        self._dedupe.add(key)
+                    for _key, user, text, meta in parsed[-3:]:
+                        if self._stop_event.is_set():
+                            break
+                        _safe_call(self._on_danmaku, user, text, meta)
+                    seeded = True
+                    if not parsed and not cookie_hdr and live_status == 1 and not no_cookie_hinted:
+                        no_cookie_hinted = True
+                        self._status(f"B站直播间 {real_rid}（未登录Cookie，如无弹幕请先扫码登录）")
+                else:
+                    for key, user, text, meta in parsed:
+                        if self._stop_event.is_set():
+                            break
+                        if self._dedupe.add(key):
+                            _safe_call(self._on_danmaku, user, text, meta)
+
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                err_streak += 1
+                self._log(f"轮询异常（第 {err_streak} 次）：{exc}")
+                if err_streak >= 3:
+                    self._status(f"B站直播间 {real_rid} 连接波动，正在重试…")
+
+            if self._stop_event.wait(self._poll_interval):
+                break
+
+        self._log(f"已停止 B站直播间 {real_rid} 弹幕采集")
+
+
+# ---------------------------------------------------------------------------
+# 2. Douyin Live 弹幕采集器
+# ---------------------------------------------------------------------------
+
+_DOUYIN_LAUNCH_ARGS = [
+    "--mute-audio",
+    "--disable-blink-features=AutomationControlled",
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+
+_DOUYIN_STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+"""
+
+# 注入抖音直播间的 DOM 监听器 + 增量提取函数（幂等可重复调用）
+_DOUYIN_DRAIN_JS = r"""
+() => {
+  const ITEM_SELECTORS = [
+    '[class*="webcast-chatroom___item"]',
+    '[data-e2e="chatroom-item"]',
+    '[class*="webcast-chatroom___list"] > div',
+    '[class*="chatroom___item"]'
+  ];
+  const LIST_SELECTORS = [
+    '[class*="webcast-chatroom___list"]',
+    '[class*="webcast-chatroom"]',
+    '[data-e2e*="chatroom"]'
+  ];
+  const NOISE_RE = /^(欢迎来到直播间|直播间严禁|抖音倡导|绿色直播|系统提示)/;
+
+  if (!window.__livepotDm) {
+    window.__livepotDm = {
+      seen: new WeakSet(),
+      queue: [],
+      observer: null,
+      root: null
+    };
+  }
+  const st = window.__livepotDm;
+
+  const cleanText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  const extractNode = (node) => {
+    if (!node || node.nodeType !== 1 || st.seen.has(node)) return;
+    const rawAll = cleanText(node.innerText || node.textContent || '');
+    if (!rawAll) return;
+
+    let user = '';
+    let text = '';
+
+    const authorEl = node.querySelector(
+      '[class*="webcast-chatroom___author"], [class*="author"], [class*="nickname"], [data-e2e*="user"]'
+    );
+    const contentEl = node.querySelector(
+      '[class*="webcast-chatroom___content"], [class*="content"], [class*="message"], [data-e2e*="content"]'
+    );
+
+    if (authorEl) {
+      user = cleanText(authorEl.innerText || authorEl.textContent || '').replace(/[：:]\s*$/, '');
+    }
+    if (contentEl) {
+      text = cleanText(contentEl.innerText || contentEl.textContent || '');
+      if (user && text.startsWith(user)) {
+        text = text.slice(user.length).replace(/^\s*[：:]\s*/, '').trim();
+      }
+      text = text.replace(/^\s*[：:]\s*/, '').trim();
+    }
+
+    if (!text) {
+      const m = rawAll.match(/^([^：:]{1,40})[：:]\s*(.+)$/);
+      if (m) {
+        user = user || cleanText(m[1]);
+        text = cleanText(m[2]);
+      }
+    }
+
+    st.seen.add(node);
+    if (!text || NOISE_RE.test(text) || NOISE_RE.test(rawAll)) return;
+    if (text.length > 300) text = text.slice(0, 300);
+
+    const nodeId = node.getAttribute('data-id') || node.id || '';
+    st.queue.push({ id: nodeId, user: user || '观众', text });
+    if (st.queue.length > 300) {
+      st.queue.splice(0, st.queue.length - 300);
+    }
+  };
+
+  const scanContainer = (root) => {
+    if (!root || !root.querySelectorAll) return 0;
+    let found = 0;
+    for (const sel of ITEM_SELECTORS) {
+      const nodes = root.querySelectorAll(sel);
+      if (nodes && nodes.length > 0) {
+        found += nodes.length;
+        for (const n of nodes) extractNode(n);
+        break;
+      }
+    }
+    return found;
+  };
+
+  const findChatRoot = () => {
+    for (const sel of LIST_SELECTORS) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  };
+
+  const chatRoot = findChatRoot();
+  const targetRoot = chatRoot || document.body;
+  if (targetRoot && st.root !== targetRoot) {
+    if (st.observer) {
+      try { st.observer.disconnect(); } catch (e) {}
+    }
+    st.root = targetRoot;
+    st.observer = new MutationObserver((mutations) => {
+      for (const mut of mutations) {
+        for (const added of mut.addedNodes) {
+          if (!added || added.nodeType !== 1) continue;
+          let matched = false;
+          for (const sel of ITEM_SELECTORS) {
+            try {
+              if (added.matches && added.matches(sel)) {
+                extractNode(added);
+                matched = true;
+                break;
+              }
+            } catch (e) {}
+          }
+          if (!matched) {
+            scanContainer(added);
+          }
+        }
+      }
+    });
+    try {
+      st.observer.observe(targetRoot, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+
+  const matchedCount = scanContainer(chatRoot || document);
+
+  // 静音并暂停页面视频流，降低无头浏览器 CPU/带宽占用
+  try {
+    document.querySelectorAll('video').forEach((v) => {
+      v.muted = true;
+      if (!v.paused) v.pause();
+    });
+  } catch (e) {}
+
+  // 状态探测（验证码 / 封禁 / 停播）
+  const title = cleanText(document.title || '');
+  const bodySnippet = cleanText((document.body && document.body.innerText) || '').slice(0, 600);
+  const hasCaptchaEl = Boolean(
+    document.querySelector('#captcha_container, [class*="captcha"], iframe[src*="verify"]')
+  );
+  let status = chatRoot || matchedCount > 0 ? 'ok' : 'loading';
+  if (
+    hasCaptchaEl ||
+    /验证码|安全验证|请完成下列验证|滑动拼图|captcha/i.test(title + ' ' + bodySnippet)
+  ) {
+    status = 'captcha';
+  } else if (/直播已结束|主播暂未开播|该直播间已关闭/.test(bodySnippet)) {
+    status = 'offline';
+  } else if (/访问受限|网络异常/.test(bodySnippet) && !chatRoot) {
+    status = 'blocked';
+  }
+
+  const items = st.queue.splice(0, st.queue.length);
+  return { status, items, title };
+}
+"""
+
+
+def _launch_douyin_browser(pw):
+    """按本机 Edge -> Chrome -> 默认 Chromium 顺序启动无头浏览器。"""
+    last_exc = None
+    for kw in ({"channel": "msedge"}, {"channel": "chrome"}, {}):
+        try:
+            return pw.chromium.launch(
+                headless=True,
+                args=_DOUYIN_LAUNCH_ARGS,
+                **kw,
+            )
+        except Exception as exc:
+            last_exc = exc
+    raise RuntimeError(f"启动无头浏览器失败：{last_exc}")
+
+
+class DouyinDanmakuClient:
+    """抖音直播间实时弹幕采集器（独立线程独占 Playwright 无头 Edge）。"""
+
+    platform = "douyin"
+
+    def __init__(
+        self,
+        room_url: str,
+        on_danmaku,
+        on_status=None,
+        log_fn=None,
+        poll_interval: float = 0.8,
+        goto_timeout: float = 25.0,
+    ):
+        self.room_url = str(room_url or "").strip()
+        self._on_danmaku = on_danmaku
+        self._on_status = on_status
+        self._log_fn = log_fn
+        self._poll_interval = max(0.25, float(poll_interval))
+        self._goto_timeout = max(5.0, float(goto_timeout))
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._dedupe = _BoundedDedupe(maxlen=500)
+
+    def _log(self, msg: str) -> None:
+        _safe_call(self._log_fn, f"[弹幕/抖音] {msg}")
+
+    def _status(self, msg: str) -> None:
+        _safe_call(self._on_status, msg)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "DouyinDanmakuClient":
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop_event.clear()
+            self._dedupe.clear()
+            t = threading.Thread(
+                target=self._run,
+                name="DouyinDanmakuClient",
+                daemon=True,
+            )
+            self._thread = t
+            with _ACTIVE_CLIENTS_LOCK:
+                _ACTIVE_DOUYIN_CLIENTS.add(self)
+            t.start()
+        return self
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """幂等停止：在专属线程 finally 中关闭 page/context/browser + pw.stop()，零残留 msedge。"""
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=max(0.2, float(timeout)))
+            except Exception:
+                pass
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+
+    def _run(self) -> None:
+        target_url = self.room_url
+        if not target_url:
+            self._status("无效的抖音直播间链接")
+            return
+        if "://" not in target_url:
+            target_url = f"https://{target_url}"
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:
+            self._log(f"缺少 playwright：{exc}")
+            self._status("抖音实时弹幕需要 playwright，请先安装 playwright")
+            return
+
+        pw = None
+        browser = None
+        context = None
+        page = None
+
+        try:
+            if self._stop_event.is_set():
+                return
+
+            self._status("正在启动无头浏览器连接抖音弹幕…")
+            pw = sync_playwright().start()
+            if self._stop_event.is_set():
+                return
+
+            browser = _launch_douyin_browser(pw)
+            if self._stop_event.is_set():
+                return
+
+            context = browser.new_context(
+                user_agent=UA,
+                locale="zh-CN",
+                viewport={"width": 1280, "height": 800},
+            )
+            context.add_init_script(_DOUYIN_STEALTH_JS)
+            if self._stop_event.is_set():
+                return
+
+            page = context.new_page()
+            self._status("正在打开抖音直播间…")
+            try:
+                page.goto(
+                    target_url,
+                    wait_until="domcontentloaded",
+                    timeout=int(self._goto_timeout * 1000),
+                )
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    return
+                self._log(f"页面导航告警（继续尝试挂载弹幕监听器）：{exc}")
+                self._status("抖音页面加载较慢，仍在尝试监听弹幕…")
+
+            if self._stop_event.is_set():
+                return
+
+            last_state = ""
+            first_batch = True
+            err_streak = 0
+
+            while not self._stop_event.is_set():
+                try:
+                    res = page.evaluate(_DOUYIN_DRAIN_JS)
+                    err_streak = 0
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        break
+                    err_streak += 1
+                    self._log(f"DOM 采样异常（第 {err_streak} 次）：{exc}")
+                    if err_streak >= 5:
+                        self._status("抖音直播页连接已中断，弹幕采集停止")
+                        break
+                    if self._stop_event.wait(self._poll_interval):
+                        break
+                    continue
+
+                if self._stop_event.is_set():
+                    break
+
+                res = res if isinstance(res, dict) else {}
+                state = str(res.get("status") or "loading")
+                items = res.get("items") or []
+
+                if state != last_state:
+                    last_state = state
+                    if state == "ok":
+                        self._status("已连接 抖音直播间弹幕")
+                    elif state == "captcha":
+                        self._status("抖音触发安全验证，暂无法读取实时弹幕")
+                        self._log("检测到抖音安全验证/验证码拦截")
+                    elif state == "blocked":
+                        self._status("抖音访问受限，暂无法读取实时弹幕")
+                        self._log("检测到抖音访问受限提示")
+                    elif state == "offline":
+                        self._status("抖音直播间未开播或已结束")
+                    else:
+                        self._status("正在等待抖音聊天室加载…")
+
+                if items:
+                    normalized = []
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        user = str(it.get("user") or "").strip() or "观众"
+                        text = str(it.get("text") or "").strip()
+                        if not text:
+                            continue
+                        item_id = str(it.get("id") or "").strip()
+                        key = (item_id, user, text) if item_id else (user, text)
+                        normalized.append((key, user, text, item_id))
+
+                    if first_batch:
+                        for key, _u, _t, _iid in normalized:
+                            self._dedupe.add(key)
+                        for _key, user, text, item_id in normalized[-5:]:
+                            if self._stop_event.is_set():
+                                break
+                            _safe_call(
+                                self._on_danmaku,
+                                user,
+                                text,
+                                {
+                                    "platform": "douyin",
+                                    "room_url": target_url,
+                                    "item_id": item_id,
+                                    "initial": True,
+                                },
+                            )
+                        first_batch = False
+                    else:
+                        for key, user, text, item_id in normalized:
+                            if self._stop_event.is_set():
+                                break
+                            if self._dedupe.add(key):
+                                _safe_call(
+                                    self._on_danmaku,
+                                    user,
+                                    text,
+                                    {
+                                        "platform": "douyin",
+                                        "room_url": target_url,
+                                        "item_id": item_id,
+                                        "initial": False,
+                                    },
+                                )
+
+                if self._stop_event.wait(self._poll_interval):
+                    break
+
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._log(f"抖音弹幕线程异常：{exc}")
+                self._status("抖音弹幕连接失败（可能被风控拦截或浏览器异常）")
+        finally:
+            # 严格在创建 Playwright 的同一工作线程中按顺序回收资源，杜绝残留 msedge 进程
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+            self._log("已关闭抖音无头浏览器并停止弹幕采集")
+
+
+def _cleanup_douyin_clients_at_exit() -> None:
+    with _ACTIVE_CLIENTS_LOCK:
+        clients = list(_ACTIVE_DOUYIN_CLIENTS)
+    for client in clients:
+        try:
+            client.stop(timeout=5.0)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_douyin_clients_at_exit)
+
+
+# ---------------------------------------------------------------------------
+# 3. 统一入口
+# ---------------------------------------------------------------------------
+
+class _NoopDanmakuClient:
+    """不支持平台时返回的空操作控制器，提供统一的 .stop() 接口。"""
+
+    platform = "unsupported"
+
+    def __init__(self, room_url: str = ""):
+        self.room_url = room_url
+
+    @property
+    def is_running(self) -> bool:
+        return False
+
+    def start(self) -> "_NoopDanmakuClient":
+        return self
+
+    def stop(self, timeout: float = 0.0) -> None:
+        del timeout
+
+
+def start_danmaku(url: str, on_danmaku, on_status=None, log_fn=None):
+    """根据直播间 URL 自动选择 B 站或抖音弹幕采集器并启动。
+
+    返回具备 `.stop()` 方法的控制器对象；不支持的平台返回空操作控制器。
+    """
+    raw = str(url or "").strip()
+    if raw:
+        candidate = raw if "://" in raw else f"https://{raw}"
+        parsed = urllib.parse.urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+
+        if host == "live.bilibili.com" or host.endswith(".live.bilibili.com"):
+            client = BiliDanmakuClient(
+                raw,
+                on_danmaku=on_danmaku,
+                on_status=on_status,
+                log_fn=log_fn,
+            )
+            return client.start()
+
+        if (
+            host == "live.douyin.com"
+            or host.endswith(".live.douyin.com")
+            or ("douyin.com" in host and "/follow/live" in path)
+        ):
+            client = DouyinDanmakuClient(
+                raw,
+                on_danmaku=on_danmaku,
+                on_status=on_status,
+                log_fn=log_fn,
+            )
+            return client.start()
+
+    _safe_call(on_status, "当前平台暂不支持实时弹幕（已支持 B站 / 抖音直播）")
+    return _NoopDanmakuClient(raw)
+
+
+# ---------------------------------------------------------------------------
+# 4. 置顶半透明侧边弹幕浮窗（DanmakuOverlay）
+# ---------------------------------------------------------------------------
+
+def _apply_win32_click_through(hwnd_val: int, enabled: bool) -> bool:
+    """使用 64 位安全的 Win32 ctypes 调用切换 WS_EX_LAYERED | WS_EX_TRANSPARENT。"""
+    if os.name != "nt" or not hwnd_val:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+        long_ptr = ctypes.c_ssize_t
+
+        get_parent = user32.GetParent
+        get_parent.argtypes = [ctypes.c_void_p]
+        get_parent.restype = ctypes.c_void_p
+
+        if is_64bit and hasattr(user32, "GetWindowLongPtrW") and hasattr(user32, "SetWindowLongPtrW"):
+            get_long = user32.GetWindowLongPtrW
+            set_long = user32.SetWindowLongPtrW
+        else:
+            get_long = user32.GetWindowLongW
+            set_long = user32.SetWindowLongW
+
+        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_long.restype = long_ptr
+        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, long_ptr]
+        set_long.restype = long_ptr
+
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        set_window_pos.restype = ctypes.c_int
+
+        parent_hwnd = get_parent(ctypes.c_void_p(hwnd_val))
+        target_hwnd = ctypes.c_void_p(parent_hwnd if parent_hwnd else hwnd_val)
+
+        style = int(get_long(target_hwnd, GWL_EXSTYLE))
+        if enabled:
+            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+
+        set_long(target_hwnd, GWL_EXSTYLE, new_style)
+        set_window_pos(
+            target_hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        return True
+    except Exception:
+        return False
+
+
+class DanmakuOverlay:
+    """置顶半透明侧边实时弹幕浮窗（默认停靠屏幕右侧中部，不与底部字幕窗冲突）。"""
+
+    MAX_LINES = 120
+
+    def __init__(
+        self,
+        parent=None,
+        font_size=13,
+        opacity=0.78,
+        width=360,
+        height=440,
+        on_close=None,
+    ):
+        self._owns_root = parent is None
+        self._tk_thread_id = threading.get_ident()
+        self.win = tk.Tk() if self._owns_root else tk.Toplevel(parent)
+        self._on_close = on_close
+        self._closed = False
+        self._destroyed = False
+        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._poll_after_id = None
+        self._font_size = max(9, min(32, int(font_size or 13)))
+        self._opacity = max(0.20, min(1.0, float(opacity if opacity is not None else 0.78)))
+        self._width = max(220, int(width or 360))
+        self._height = max(180, int(height or 440))
+        self._click_through = False
+        self._drag_x = 0
+        self._drag_y = 0
+        self._dragging = False
+
+        self.win.title("LivePot 实时弹幕")
+        self.win.overrideredirect(True)
+        self.win.configure(bg="#101010")
+        try:
+            self.win.wm_attributes("-topmost", True)
+            self.win.wm_attributes("-alpha", self._opacity)
+        except Exception:
+            pass
+
+        self._container = tk.Frame(
+            self.win,
+            bg="#101010",
+            highlightbackground="#282828",
+            highlightthickness=1,
+        )
+        self._container.pack(fill="both", expand=True)
+
+        # 顶部极简控制条：状态 + [A-] [A+] [清空] [穿透:关] [×]
+        self._bar = tk.Frame(self._container, bg="#181818", padx=8, pady=4)
+        self._bar.pack(fill="x")
+
+        self._status_lbl = tk.Label(
+            self._bar,
+            text="LivePot 实时弹幕准备中…",
+            fg="#A0A0A0",
+            bg="#181818",
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+        )
+        self._status_lbl.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        btn_style = dict(
+            bg="#262626",
+            fg="#DCDCDC",
+            activebackground="#3E3E3E",
+            activeforeground="#FFFFFF",
+            bd=0,
+            padx=5,
+            pady=1,
+            font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+        )
+        tk.Button(
+            self._bar,
+            text="A-",
+            command=lambda: self.set_font(self._font_size - 1),
+            **btn_style,
+        ).pack(side="left", padx=1)
+        tk.Button(
+            self._bar,
+            text="A+",
+            command=lambda: self.set_font(self._font_size + 1),
+            **btn_style,
+        ).pack(side="left", padx=1)
+        tk.Button(
+            self._bar,
+            text="清空",
+            command=self.clear,
+            **btn_style,
+        ).pack(side="left", padx=1)
+        self._ct_btn = tk.Button(
+            self._bar,
+            text="穿透:关",
+            command=self.toggle_click_through,
+            **btn_style,
+        )
+        self._ct_btn.pack(side="left", padx=1)
+        tk.Button(
+            self._bar,
+            text="×",
+            command=self.close,
+            **btn_style,
+        ).pack(side="left", padx=(1, 0))
+
+        # 弹幕滚动区域（只读，最多保留 120 行）
+        body = tk.Frame(self._container, bg="#101010", padx=6, pady=4)
+        body.pack(fill="both", expand=True)
+
+        self._scrollbar = tk.Scrollbar(body, orient="vertical", width=10)
+        self._scrollbar.pack(side="right", fill="y")
+
+        self._text = tk.Text(
+            body,
+            width=1,
+            height=1,
+            bg="#101010",
+            fg="#F2F2F2",
+            insertbackground="#F2F2F2",
+            selectbackground="#2C4A63",
+            selectforeground="#FFFFFF",
+            bd=0,
+            highlightthickness=0,
+            wrap="word",
+            state="disabled",
+            cursor="arrow",
+            spacing1=2,
+            spacing3=2,
+            font=("Microsoft YaHei UI", self._font_size),
+            yscrollcommand=self._scrollbar.set,
+        )
+        self._text.pack(side="left", fill="both", expand=True)
+        self._scrollbar.config(command=self._text.yview)
+
+        self._configure_text_tags()
+
+        # 支持拖动移动窗口
+        for widget in (self.win, self._container, self._bar, self._status_lbl, self._text):
+            widget.bind("<ButtonPress-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._on_drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
+
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self._dock_right_middle()
+        self._schedule_poll()
+
+    def _is_ui_thread(self) -> bool:
+        return threading.get_ident() == self._tk_thread_id
+
+    def _schedule_poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._poll_after_id = self.win.after(20, self._poll_ui_queue)
+        except Exception:
+            self._poll_after_id = None
+
+    def _poll_ui_queue(self) -> None:
+        self._poll_after_id = None
+        if self._closed:
+            self._destroy_now()
+            return
+        self._drain_ui_queue()
+        self._schedule_poll()
+
+    def _drain_ui_queue(self) -> None:
+        if self._closed:
+            return
+        pending_msgs: list[tuple[str, str]] = []
+
+        def _flush_msgs() -> None:
+            if not pending_msgs or self._closed:
+                return
+            try:
+                self._text.config(state="normal")
+                for u, t in pending_msgs:
+                    if u:
+                        self._text.insert("end", f"{u}: ", "user")
+                    self._text.insert("end", f"{t}\n", "msg")
+                # 每条弹幕占 1 逻辑行；end-1c 为 "<行数+1>.0"
+                total_lines = int(self._text.index("end-1c").split(".")[0]) - 1
+                if total_lines > self.MAX_LINES:
+                    excess = total_lines - self.MAX_LINES
+                    self._text.delete("1.0", f"{excess + 1}.0")
+                self._text.see("end")
+                self._text.config(state="disabled")
+            except Exception:
+                pass
+            pending_msgs.clear()
+
+        while not self._closed:
+            try:
+                item = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] == "push":
+                pending_msgs.append((item[1], item[2]))
+            else:
+                _flush_msgs()
+                try:
+                    item[1]()
+                except Exception:
+                    pass
+        _flush_msgs()
+
+    def _run_ui(self, fn) -> None:
+        """无死锁线程安全投递：非 UI 线程仅入无锁队列，UI 线程用 after(0, ...) 立即派发。"""
+        if self._closed:
+            return
+        self._ui_queue.put(("fn", fn))
+        if self._is_ui_thread():
+            try:
+                self.win.after(0, self._drain_ui_queue)
+            except Exception:
+                pass
+
+    def _configure_text_tags(self) -> None:
+        self._text.config(font=("Microsoft YaHei UI", self._font_size))
+        self._text.tag_configure(
+            "user",
+            foreground="#66CCFF",
+            font=("Microsoft YaHei UI", self._font_size, "bold"),
+        )
+        self._text.tag_configure(
+            "msg",
+            foreground="#F2F2F2",
+            font=("Microsoft YaHei UI", self._font_size),
+        )
+
+    def _dock_right_middle(self) -> None:
+        """默认停靠在屏幕右侧中部，避开底部居中的 CaptionWindow。"""
+        try:
+            self.win.update_idletasks()
+            sw = max(320, self.win.winfo_screenwidth())
+            sh = max(240, self.win.winfo_screenheight())
+            w = min(self._width, max(220, sw - 20))
+            h = min(self._height, max(180, sh - 160))
+            px = max(0, sw - w - 24)
+            py = max(24, (sh - h) // 2 - 36)
+            if sh >= h + 180:
+                py = min(py, sh - h - 160)
+            py = max(0, min(py, max(0, sh - h)))
+            geo = f"{w}x{h}+{px}+{py}"
+            try:
+                self.win.wm_attributes("-alpha", 0.0)
+            except Exception:
+                pass
+            self.win.geometry(geo)
+            self.win.update()
+            self.win.geometry(geo)
+            try:
+                self.win.wm_attributes("-alpha", self._opacity)
+            except Exception:
+                pass
+            self._keep_topmost()
+        except Exception:
+            pass
+
+    def _keep_topmost(self) -> None:
+        try:
+            self.win.wm_attributes("-topmost", True)
+            self.win.lift()
+        except Exception:
+            pass
+
+    def _start_drag(self, event) -> None:
+        self._dragging = True
+        self._drag_x = event.x_root - self.win.winfo_x()
+        self._drag_y = event.y_root - self.win.winfo_y()
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging or self._closed:
+            return
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        try:
+            sw = max(320, self.win.winfo_screenwidth())
+            sh = max(240, self.win.winfo_screenheight())
+            ww = self.win.winfo_width()
+            if ww <= 10:
+                ww = self._width
+            x = max(-ww + 60, min(x, sw - 60))
+            y = max(0, min(y, sh - 36))
+            self.win.geometry(f"+{int(x)}+{int(y)}")
+        except Exception:
+            pass
+
+    def _end_drag(self, event=None) -> None:
+        del event
+        self._dragging = False
+
+    def push(self, user: str, text: str, meta=None) -> None:
+        """线程安全：追加一条弹幕并保持最多 120 行（UI 线程 after(0, ...) 立即刷新，后台线程零阻塞入队）。"""
+        del meta
+        if self._closed:
+            return
+        u = re.sub(r"[\r\n]+", " ", str(user or "")).strip()
+        t = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+        if not t and not u:
+            return
+        self._ui_queue.put(("push", u, t))
+        if self._is_ui_thread():
+            try:
+                self.win.after(0, self._drain_ui_queue)
+            except Exception:
+                pass
+
+    def set_status(self, msg: str) -> None:
+        """线程安全：更新顶部状态标签。"""
+        text = re.sub(r"[\r\n]+", " ", str(msg or "")).strip()
+
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self._status_lbl.config(text=text)
+            except Exception:
+                pass
+
+        self._run_ui(_apply)
+
+    def set_font(self, px: int) -> int:
+        """调整弹幕字体字号（9~32 px），线程安全。"""
+        size = max(9, min(32, int(px)))
+        self._font_size = size
+
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self._configure_text_tags()
+            except Exception:
+                pass
+
+        if self._is_ui_thread():
+            self._drain_ui_queue()
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return self._font_size
+
+    def set_opacity(self, a: float) -> float:
+        """调整窗口透明度（0.20~1.00），线程安全。"""
+        alpha = max(0.20, min(1.0, float(a)))
+        self._opacity = alpha
+
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self.win.wm_attributes("-alpha", self._opacity)
+            except Exception:
+                pass
+
+        if self._is_ui_thread():
+            self._drain_ui_queue()
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return self._opacity
+
+    def toggle_click_through(self, enabled=None) -> bool:
+        """切换 Windows 鼠标穿透（WS_EX_LAYERED | WS_EX_TRANSPARENT，64 位 ctypes）。"""
+        target = (not self._click_through) if enabled is None else bool(enabled)
+        self._click_through = target
+
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self._ct_btn.config(text=f"穿透:{'开' if self._click_through else '关'}")
+                self.win.update_idletasks()
+                _apply_win32_click_through(int(self.win.winfo_id()), self._click_through)
+            except Exception:
+                pass
+
+        if self._is_ui_thread():
+            self._drain_ui_queue()
+            _apply()
+        else:
+            self._run_ui(_apply)
+        return self._click_through
+
+    def clear(self) -> None:
+        """清空当前弹幕显示区，线程安全。"""
+        def _apply():
+            if self._closed:
+                return
+            try:
+                self._text.config(state="normal")
+                self._text.delete("1.0", "end")
+                self._text.config(state="disabled")
+            except Exception:
+                pass
+
+        if self._is_ui_thread():
+            self._drain_ui_queue()
+            _apply()
+        else:
+            self._run_ui(_apply)
+
+    def close(self) -> None:
+        """幂等关闭弹幕窗并触发 on_close 回调。"""
+        if self._closed:
+            return
+        self._closed = True
+        cb = self._on_close
+        self._on_close = None
+        _safe_call(cb)
+
+        if self._is_ui_thread():
+            self._destroy_now()
+
+    def _destroy_now(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        if self._poll_after_id is not None:
+            try:
+                self.win.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        try:
+            if self._owns_root:
+                self.win.quit()
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def mainloop(self) -> None:
+        if self._owns_root and not self._closed:
+            self.win.mainloop()
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 2:
+        print("用法: python -X utf8 danmaku.py <B站或抖音直播间URL>")
+        raise SystemExit(1)
+
+    target = sys.argv[1]
+    ctrl_box: dict = {"ctrl": None}
+
+    def _on_close():
+        c = ctrl_box.get("ctrl")
+        if c is not None:
+            c.stop()
+
+    overlay = DanmakuOverlay(on_close=_on_close)
+    ctrl_box["ctrl"] = start_danmaku(
+        target,
+        on_danmaku=overlay.push,
+        on_status=overlay.set_status,
+        log_fn=print,
+    )
+    overlay.mainloop()
