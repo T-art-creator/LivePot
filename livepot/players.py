@@ -496,7 +496,12 @@ def _download_vod(url, quality_name, proxy=None, dest=None, stall_timeout=45.0):
 
 
 def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None):
-    """点播极速秒开模式：本地 MPEG-DASH .mpd / HTTP Range 代理 → PotPlayer（~1.5s 秒开且可自由拖动进度条）。"""
+    """点播极速秒开模式：已缓存优先零等待本地续播，未缓存走本地 MPEG-DASH .mpd / HTTP Range 代理（~2~3s 秒开且可拖动）。"""
+    dest = positions._cache_file(url, quality_name or "best")
+    has_part = any(dest.parent.glob(f"{dest.stem}*.part")) if dest.parent.exists() else False
+    if dest.exists() and dest.stat().st_size >= 1024 and not has_part:
+        config.log(f"命中本地完整缓存：{dest.name}，秒开本地文件并启用 PotPlayer 续播。")
+        return _play_vod_cache(url, quality_name, proxy, on_done, force=True, on_error=on_error)
 
     def _run():
         try:
@@ -891,11 +896,11 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
                 return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error))
             except Exception as exc:
                 config.log(f"抖音直取失败（{exc}），改走 yt-dlp。")
-        mode = str(config._load_config().get("vod_mode") or "cache").lower()
-        if mode == "cache":
-            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error))
+        mode = str(config._load_config().get("vod_mode") or "stream").lower()
         if mode == "stream":
             return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error))
+        if mode == "cache":
+            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error))
         try:
             return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
         except Exception as exc:

@@ -381,7 +381,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "2.1.0")
+        self.assertEqual(LP.VERSION, "2.2.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -634,7 +634,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "2.1.0")
+        self.assertEqual(LP.VERSION, "2.2.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -775,6 +775,70 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertEqual(len(captured_cmds), 1)
         self.assertIn("--player-args", captured_cmds[0])
         self.assertEqual(captured_cmds[0][captured_cmds[0].index("--player-args") + 1], "/new {playerinput}")
+
+    def test_v220_stream_default_cache_first_cpu_threads_and_ollama_neg_cache(self):
+        # 1) _optimal_cpu_threads 返回合理物理核区间 [4, 8]，且传给 WhisperModel
+        th = asr_engine._optimal_cpu_threads()
+        self.assertGreaterEqual(th, 4)
+        self.assertLessEqual(th, 8)
+        asr_engine.clear_model_caches()
+        seen_kw = []
+
+        class _FakeWhisperWithThreads:
+            def __init__(self, model_name, device="cpu", compute_type="int8",
+                         local_files_only=False, cpu_threads=0):
+                seen_kw.append((device, local_files_only, cpu_threads))
+
+        fake_fw = type(sys)("faster_whisper")
+        fake_fw.WhisperModel = _FakeWhisperWithThreads
+        try:
+            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw}), \
+                 mock.patch.object(asr_engine, "_cuda_runtime_ready", return_value=(False, "missing")):
+                asr_engine.Transcriber(model_name="small.en", device="auto").ensure_loaded()
+                self.assertEqual(seen_kw, [("cpu", True, th)])
+
+            # 2) Ollama 30s 负缓存：首次 TCP 失败后，第二次普通初始化直接跳过 TCP；force_probe=True 必重探
+            tcp_calls = [0]
+
+            def _fake_tcp(self_tr, url, timeout=0.5):
+                tcp_calls[0] += 1
+                return False
+
+            with mock.patch.object(asr_engine.Translator, "_fast_tcp_check", _fake_tcp):
+                t1 = asr_engine.Translator(cfg={"translator": "ollama"})
+                self.assertFalse(t1._probe_ollama())
+                self.assertEqual(tcp_calls[0], 1)
+
+                t2 = asr_engine.Translator(cfg={"translator": "ollama"})
+                self.assertFalse(t2._probe_ollama())
+                self.assertEqual(tcp_calls[0], 1)  # 命中 30s 负缓存，零等待
+
+                t3 = asr_engine.Translator(cfg={"translator": "ollama"}, force_probe=True)
+                self.assertFalse(t3._probe_ollama())
+                self.assertEqual(tcp_calls[0], 2)  # force_probe 强制实时重探
+        finally:
+            asr_engine.clear_model_caches()
+
+        # 3) _play_vod_stream 若命中本地完整缓存，优先委托 _play_vod_cache 秒开并支持 PotPlayer 续播
+        with tempfile.TemporaryDirectory() as td:
+            fake_cache = pathlib.Path(td) / "bilibili_best_cached.mp4"
+            fake_cache.write_bytes(b"M" * 4096)
+            with mock.patch.object(LP.positions, "_cache_file", return_value=fake_cache), \
+                 mock.patch.object(LP.players, "_play_vod_cache", return_value="vod-cache-file") as m_cache:
+                route = LP.players._play_vod_stream("https://www.bilibili.com/video/BV1test", "best", None)
+            self.assertEqual(route, "vod-cache-file")
+            self.assertEqual(m_cache.call_count, 1)
+
+        # 4) 默认 vod_mode 为 stream（极速秒开），且心跳收紧至 250ms
+        with mock.patch.object(LP.config, "_load_config", return_value={}), \
+             mock.patch.object(LP.config, "POTPLAYER", "PotPlayerMini64.exe"), \
+             mock.patch.object(LP.players, "_play_vod_stream", return_value="vod-dash-stream") as m_stream, \
+             mock.patch.object(LP.positions, "record_history"):
+            r_def = LP.play("https://www.bilibili.com/video/BV1GJ411x7h7", "1080P")
+        self.assertEqual(r_def, "vod-dash-stream")
+        self.assertEqual(m_stream.call_count, 1)
+        self.assertEqual(caption_window.TOPMOST_HEARTBEAT_MS, 250)
+        self.assertEqual(danmaku.TOPMOST_HEARTBEAT_MS, 250)
 
 
 if __name__ == "__main__":

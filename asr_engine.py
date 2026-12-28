@@ -176,18 +176,27 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _MODEL_CACHE_LOCK = threading.Lock()
 _WHISPER_MODEL_CACHE = {}   # (model_name, device, compute_type) -> WhisperModel
 _ARGOS_ENGINE_CACHE = {}    # (model_dir, sp_model_path) -> _DirectArgosEngine
+_OLLAMA_DOWN_CACHE = {}     # base_url -> monotonic_ts (30s negative cache, bypassed by force_probe)
+_OLLAMA_DOWN_TTL = 30.0
 _CUDA_READY_LOCK = threading.Lock()
 _CUDA_READY_CACHE = None    # None | (bool, str)
 _PREWARM_LOCK = threading.Lock()
 _PREWARM_IN_FLIGHT = set()
 
 
+def _optimal_cpu_threads():
+    """返回 CPU 推理最优线程数（物理核心近似值，避免默认 4 线程浪费多核性能，也避免超线程争抢）。"""
+    cnt = os.cpu_count() or 4
+    return max(4, min(8, cnt // 2 if cnt >= 8 else cnt))
+
+
 def clear_model_caches():
-    """清空进程内 Whisper / Argos 模型缓存与 CUDA 探测缓存（释放显存/内存或供测试隔离）。"""
+    """清空进程内 Whisper / Argos 模型缓存、Ollama 负缓存与 CUDA 探测缓存（释放显存/内存或供测试隔离）。"""
     global _CUDA_READY_CACHE
     with _MODEL_CACHE_LOCK:
         _WHISPER_MODEL_CACHE.clear()
         _ARGOS_ENGINE_CACHE.clear()
+        _OLLAMA_DOWN_CACHE.clear()
     with _CUDA_READY_LOCK:
         _CUDA_READY_CACHE = None
 
@@ -781,26 +790,39 @@ class Transcriber:
 
         t0 = time.monotonic()
         m = None
+        extra_kw = {"cpu_threads": _optimal_cpu_threads()} if device == "cpu" else {}
         # 1) 优先零联网直载本地 HuggingFace 缓存（避免每次启动连 Hub 卡数秒到数十秒）
         try:
-            m = WhisperModel(
-                self.model_name,
-                device=device,
-                compute_type=compute_type,
-                local_files_only=True,
-            )
+            try:
+                m = WhisperModel(
+                    self.model_name,
+                    device=device,
+                    compute_type=compute_type,
+                    local_files_only=True,
+                    **extra_kw,
+                )
+            except TypeError:
+                try:
+                    m = WhisperModel(
+                        self.model_name,
+                        device=device,
+                        compute_type=compute_type,
+                        local_files_only=True,
+                    )
+                except TypeError:
+                    m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
             dt = time.monotonic() - t0
             self.log(f"语音模型本地直载完成：{self.model_name}（{device} / {compute_type}，{dt:.2f}s）")
-        except TypeError:
-            # 极旧版本 faster-whisper 不支持 local_files_only 参数时回退默认构造
-            m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
         except Exception as local_exc:
             # 本地尚未下载该模型时才联网拉取；若明确为 CUDA 运行库报错则直接上抛回退 CPU
             low = str(local_exc).lower()
             if device == "cuda" and any(k in low for k in ("cuda", "cublas", "cudnn", "nvrtc", "gpu")):
                 raise
             self.log(f"本地未缓存 {self.model_name}，尝试联网下载（首次较慢）…")
-            m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
+            try:
+                m = WhisperModel(self.model_name, device=device, compute_type=compute_type, **extra_kw)
+            except TypeError:
+                m = WhisperModel(self.model_name, device=device, compute_type=compute_type)
             dt = time.monotonic() - t0
             self.log(f"语音模型下载并加载完成：{self.model_name}（{device} / {compute_type}，{dt:.2f}s）")
 
@@ -978,7 +1000,7 @@ class Translator:
     """英→中翻译器，四级回退：ollama -> http(OpenAI兼容) -> argos(离线) -> none(仅英文)。"""
 
     def __init__(self, cfg=None, log_fn=None, status_fn=None, custom_fn=None,
-                 init_timeout=20.0, cache_dir=None):
+                 init_timeout=20.0, cache_dir=None, force_probe=False):
         self.cfg = merge_translate_cfg(cfg)
         self.log = log_fn or (lambda msg: None)
         self.status = status_fn or (lambda msg: None)
@@ -986,6 +1008,7 @@ class Translator:
         self.init_timeout = max(2.0, float(init_timeout))
         self.cache_dir = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
         self.argos_ready_file = self.cache_dir / "argos_ready.json"
+        self.force_probe = bool(force_probe)
 
         self.backend = "none"
         self.backend_detail = ""
@@ -1012,8 +1035,15 @@ class Translator:
     def _probe_ollama(self, deadline=None):
         base = (self.cfg.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
         model = (self.cfg.get("ollama_model") or "qwen2.5:7b-instruct").strip()
+        if not self.force_probe:
+            with _MODEL_CACHE_LOCK:
+                down_ts = _OLLAMA_DOWN_CACHE.get(base, 0.0)
+            if down_ts and (time.monotonic() - down_ts) < _OLLAMA_DOWN_TTL:
+                return False
         self.status("正在检测本地 Ollama 服务…")
         if _is_local_url(base) and not self._fast_tcp_check(base, timeout=0.45):
+            with _MODEL_CACHE_LOCK:
+                _OLLAMA_DOWN_CACHE[base] = time.monotonic()
             return False
         rem = 1.8 if deadline is None else max(0.3, min(1.8, deadline - time.monotonic()))
         try:
@@ -1029,10 +1059,14 @@ class Translator:
             if model not in models and not any(m.startswith(model.split(":")[0]) for m in models):
                 self.log(f"Ollama 未找到模型 {model}（已有：{', '.join(models[:3])}），尝试下一级。")
                 return False
+            with _MODEL_CACHE_LOCK:
+                _OLLAMA_DOWN_CACHE.pop(base, None)
             self.backend = "ollama"
             self.backend_detail = f"{base} ({model})"
             return True
         except Exception:
+            with _MODEL_CACHE_LOCK:
+                _OLLAMA_DOWN_CACHE[base] = time.monotonic()
             return False
 
     def _probe_http(self, deadline=None):
@@ -1401,6 +1435,7 @@ def test_translator_backend(cfg=None, timeout=15.0, sample_en="Hello, live trans
         cfg=cfg,
         log_fn=lambda m: logs.append(m),
         init_timeout=timeout,
+        force_probe=True,
     )
     backend = tr.init_backend()
     init_ms = (time.monotonic() - t0) * 1000.0

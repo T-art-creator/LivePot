@@ -2,6 +2,20 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.0] — 2026-12-28
+
+### 产品体验深度打磨（极速默认策略 + 识别再提速 30% + 双版便携包刷新）
+- **点播默认升级为「极速秒开（边播可拖）」+ 已缓存自动优先续播（`livepot/players.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 默认 `vod_mode` 切换为 `stream`（界面「极速秒开（边播可拖）」）：新链接粘贴即享 `~2–3s` 本地 MPEG-DASH `.mpd` 秒开且可自由拖动进度条，彻底免除长视频 90 秒整片下载等待；
+  - 若目标视频在 `cache\` 已存在完整本地缓存，`_play_vod_stream()` 自动 `<1ms` 秒开本地文件并保留 PotPlayer `[RememberFiles]` 跨次续播与 `start_sec` 字幕同步。
+- **实时翻译推理再提速 30% + 热启动 `0.0ms`（`asr_engine.py`）**：
+  - 新增 `_optimal_cpu_threads()` 自动按物理核配置 Whisper CPU 线程数（8 核机器由 4 线程升至 8 线程），单句 ASR 耗时由 `2.2s` 降至 **`1.41–1.48s`**（冷启就绪降至 **`2.80s`**，首条字幕 **`4.99s`** 上屏）；
+  - 新增 Ollama 30 秒负缓存（`test_translator_backend()` 透传 `force_probe=True` 实时探测不受影响），同进程热启翻译由 `469ms` 降至 **`0.0ms`** 瞬开。
+- **交互与全屏保活再收紧（`livepot/gui.py` + `caption_window.py` + `danmaku.py`）**：
+  - 输入框绑定 `<<Paste>>`（`Ctrl+V` 粘贴自动清洗分享口令 / B 站 `spm_id_from` 追踪参数并静默后台预热 B 站 DASH 元数据，点击播放解析零等待）；
+  - 字幕窗与弹幕窗全屏置顶心跳由 `400ms` 收紧至 **`250ms`**，点击全屏 PotPlayer 暂停/拖动后浮窗瞬回置顶且不抢焦点。
+- **测试与双便携包更新**：离线单元测试扩充至 **46 项**；重打 `v2.2.0` 全功能版与 `-Lite` 轻量版绿色便携 zip 并通过 12 项冻结冒烟验证。
+
 ## [2.1.0] — 2026-12-28
 
 ### 修复与提速（三大实测痛点专项治理）

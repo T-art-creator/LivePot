@@ -276,13 +276,13 @@ def run_gui(force_new=False):
     qr_btn = ttk.Button(opt, text="扫码登录")
     qr_btn.pack(side="left", padx=(6, 0))
     ttk.Label(opt, text="点播：").pack(side="left", padx=(10, 0))
-    _vm = str(config._load_config().get("vod_mode") or "cache").lower()
+    _vm = str(config._load_config().get("vod_mode") or "stream").lower()
     _vod_mode_labels = {
-        "cache": "先下载（可拖可续播）",
         "stream": "极速秒开（边播可拖）",
+        "cache": "先下载（离线缓存+续播）",
         "pipe": "边下边播（管道兜底）",
     }
-    vod_var = tk.StringVar(value=_vod_mode_labels.get(_vm, _vod_mode_labels["cache"]))
+    vod_var = tk.StringVar(value=_vod_mode_labels.get(_vm, _vod_mode_labels["stream"]))
     vod_box = ttk.Combobox(opt, textvariable=vod_var, width=20, state="readonly",
                            values=list(_vod_mode_labels.values()))
     vod_box.pack(side="left", padx=(0, 6))
@@ -1655,6 +1655,26 @@ def run_gui(force_new=False):
             last_clip_seen["url"] = u
             status_var.set(f"检测到剪贴板链接（{router.platform_name(router.detect_platform(u))}），点「粘贴」即可获取画质")
 
+    def _on_url_paste(_event=None):
+        def _after_paste():
+            raw = url_var.get().strip()
+            if not raw:
+                return
+            u = router.normalize_url(raw)
+            if u and u != raw:
+                url_var.set(u)
+            if u and router.needs_proxy(u) and not proxy_var.get():
+                proxy_var.set(True)
+            # 对 B 站点播链接静默后台预热元数据与 DASH 地址，点击播放时 0ms 解析直出
+            if u and router.detect_platform(u) == "bilibili" and "/video/BV" in u:
+                def _prefetch(target_u=u):
+                    try:
+                        quality._ytdlp_info(target_u, None)
+                    except Exception:
+                        pass
+                threading.Thread(target=_prefetch, daemon=True).start()
+        root.after(20, _after_paste)
+
     # --- 收藏操作（支持搜索过滤、分组与开播状态雷达）---
     def _refresh_fav_list(*_):
         fav_list.delete(0, "end")
@@ -2081,6 +2101,7 @@ def run_gui(force_new=False):
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())
+    url_entry.bind("<<Paste>>", _on_url_paste)
     root.bind("<F5>", lambda e: _do_fetch())
     root.bind("<Control-Return>", lambda e: _do_play())
     root.bind("<Control-d>", lambda e: _toggle_theme())

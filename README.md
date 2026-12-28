@@ -18,7 +18,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 能力 | 说明 |
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
-| 点播视频 | B站视频（含多P选集与自动连播）与番剧（`ep`/`ss` 选集连播）、YouTube 视频；支持跨平台自定义队列连播（`--queue-file` / GUI「队列连播…」）；支持「先下载（8线程多线程缓存+续播）」「极速秒开（本地 MPEG-DASH 边播可拖）」「边下边播（管道）」三模式，**进度条可随意拖动** |
+| 点播视频 | B站视频（含多P选集与自动连播）与番剧（`ep`/`ss` 选集连播）、YouTube 视频；支持跨平台自定义队列连播（`--queue-file` / GUI「队列连播…」）；默认「极速秒开（本地 MPEG-DASH 边播可拖，已缓存自动走本地续播）」，可选「先下载（8线程离线缓存+续播）」与「边下边播（管道）」，**进度条可随意拖动** |
 | 抖音视频 | 直接粘 `www.douyin.com/video/<id>`、带 `modal_id=` 的残缺链接或主页/合集链接；本机常驻 Edge 预热池抓真实档位（连续解析 ~3 秒、无需 cookie），本地代理播放可拖进度条 |
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
@@ -84,7 +84,7 @@ python LivePot.pyw --diagnose --out report.md
 # 检查 B 站登录态 / 大会员
 python LivePot.pyw --check-login
 
-# 点播模式：cache（默认，8线程先下载可拖可续播）/ stream（极速秒开，本地 DASH 边播可拖）/ pipe（管道兜底）
+# 点播模式：stream（默认，本地 DASH 极速秒开且可拖，已缓存自动走本地续播）/ cache（8线程离线缓存+续播）/ pipe（管道兜底）
 python LivePot.pyw --vod-mode stream
 
 # 开启实时翻译（英→中）独立双语字幕窗
@@ -120,7 +120,7 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--auto-next` | B 站多 P 视频或番剧播完当前集后自动连播下一集（可配合 `--part-end M` 指定结束集号） |
 | `--queue-file 文件` | 读取跨平台链接清单文件（支持分享口令与注释）按顺序依次连播 |
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
-| `--vod-mode {cache,stream,pipe}` | 点播播放方式：`cache` 8线程先缓存再播（可拖可续播，默认）/ `stream` 本地 MPEG-DASH 极速秒开（边播可拖）/ `pipe` 边下边播管道兜底 |
+| `--vod-mode {stream,cache,pipe}` | 点播播放方式：`stream` 本地 MPEG-DASH 极速秒开（默认，已缓存自动走本地续播，未缓存 ~2–3s 可拖起播）/ `cache` 8线程离线缓存+续播 / `pipe` 管道兜底 |
 | `--record [路径]` | 零转码（`-c copy`）同步录制当前直播到 `.ts`（默认保存到 `recordings\`；配 `--record-mp4` 自动无损封 `.mp4`） |
 | `--translate` | 开启实时多语译中字幕（独立置顶无边框字幕窗；支持 500 条历史搜索与导出） |
 | `--danmaku` | 开启右侧置顶半透明直播弹幕浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播；配 `--danmaku-out` 导出 `.ass`/`.txt`） |
@@ -138,8 +138,8 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 
 **为什么要先缓存**：PotPlayer 从管道（stdin）读的流是"无头无尾"的，拖动进度条没有意义。LivePot 0.3.0 起，点播默认先由 yt-dlp 把音视频合并下载到 `cache\`，再让 PotPlayer 打开这个本地文件 —— 于是**进度条、暂停、快进、倍速全都正常**。
 
-- 界面右上「点播：先下载（可拖可续播）／极速秒开（边播可拖）／边下边播（管道兜底）」可切换，等价于 `--vod-mode {cache,stream,pipe}`。
-- 2.1.0 起：`cache` 模式支持已缓存文件 `<1ms` 秒命中、B 站官方接口 `~0.2s` 极速解析（自动过滤 `spm_id_from`/`vd_source` 防重复下载）与 8 线程并发下载；急看长视频可切 `stream` 模式由本地 MPEG-DASH `.mpd` 代理 `~1–2s` 秒开且可拖进度条；全部 PotPlayer 启动自动附带 `/new` 避免新版单实例 `[-]` 报错。
+- 界面右上「点播：极速秒开（边播可拖）／先下载（离线缓存+续播）／边下边播（管道兜底）」可切换，等价于 `--vod-mode {stream,cache,pipe}`。
+- 2.2.0 起：默认采用 `stream` 极速秒开（已存在完整缓存时 `<1ms` 自动走本地文件并启用续播，未缓存走本地 MPEG-DASH `.mpd` 代理 `~2–3s` 秒开且进度条可拖）；支持 `Ctrl+V` 粘贴自动清洗 B 站追踪参数并静默预热元数据、8 线程离线缓存以及全部 PotPlayer `/new` 启动防新版 `[-]` 报错。
 - 缓存文件名 = `平台_画质_哈希.mp4`，同一链接+画质重复播放会复用同一个文件。
 - 续播不需要额外设置：PotPlayer 自己会记住每个文件播放到哪（`RememberPosition=1`，记录在 PotPlayer 目录的 `PotPlayerMini64.ini` 的 `[RememberFiles]`）。LivePot 每次播放前后都会读到并打印「上次看到 2:10」「看到 2:38，已记录」。
 - 注意：**要用播放器的正常关闭**（点 × 或退出）。强杀进程 / 直接关机，PotPlayer 来不及写回位置。
@@ -183,7 +183,7 @@ run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
 recordings\          直播无损录制文件与同名 .ass 弹幕（不入库）
 .github\             Issue 模板、CI 自动测试与双版 Release 工作流
-tests\               45 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
+tests\               46 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
 
 ### 构建 Windows 绿色便携版（1.0.0+ / 1.1.0 轻量版）
