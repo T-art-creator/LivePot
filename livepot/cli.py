@@ -48,6 +48,10 @@ def cli_main():
                         help="开启实时英译中字幕（独立置顶字幕窗）")
     parser.add_argument("--danmaku", action="store_true",
                         help="开启直播弹幕置顶浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播）")
+    parser.add_argument("--record", nargs="?", const="AUTO", default=None,
+                        help="零转码(-c copy)同步录制当前直播到 .ts；不填路径则自动保存到 recordings\\")
+    parser.add_argument("--record-mp4", action="store_true",
+                        help="配合 --record：录制结束后自动无损封装一份 .mp4")
     parser.add_argument("--srt-out",
                         help="导出双语 .srt 字幕路径（点播可单独导出时间轴对齐 .srt；配合 --translate 时直播边播边录）")
     parser.add_argument("--subtitle-mode", choices=["bilingual", "zh", "en"],
@@ -193,6 +197,38 @@ def cli_main():
         sys.exit(1)
 
     # 播放由后台线程/子进程承载；命令行阻塞直到播放结束（用户关闭播放器），Ctrl+C 可中断。
+    rec_cli_box = {"rec": None, "stop": threading.Event()}
+    if getattr(args, "record", None):
+        def _boot_cli_rec():
+            try:
+                r = asr.start_live_recording(
+                    out_path=args.record,
+                    label=platform,
+                    stop_flag=rec_cli_box["stop"],
+                    on_status=lambda s: None,
+                    auto_remux_mp4=bool(getattr(args, "record_mp4", False)),
+                )
+                if rec_cli_box["stop"].is_set() and r is not None:
+                    r.stop()
+                else:
+                    rec_cli_box["rec"] = r
+            except Exception as exc:
+                config.log(f"启动直播录制失败（播放照常进行）：{exc}")
+
+        threading.Thread(target=_boot_cli_rec, daemon=True).start()
+
+    def _cli_stop_rec():
+        rec_cli_box["stop"].set()
+        r = rec_cli_box.get("rec")
+        rec_cli_box["rec"] = None
+        if r is not None:
+            try:
+                st = r.stop(timeout=5.0)
+                config.log(f"录制已停止：{st.get('out_path')}（{st.get('mb', 0):.2f} MB，耗时 {st.get('elapsed_sec', 0):.1f}s）"
+                           + (f"，已无损封装 {st.get('remuxed_mp4')}" if st.get("remuxed_mp4") else ""))
+            except Exception:
+                pass
+
     dm_cli_ctrl = None
     if getattr(args, "danmaku", False):
         if config.danmaku_mod is None:
@@ -398,6 +434,7 @@ def cli_main():
     try:
         while not config._play_done.is_set():
             time.sleep(0.5)
+        _cli_stop_rec()
         # B 站多 P / 番剧自动连播：顺序播放剩余集数（Ctrl+C 随时中断）
         if len(auto_next_queue) > 1:
             for nxt in auto_next_queue[1:]:
@@ -416,3 +453,5 @@ def cli_main():
                     time.sleep(0.5)
     except KeyboardInterrupt:
         config.log("用户中断，退出。")
+    finally:
+        _cli_stop_rec()

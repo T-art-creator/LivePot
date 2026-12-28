@@ -16,6 +16,7 @@ from .asr import (
     export_srt_for_url,
     resolve_caption_source,
     start_live_caption,
+    start_live_recording,
 )
 from .cli import cli_main
 from .config import (
@@ -37,6 +38,7 @@ from .config import (
     POTPLAYER,
     POTPLAYER_CANDIDATES,
     PYTHONW,
+    RECORDINGS_DIR,
     TOOLS_DIR,
     UA,
     VERSION,
@@ -68,6 +70,7 @@ from .config import (
     huya,
     live_radar,
     log,
+    recorder_mod,
     refresh_paths,
     sanitize,
     win_tray,
@@ -172,10 +175,10 @@ __all__ = [
     # submodules
     "asr", "cli", "config", "env", "gui", "netproxy", "players", "positions", "quality", "router",
     # config
-    "BASE", "FAV_FILE", "HISTORY_FILE", "HISTORY_LIMIT", "LOG_FILE", "CFG_FILE", "CACHE_DIR", "TOOLS_DIR",
+    "BASE", "FAV_FILE", "HISTORY_FILE", "HISTORY_LIMIT", "LOG_FILE", "CFG_FILE", "CACHE_DIR", "RECORDINGS_DIR", "TOOLS_DIR",
     "APP_NAME", "APP_TITLE", "VERSION", "FFMPEG_NAMES", "POTPLAYER_CANDIDATES", "DEFAULT_PROXY",
     "NO_WINDOW", "UA", "NEED_PROXY_DOMAINS",
-    "huya", "bili_login", "douyin_mod", "asr_engine", "caption_window", "win_tray", "live_radar", "danmaku_mod",
+    "huya", "bili_login", "douyin_mod", "asr_engine", "caption_window", "win_tray", "live_radar", "danmaku_mod", "recorder_mod",
     "_load_config", "detect_potplayer", "_find_tool", "detect_ffmpeg", "detect_ffprobe", "detect_pythonw",
     "POTPLAYER", "FFMPEG", "FFPROBE", "PYTHONW", "refresh_paths",
     "_log_lock", "_log_queue", "_print_to_stdout", "_play_done",
@@ -206,7 +209,7 @@ __all__ = [
     "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache",
     "_download_douyin", "_play_douyin", "_play_ytdlp", "play",
     # asr
-    "resolve_caption_source", "start_live_caption", "export_srt_for_url",
+    "resolve_caption_source", "start_live_caption", "export_srt_for_url", "start_live_recording",
     # cli
     "cli_main",
     # gui

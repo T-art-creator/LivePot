@@ -7,6 +7,7 @@ env.json
 run.log
 history.json
 cache/
+recordings/
 *_diag.md
 _login_qr.png
 _login_status.txt

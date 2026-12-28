@@ -315,6 +315,8 @@ def run_gui(force_new=False):
     translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
     export_srt_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    rec_btn = ttk.Button(play_frame, text="● 录制直播")
+    rec_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     stop_cap_btn = ttk.Button(play_frame, text="停止字幕")
     stop_cap_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
     unlock_ct_btn = ttk.Button(play_frame, text="解除穿透")
@@ -355,6 +357,9 @@ def run_gui(force_new=False):
     play_fav_btn.pack(side="left")
     radar_btn = ttk.Button(fav_btns, text="检测开播状态")
     radar_btn.pack(side="left", padx=6)
+    monitor_var = tk.BooleanVar(value=bool(config._ui_cfg().get("live_monitor_enabled", False)))
+    monitor_chk = ttk.Checkbutton(fav_btns, text="后台开播提醒", variable=monitor_var)
+    monitor_chk.pack(side="left", padx=(0, 6))
     del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
     del_fav_btn.pack(side="left", padx=(0, 6))
     shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
@@ -395,6 +400,8 @@ def run_gui(force_new=False):
     log_clear_btn.pack(side="left", padx=(0, 4))
     open_cache_btn = ttk.Button(log_bar, text="打开缓存目录")
     open_cache_btn.pack(side="left", padx=(0, 4))
+    open_rec_btn = ttk.Button(log_bar, text="录制目录")
+    open_rec_btn.pack(side="left", padx=(0, 4))
     clean_cache_btn = ttk.Button(log_bar, text="清理缓存")
     clean_cache_btn.pack(side="left", padx=(0, 4))
     doctor_btn = ttk.Button(log_bar, text="全项体检")
@@ -424,6 +431,148 @@ def run_gui(force_new=False):
     tray_holder = {"ctrl": None}
     caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
     danmaku_state = {"ctrl": None, "win": None}
+    rec_state = {"rec": None, "stop": threading.Event()}
+    live_monitor_state = {"mon": None}
+
+    def _stop_recording(silent=False, sync=False):
+        rec_state["stop"].set()
+        rec = rec_state.get("rec")
+        rec_state["rec"] = None
+        try:
+            rec_btn.config(text="● 录制直播")
+        except Exception:
+            pass
+        if rec is None:
+            return
+        def _do_stop():
+            try:
+                st = rec.stop(timeout=5.0)
+                if not silent:
+                    msg = f"录制已保存：{st.get('out_path')}（{st.get('mb', 0):.2f} MB，{st.get('elapsed_sec', 0):.1f}s）"
+                    if st.get("remuxed_mp4"):
+                        msg += f"；已无损封装 MP4：{st.get('remuxed_mp4')}"
+                    config.log(msg)
+                    root.after(0, lambda: status_var.set(f"录制完成：{st.get('mb', 0):.2f} MB"))
+            except Exception as exc:
+                if not silent:
+                    config.log(f"停止录制异常：{exc}")
+        if sync:
+            _do_stop()
+        else:
+            threading.Thread(target=_do_stop, daemon=True).start()
+
+    def _toggle_recording():
+        if rec_state.get("rec") is not None and rec_state["rec"].is_running:
+            _stop_recording(silent=False)
+            return
+        if config.recorder_mod is None:
+            messagebox.showwarning("无法录制", "未加载 recorder 模块。")
+            return
+        media = players.get_last_media()
+        if not media or config._play_done.is_set():
+            messagebox.showinfo("提示", "请先点击「▶ 用 PotPlayer 播放」开始播放直播，再点击「● 录制直播」。")
+            return
+        rec_state["stop"].clear()
+        rec_btn.config(text="■ 停止录制")
+        label = last_meta_cache.get("author") or media.get("platform") or "live"
+        auto_mp4 = bool(config._ui_cfg().get("auto_remux_mp4", False))
+
+        def _boot():
+            try:
+                r = asr.start_live_recording(
+                    out_path="AUTO",
+                    label=label,
+                    wait_timeout=15.0,
+                    stop_flag=rec_state["stop"],
+                    on_status=lambda s: root.after(0, lambda txt=s: status_var.set(txt)),
+                    auto_remux_mp4=auto_mp4,
+                )
+                if r is None or rec_state["stop"].is_set():
+                    if r is not None:
+                        r.stop(timeout=3.0)
+                    root.after(0, lambda: rec_btn.config(text="● 录制直播"))
+                else:
+                    rec_state["rec"] = r
+            except Exception as exc:
+                config.log(f"启动录制失败：{exc}")
+                root.after(0, lambda: (rec_btn.config(text="● 录制直播"), messagebox.showerror("录制失败", str(exc))))
+
+        threading.Thread(target=_boot, daemon=True).start()
+
+    def _open_recordings_dir():
+        try:
+            config.RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(config.RECORDINGS_DIR))
+        except Exception as exc:
+            config.log(f"打开录制目录失败：{exc}")
+
+    def _stop_live_monitor():
+        mon = live_monitor_state.get("mon")
+        live_monitor_state["mon"] = None
+        if mon is not None:
+            try:
+                mon.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _start_live_monitor():
+        _stop_live_monitor()
+        if config.live_radar is None or not hasattr(config.live_radar, "LiveMonitor"):
+            return
+        iv = float(config._ui_cfg().get("live_monitor_interval", 120) or 120)
+
+        def _on_went_live(fav, st):
+            name = fav.get("name") or fav.get("url") or "主播"
+            title = st.get("title") or st.get("status_text") or "已开播"
+            config.log(f"🟢 收藏主播开播啦：{name} — {title}")
+            tc = tray_holder.get("ctrl")
+            if tc is not None:
+                try:
+                    tc.notify(f"主播开播啦：{name}", str(title)[:120])
+                except Exception:
+                    pass
+            root.after(0, lambda: status_var.set(f"🟢 主播开播：{name}"))
+
+        def _on_batch(results):
+            if results:
+                fav_live_status.update(results)
+                root.after(0, _refresh_fav_list)
+
+        mon = config.live_radar.LiveMonitor(
+            get_favorites_fn=lambda: list(favorites),
+            on_went_live=_on_went_live,
+            on_batch_result=_on_batch,
+            log_fn=config.log,
+            interval_sec=iv,
+        )
+        mon.start()
+        live_monitor_state["mon"] = mon
+
+    def _toggle_live_monitor():
+        en = bool(monitor_var.get())
+        ucfg = config._ui_cfg()
+        ucfg["live_monitor_enabled"] = en
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        if en:
+            _start_live_monitor()
+            config.log(f"已开启后台开播提醒（每 {int(ucfg.get('live_monitor_interval', 120))} 秒检测收藏直播间，开播即托盘通知）。")
+        else:
+            _stop_live_monitor()
+            config.log("已关闭后台开播提醒。")
+
+    def _play_last_went_live():
+        mon = live_monitor_state.get("mon")
+        lw = mon.last_went_live if mon is not None else None
+        if not lw or not lw.get("fav"):
+            messagebox.showinfo("提示", "暂无刚开播的收藏提醒记录。")
+            return
+        fav = lw["fav"]
+        proxy_var.set(bool(fav.get("proxy")))
+        url_var.set(fav["url"])
+        _do_play(fav["url"], fav.get("quality", "best"))
 
     def _stop_danmaku(silent=False, sync=False):
         ctrl = danmaku_state.get("ctrl")
@@ -1248,6 +1397,7 @@ def run_gui(force_new=False):
         def _on_play_finished():
             _stop_caption(silent=True)
             _stop_danmaku(silent=True)
+            _stop_recording(silent=False)
             if play_session["id"] != my_sid:
                 return
             if auto_next_var.get() and len(bili_parts_items) > 1:
@@ -1674,6 +1824,8 @@ def run_gui(force_new=False):
     def _on_main_close():
         _stop_caption(silent=True, sync=True)
         _stop_danmaku(silent=True, sync=True)
+        _stop_recording(silent=True, sync=True)
+        _stop_live_monitor()
         if config.douyin_mod is not None and hasattr(config.douyin_mod, "shutdown_pool"):
             try:
                 config.douyin_mod.shutdown_pool()
@@ -1697,6 +1849,7 @@ def run_gui(force_new=False):
                 menu_items=[
                     ("显示主窗口", lambda: root.after(0, _show_main_window)),
                     ("播放最近一条", lambda: root.after(0, _play_latest_history)),
+                    ("播放刚开播主播", lambda: root.after(0, _play_last_went_live)),
                     ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
                     ("---", None),
                     ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
@@ -1723,6 +1876,7 @@ def run_gui(force_new=False):
     danmaku_cfg_btn.config(command=_open_danmaku_settings)
     translate_cfg_btn.config(command=_open_translate_settings)
     export_srt_btn.config(command=_do_export_srt)
+    rec_btn.config(command=_toggle_recording)
     stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
     unlock_ct_btn.config(command=_unlock_caption_click_through)
     cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
@@ -1733,6 +1887,7 @@ def run_gui(force_new=False):
     add_btn.config(command=_add_favorite)
     play_fav_btn.config(command=_play_favorite)
     radar_btn.config(command=_check_fav_live_status)
+    monitor_chk.config(command=_toggle_live_monitor)
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
     export_fav_btn.config(command=_export_favorites_gui)
@@ -1750,6 +1905,7 @@ def run_gui(force_new=False):
     log_open_btn.config(command=_open_log_file)
     log_clear_btn.config(command=_clear_log_view)
     open_cache_btn.config(command=_open_cache_dir)
+    open_rec_btn.config(command=_open_recordings_dir)
     clean_cache_btn.config(command=_do_clean_cache)
     doctor_btn.config(command=_do_doctor)
     tray_chk.config(command=_save_ui_toggles)
@@ -1758,6 +1914,9 @@ def run_gui(force_new=False):
     root.bind("<FocusIn>", _on_focus_in)
     root.bind("<Unmap>", _on_unmap)
     root.protocol("WM_DELETE_WINDOW", _on_main_close)
+
+    if monitor_var.get():
+        _start_live_monitor()
 
     _refresh_fav_list()
     _refresh_history_list()

@@ -24,7 +24,7 @@ jobs:
 
       - name: Syntax check all Python modules (py_compile)
         run: |
-          python -X utf8 -m py_compile LivePot.pyw LiveToPotPlayer.pyw huya.py douyin.py bili_login.py env_probe.py asr_engine.py caption_window.py win_tray.py live_radar.py danmaku.py tests/test_livepot.py livepot/__init__.py livepot/config.py livepot/router.py livepot/env.py livepot/quality.py livepot/netproxy.py livepot/positions.py livepot/players.py livepot/asr.py livepot/cli.py livepot/gui.py
+          python -X utf8 -m py_compile LivePot.pyw LiveToPotPlayer.pyw huya.py douyin.py bili_login.py env_probe.py asr_engine.py caption_window.py win_tray.py live_radar.py danmaku.py recorder.py tests/test_livepot.py livepot/__init__.py livepot/config.py livepot/router.py livepot/env.py livepot/quality.py livepot/netproxy.py livepot/positions.py livepot/players.py livepot/asr.py livepot/cli.py livepot/gui.py
 
       - name: Run offline unit tests
         run: |

@@ -55,16 +55,22 @@ try:
 except Exception:
     danmaku_mod = None
 
+try:
+    import recorder as recorder_mod
+except Exception:
+    recorder_mod = None
+
 FAV_FILE = BASE / "favorites.json"
 HISTORY_FILE = BASE / "history.json"
 HISTORY_LIMIT = 30
 LOG_FILE = BASE / "run.log"
 CFG_FILE = BASE / "config.json"
 CACHE_DIR = BASE / "cache"
+RECORDINGS_DIR = BASE / "recordings"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -260,6 +266,9 @@ def _ui_cfg():
         "hotkey_enabled": False,
         "clipboard_hint": True,
         "danmaku_enabled": False,
+        "live_monitor_enabled": False,
+        "live_monitor_interval": 120,
+        "auto_remux_mp4": False,
     }
     base.update({k: v for k, v in raw.items() if v is not None})
     return base

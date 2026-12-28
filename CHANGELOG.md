@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0] — 2026-12-28
+
+### 新增
+- **直播零转码录制（`recorder.py` + `livepot/asr.py`）**：
+  - 严格遵守不变量 1（全程 `ffmpeg -c copy` 换封装零转码），默认写入断电安全的 `.ts`（`recordings/<平台>_<标签>_<时间戳>.ts`，已 `.gitignore`），可选停机后无损封装 `.mp4`（`-movflags +faststart`）。
+  - 复用 `resolve_caption_source()` 独立取流（虎牙重新签名、抖音走本地 `_proxied()`、绕系统代理）；支持实时计时与文件体积显示、优雅 `q\n` 冲刷 + 硬超时回收与 `atexit` 防孤儿 `ffmpeg`。
+  - GUI 新增「● 录制直播」切换按钮与「录制目录」快捷按钮；CLI 新增 `--record [PATH]` 与 `--record-mp4`。
+- **后台开播监控提醒（`live_radar.py` `LiveMonitor`）**：
+  - 基于 `_NO_PROXY_OPENER` 并发低频轮询收藏直播间，仅在「离线 → 开播」边缘跃迁时触发一次 Windows 托盘弹窗通知与日志提醒（首次采样静默建基线，绝不刷屏）。
+  - GUI 收藏区新增「后台开播提醒」勾选框，托盘右键菜单新增「播放刚开播主播」。
+- **自动化测试与 CI 升级**：离线测试扩充至 **35 项**，CI 编译列表纳入 `recorder.py`，打包配置纳入 `recorder`（全功能版与轻量版均支持）。
+
 ## [1.2.0] — 2026-12-28
 
 ### 新增

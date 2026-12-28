@@ -9,13 +9,17 @@
     check_many(favorites, max_workers=6, timeout=8.0) -> dict
     fetch_bili_parts(url, cookie_header="", timeout=10.0) -> list
     friendly_quality_label(platform, name, raw_label=None) -> str
+    LiveMonitor
 """
 from __future__ import annotations
 
 import concurrent.futures
 import gzip
+import inspect
 import json
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -552,3 +556,285 @@ def friendly_quality_label(platform: str, name: str, raw_label: str | None = Non
         return base
 
     return raw_label if raw_label else (name or "")
+
+
+# ---------------------------------------------------------------------------
+# E) 后台开播状态轮询监控
+# ---------------------------------------------------------------------------
+
+class LiveMonitor:
+    """收藏直播间后台开播监控器（仅在未开播 -> 开播边沿触发回调）。
+
+    - 首轮轮询仅记录基线状态（除非显式设置 `notify_on_first_poll=True`），
+      避免软件启动时对已开播主播刷屏提醒。
+    - 瞬时探测失败（`live is None`）不覆盖已记录的 `True`/`False` 状态，
+      避免网络抖动引发重复提醒。
+    - 后台休眠基于 `threading.Event.wait`，调用 `stop()` 可在毫秒级退出。
+    - 默认探测函数为 `check_many`，国内平台请求严格走 `_NO_PROXY_OPENER` 直连。
+    """
+
+    def __init__(
+        self,
+        get_favorites_fn,
+        on_went_live,
+        on_batch_result=None,
+        log_fn=None,
+        interval_sec: float = 120.0,
+        max_workers: int = 4,
+        check_fn=None,
+        notify_on_first_poll: bool = False,
+        timeout: float = 8.0,
+    ) -> None:
+        self._get_favorites_fn = get_favorites_fn
+        self._on_went_live = on_went_live
+        self._on_batch_result = on_batch_result
+        self._log_fn = log_fn
+        self._interval_sec: float = max(0.1, float(interval_sec))
+        self._max_workers: int = max(1, int(max_workers or 4))
+        self._check_fn = check_fn if check_fn is not None else check_many
+        self._notify_on_first_poll: bool = bool(notify_on_first_poll)
+        self._timeout: float = max(1.0, float(timeout))
+
+        self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._stop_event.set()
+        self._wakeup_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._seeded: bool = False
+        self._prev_live: dict[str, bool | None] = {}
+        self._last_went_live: dict | None = None
+        self._last_results: dict[str, dict] = {}
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            t = self._thread
+            stopped = self._stop_event.is_set()
+        return bool(t is not None and t.is_alive() and not stopped)
+
+    @property
+    def interval_sec(self) -> float:
+        with self._lock:
+            return self._interval_sec
+
+    @property
+    def last_went_live(self) -> dict | None:
+        with self._lock:
+            return dict(self._last_went_live) if self._last_went_live is not None else None
+
+    @property
+    def last_results(self) -> dict[str, dict]:
+        with self._lock:
+            return dict(self._last_results)
+
+    def set_interval(self, sec: float) -> None:
+        new_interval = max(0.1, float(sec))
+        with self._lock:
+            self._interval_sec = new_interval
+            wake_ev = self._wakeup_event
+        wake_ev.set()
+
+    def start(self) -> "LiveMonitor":
+        """启动后台监控线程（幂等，返回 self）。"""
+        with self._lock:
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop_event.is_set()
+            ):
+                return self
+            stop_ev = threading.Event()
+            wake_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._wakeup_event = wake_ev
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(stop_ev, wake_ev),
+                name="LivePot-LiveMonitor",
+                daemon=True,
+            )
+            self._thread = t
+            interval_snapshot = self._interval_sec
+            t.start()
+        self._log(f"[LiveMonitor] 后台开播监控已启动（间隔 {interval_snapshot:g}s）")
+        return self
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """停止后台监控线程（幂等，基于 Event 秒级唤醒退出）。"""
+        with self._lock:
+            self._stop_event.set()
+            self._wakeup_event.set()
+            t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=max(0.0, float(timeout)))
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+
+    def poll_once(self) -> list[tuple[dict, dict]]:
+        """立即执行一轮开播探测，返回本轮新开播的 `(fav_item, status_dict)` 列表。"""
+        return self._poll_internal(stop_ev=None)
+
+    def _log(self, msg: str) -> None:
+        if callable(self._log_fn):
+            try:
+                self._log_fn(msg)
+            except Exception:
+                pass
+
+    def _invoke_checker(self, favorites: list) -> dict:
+        if self._check_fn is check_many:
+            return check_many(
+                favorites,
+                max_workers=self._max_workers,
+                timeout=self._timeout,
+            )
+        try:
+            sig = inspect.signature(self._check_fn)
+        except (TypeError, ValueError):
+            return self._check_fn(favorites)
+
+        kwargs: dict = {}
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+        kw_kinds = (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        p_workers = sig.parameters.get("max_workers")
+        if has_var_kw or (p_workers is not None and p_workers.kind in kw_kinds):
+            kwargs["max_workers"] = self._max_workers
+        p_timeout = sig.parameters.get("timeout")
+        if has_var_kw or (p_timeout is not None and p_timeout.kind in kw_kinds):
+            kwargs["timeout"] = self._timeout
+        return self._check_fn(favorites, **kwargs)
+
+    def _poll_internal(self, stop_ev: threading.Event | None) -> list[tuple[dict, dict]]:
+        with self._poll_lock:
+            if stop_ev is not None and stop_ev.is_set():
+                return []
+
+            try:
+                raw_favs = self._get_favorites_fn() if callable(self._get_favorites_fn) else []
+            except Exception as exc:
+                self._log(f"[LiveMonitor] 读取收藏列表失败：{exc}")
+                return []
+
+            normalized_favs: list[dict] = []
+            url_to_fav: dict[str, dict] = {}
+            for item in (raw_favs or []):
+                if isinstance(item, dict):
+                    u = str(item.get("url") or "").strip()
+                    fav_obj = item
+                elif isinstance(item, str):
+                    u = item.strip()
+                    fav_obj = {"name": u, "url": u}
+                else:
+                    continue
+                if u and u not in url_to_fav:
+                    url_to_fav[u] = fav_obj
+                    normalized_favs.append(fav_obj)
+
+            if normalized_favs:
+                try:
+                    raw_results = self._invoke_checker(normalized_favs)
+                    results = raw_results if isinstance(raw_results, dict) else {}
+                except Exception as exc:
+                    self._log(f"[LiveMonitor] 开播探测失败：{exc}")
+                    return []
+            else:
+                results = {}
+
+            if stop_ev is not None and stop_ev.is_set():
+                return []
+
+            newly_live: list[tuple[dict, dict]] = []
+            with self._lock:
+                was_seeded = self._seeded
+                for stale_url in list(self._prev_live.keys()):
+                    if stale_url not in url_to_fav:
+                        del self._prev_live[stale_url]
+
+                for url, fav_item in url_to_fav.items():
+                    status = results.get(url)
+                    if status is None and isinstance(fav_item, dict):
+                        status = results.get(fav_item.get("url"))
+                    if not isinstance(status, dict):
+                        continue
+
+                    curr = status.get("live")
+                    if curr is True:
+                        prev = self._prev_live.get(url)
+                        self._prev_live[url] = True
+                        if (not was_seeded and self._notify_on_first_poll) or (
+                            was_seeded and prev is False
+                        ):
+                            newly_live.append((fav_item, status))
+                    elif curr is False:
+                        self._prev_live[url] = False
+                    else:
+                        self._prev_live.setdefault(url, None)
+
+                self._seeded = True
+                self._last_results = dict(results)
+
+            if callable(self._on_batch_result):
+                try:
+                    self._on_batch_result(dict(results))
+                except Exception as exc:
+                    self._log(f"[LiveMonitor] on_batch_result 回调异常：{exc}")
+
+            for fav_item, status in newly_live:
+                if stop_ev is not None and stop_ev.is_set():
+                    break
+                with self._lock:
+                    self._last_went_live = {
+                        "fav": fav_item,
+                        "status": status,
+                        "ts": time.time(),
+                    }
+                label = (
+                    (fav_item.get("name") if isinstance(fav_item, dict) else "")
+                    or status.get("author")
+                    or (fav_item.get("url") if isinstance(fav_item, dict) else "")
+                )
+                self._log(f"[LiveMonitor] 检测到开播：{label}")
+                if callable(self._on_went_live):
+                    try:
+                        self._on_went_live(fav_item, status)
+                    except Exception as exc:
+                        self._log(f"[LiveMonitor] on_went_live 回调异常：{exc}")
+
+            return newly_live
+
+    def _wait_interval(self, stop_ev: threading.Event, wake_ev: threading.Event) -> bool:
+        started = time.monotonic()
+        while not stop_ev.is_set():
+            wake_ev.clear()
+            if stop_ev.is_set():
+                return True
+            with self._lock:
+                interval = self._interval_sec
+            remaining = interval - (time.monotonic() - started)
+            if remaining <= 0:
+                return False
+            wake_ev.wait(remaining)
+        return True
+
+    def _run_loop(self, stop_ev: threading.Event, wake_ev: threading.Event) -> None:
+        try:
+            with self._lock:
+                need_initial = not self._seeded
+            if need_initial and not stop_ev.is_set():
+                self._poll_internal(stop_ev=stop_ev)
+
+            while not stop_ev.is_set():
+                if self._wait_interval(stop_ev, wake_ev):
+                    break
+                self._poll_internal(stop_ev=stop_ev)
+        finally:
+            self._log("[LiveMonitor] 后台开播监控线程已退出")

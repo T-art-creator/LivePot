@@ -217,3 +217,55 @@ def export_srt_for_url(url, quality_name="best", srt_out=None, proxy=None,
         str(dest_vid), str(dest_srt), cfg=tcfg, ffmpeg_path=config.FFMPEG,
         proxy=None, mode=mode, log_fn=config.log, on_progress=on_progress,
     )
+
+
+def start_live_recording(out_path=None, label="", wait_timeout=180.0,
+                         stop_flag=None, on_status=None, auto_remux_mp4=False):
+    """等待播放就绪后，以独立零转码(-c copy) ffmpeg 进程录制当前直播到 .ts（可选停机无损转 .mp4）。"""
+    if config.recorder_mod is None:
+        raise RuntimeError("未加载 recorder 模块，无法录制。")
+    if not config.FFMPEG:
+        raise RuntimeError("未找到 ffmpeg，无法录制。")
+
+    deadline = time.monotonic() + float(wait_timeout)
+    while not players._media_ready.is_set():
+        if config._play_done.is_set() or (stop_flag and stop_flag.is_set()):
+            return None
+        if time.monotonic() > deadline:
+            raise TimeoutError("等待播放地址超时，未启动录制。")
+        players._media_ready.wait(timeout=0.3)
+
+    if config._play_done.is_set() or (stop_flag and stop_flag.is_set()):
+        return None
+
+    media = players.get_last_media()
+    if not media:
+        raise RuntimeError("尚未获取到播放地址，请先开始播放直播。")
+
+    src = resolve_caption_source(media, tcfg={"lower_quality_audio": False})
+    platform = media.get("platform") or "live"
+    target_path = None
+    if out_path and str(out_path).upper() != "AUTO":
+        p = Path(str(out_path)).expanduser()
+        if p.exists() and p.is_dir():
+            target_path = config.recorder_mod.default_record_path(platform, label, out_dir=p)
+        else:
+            target_path = p
+    else:
+        target_path = config.recorder_mod.default_record_path(
+            platform, label, out_dir=config.RECORDINGS_DIR
+        )
+
+    rec = config.recorder_mod.LiveRecorder(
+        stream_url=src["stream_url"],
+        out_path=target_path,
+        platform=platform,
+        label=label,
+        ffmpeg_path=config.FFMPEG,
+        proxy=src.get("proxy"),
+        headers=src.get("headers") or {},
+        on_status=on_status,
+        log_fn=config.log,
+        auto_remux_mp4=bool(auto_remux_mp4),
+    )
+    return rec.start()

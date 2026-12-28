@@ -25,6 +25,7 @@ import asr_engine
 import danmaku
 import douyin
 import live_radar
+import recorder
 import win_tray
 
 
@@ -375,7 +376,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "1.2.0")
+        self.assertEqual(LP.VERSION, "1.3.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -478,6 +479,65 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
                 self.assertEqual(imp2["total"], 3)
             finally:
                 LP.FAV_FILE = old_fav
+
+    def test_recorder_cmd_invariants_and_paths(self):
+        cmd_ts = recorder.build_record_cmd(
+            "https://example.com/live.flv", "out.ts",
+            ffmpeg_path="ffmpeg", proxy="http://127.0.0.1:7890",
+            headers={"Referer": "https://example.com/"},
+        )
+        self.assertIn("-c", cmd_ts)
+        self.assertEqual(cmd_ts[cmd_ts.index("-c") + 1], "copy")
+        self.assertIn("mpegts", cmd_ts)
+        self.assertIn("-http_proxy", cmd_ts)
+        # 本地代理地址必须绕开 http_proxy（不变量 5）
+        cmd_local = recorder.build_record_cmd(
+            "http://127.0.0.1:18080/p?u=x", "out.mp4",
+            ffmpeg_path="ffmpeg", proxy="http://127.0.0.1:7890",
+        )
+        self.assertNotIn("-http_proxy", cmd_local)
+        self.assertIn("mp4", cmd_local)
+        san = recorder.sanitize_filename('a:b/c*?"<>|')
+        self.assertTrue(san and not any(ch in san for ch in '\\/:*?"<>|'))
+
+    def test_live_monitor_edge_transitions_and_fast_stop(self):
+        favs = [{"name": "A", "url": "https://www.huya.com/1"}, {"name": "B", "url": "https://www.huya.com/2"}]
+        seq = [
+            {"https://www.huya.com/1": {"live": True, "title": "A1"}, "https://www.huya.com/2": {"live": False, "title": ""}},
+            {"https://www.huya.com/1": {"live": True, "title": "A2"}, "https://www.huya.com/2": {"live": True, "title": "B2"}},
+            {"https://www.huya.com/1": {"live": True, "title": "A3"}, "https://www.huya.com/2": {"live": True, "title": "B3"}},
+            {"https://www.huya.com/1": {"live": True, "title": "A4"}, "https://www.huya.com/2": {"live": False, "title": ""}},
+            {"https://www.huya.com/1": {"live": True, "title": "A5"}, "https://www.huya.com/2": {"live": True, "title": "B5"}},
+        ]
+        idx = {"i": 0}
+        alerts = []
+        def _fake_check(items):
+            cur = seq[min(idx["i"], len(seq) - 1)]
+            idx["i"] += 1
+            out = {}
+            for it in items:
+                u = it["url"] if isinstance(it, dict) else it
+                if u in cur:
+                    out[u] = cur[u]
+            return out
+        mon = live_radar.LiveMonitor(
+            get_favorites_fn=lambda: favs,
+            on_went_live=lambda f, s: alerts.append((f["name"], s["title"])),
+            interval_sec=60.0,
+            check_fn=_fake_check,
+        )
+        self.assertEqual(len(mon.poll_once()), 0)  # seed
+        self.assertEqual(len(mon.poll_once()), 1)  # B went live
+        self.assertEqual(len(mon.poll_once()), 0)  # still live
+        self.assertEqual(len(mon.poll_once()), 0)  # went offline
+        self.assertEqual(len(mon.poll_once()), 1)  # came back live
+        self.assertEqual(alerts, [("B", "B2"), ("B", "B5")])
+        self.assertEqual(mon.last_went_live["fav"]["name"], "B")
+        mon.start()
+        t0 = time.monotonic()
+        mon.stop()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(mon.is_running)
 
 
 if __name__ == "__main__":

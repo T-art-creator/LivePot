@@ -60,6 +60,7 @@ hiddenimports = [
     "win_tray",
     "live_radar",
     "danmaku",
+    "recorder",
     "qrcode",
     "PIL.Image",
     "PIL.ImageTk",
