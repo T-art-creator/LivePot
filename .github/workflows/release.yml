@@ -25,23 +25,31 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build single-file exe
+      - name: Run offline unit tests
         run: |
-          powershell -ExecutionPolicy Bypass -File build\build_exe.ps1
+          python -X utf8 -m unittest discover -s tests -v
 
-      - name: Smoke test (CLI help)
+      - name: Build portable directory + zip
+        run: |
+          powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+
+      - name: Smoke test (frozen exe --doctor + CLI help)
         run: |
           python -X utf8 LivePot.pyw --help
+          build\dist\LivePot\LivePot.exe --doctor --out _ci_doctor.md
+          type _ci_doctor.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: LivePot-windows
-          path: build/dist/LivePot.exe
+          path: |
+            build/dist/LivePot-portable-win64.zip
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/dist/LivePot.exe
+          files: |
+            build/dist/LivePot-portable-win64.zip
           generate_release_notes: true

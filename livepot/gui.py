@@ -1,0 +1,1538 @@
+# -*- coding: utf-8 -*-
+"""LivePot 图形界面、首次引导与单实例进程守卫。"""
+import atexit
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import asr, config, env, players, positions, quality, router
+
+
+def first_run_setup():
+    """首次运行：缺 PotPlayer / ffmpeg 时引导用户选路径，写进 config.json。"""
+    from tkinter import filedialog, messagebox
+
+    cfg = config._load_config()
+    changed = False
+    if not config.POTPLAYER:
+        messagebox.showinfo(
+            "首次运行 · 1/2",
+            "没有找到 PotPlayer。\n\n点确定后选择 PotPlayerMini64.exe\n"
+            "（一般在 C:\\Program Files\\DAUM\\PotPlayer\\ 下）。\n"
+            "不确定就先跳过，装好后再点「检测本机配置」。")
+        p = filedialog.askopenfilename(
+            title="选择 PotPlayerMini64.exe",
+            filetypes=[("PotPlayer", "PotPlayer*.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            cfg["potplayer"] = p
+            changed = True
+    if not config.FFMPEG:
+        messagebox.showinfo(
+            "首次运行 · 2/2",
+            "没有找到 ffmpeg。\n\n点确定后选择 ffmpeg.exe；\n"
+            "也可以把 ffmpeg.exe 放进本程序的 tools\\ 目录。\n"
+            "（ffmpeg 用于直播换封装，缺了虎牙直播无法播放。）")
+        p = filedialog.askopenfilename(
+            title="选择 ffmpeg.exe",
+            filetypes=[("ffmpeg", "ffmpeg.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            cfg["ffmpeg"] = p
+            changed = True
+    if changed:
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            config.refresh_paths()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 单实例 / 旧进程检测（消灭旧 pythonw.exe 窗口残留陷阱）
+# ---------------------------------------------------------------------------
+
+_GUI_PID_FILE = config.CACHE_DIR / "livepot_gui.pid"
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _find_other_gui_instances():
+    """查找已运行的其他 LivePot GUI 进程，返回 [{"pid", "version", "cmd"}]。"""
+    found = {}
+    my_pid = os.getpid()
+    # 1) 读 PID 锁文件
+    if _GUI_PID_FILE.exists():
+        try:
+            info = json.loads(_GUI_PID_FILE.read_text(encoding="utf-8"))
+            pid = int(info.get("pid") or 0)
+            if pid and pid != my_pid and _pid_alive(pid):
+                found[pid] = {
+                    "pid": pid,
+                    "version": str(info.get("version") or "未知版本"),
+                    "cmd": str(info.get("cmd") or "LivePot.pyw"),
+                }
+        except Exception:
+            pass
+    # 2) Windows 兜底扫描：找旧版未写 pid 文件的 pythonw.exe/python.exe GUI 进程
+    if os.name == "nt":
+        try:
+            ps = (
+                "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" "
+                "| Where-Object { $_.CommandLine -match 'LivePot\\.pyw|LiveToPotPlayer\\.pyw' "
+                "-and $_.CommandLine -notmatch '--url|--diagnose|--check-login|--help' } "
+                "| ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=6,
+                creationflags=config.NO_WINDOW,
+            )
+            for line in (proc.stdout or "").splitlines():
+                if "|" not in line:
+                    continue
+                p_str, cmdline = line.split("|", 1)
+                try:
+                    pid = int(p_str.strip())
+                except ValueError:
+                    continue
+                if pid == my_pid or pid in found:
+                    continue
+                found[pid] = {
+                    "pid": pid,
+                    "version": "旧版本或未知",
+                    "cmd": cmdline.strip()[:120],
+                }
+        except Exception:
+            pass
+    return list(found.values())
+
+
+def _terminate_pid(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=5, creationflags=config.NO_WINDOW,
+            )
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 15)
+        return True
+    except OSError:
+        return False
+
+
+def _write_gui_pid():
+    try:
+        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _GUI_PID_FILE.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "version": config.VERSION,
+                "cmd": " ".join(sys.argv),
+                "ts": time.time(),
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _clear_gui_pid():
+    try:
+        if _GUI_PID_FILE.exists():
+            data = json.loads(_GUI_PID_FILE.read_text(encoding="utf-8"))
+            if int(data.get("pid") or 0) == os.getpid():
+                _GUI_PID_FILE.unlink()
+    except Exception:
+        pass
+
+
+def run_gui(force_new=False):
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+
+    root = tk.Tk()
+    root.title(f"{config.APP_TITLE}  v{config.VERSION}")
+    root.geometry("820x740")
+    root.minsize(740, 660)
+
+    # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
+    if not force_new:
+        others = _find_other_gui_instances()
+        if others:
+            desc = "\n".join(f"  - PID={o['pid']}（版本：{o['version']}）" for o in others[:5])
+            replace = messagebox.askyesno(
+                "检测到已有 LivePot 正在运行",
+                f"检测到以下 LivePot 窗口仍在运行：\n{desc}\n\n"
+                f"点击「是」将关闭旧进程并继续启动当前版本（v{config.VERSION}）；\n"
+                "点击「否」将切回已有窗口并退出本次启动。",
+                parent=root,
+            )
+            if not replace:
+                if config.win_tray is not None:
+                    config.win_tray.bring_window_to_front("LivePot")
+                root.destroy()
+                return
+            for o in others:
+                _terminate_pid(o["pid"])
+                config.log(f"已关闭旧 LivePot 进程（PID={o['pid']}，版本={o['version']}）。")
+    _write_gui_pid()
+    atexit.register(_clear_gui_pid)
+
+    first_run_setup()
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+    for kind in ("TLabel", "TRadiobutton", "TButton", "TEntry", "TCheckbutton"):
+        style.configure(kind, font=("Microsoft YaHei UI", 10))
+
+    # 状态提示
+    status_var = tk.StringVar(value=f"v{config.VERSION} · PID={os.getpid()}　PotPlayer：{'已找到' if config.POTPLAYER else '未找到'}"
+                                    f"　ffmpeg：{'已找到' if config.FFMPEG else '未找到'}")
+
+    # --- 链接输入 ---
+    top = ttk.Frame(root, padding=(12, 10))
+    top.pack(fill="x")
+    ttk.Label(top, text="链接/口令：").pack(side="left")
+    url_var = tk.StringVar()
+    url_entry = ttk.Entry(top, textvariable=url_var)
+    url_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    paste_btn = ttk.Button(top, text="粘贴")
+    paste_btn.pack(side="left", padx=(0, 6))
+    proxy_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(top, text="走代理（海外）", variable=proxy_var).pack(side="left", padx=(0, 6))
+    fetch_btn = ttk.Button(top, text="获取画质")
+    fetch_btn.pack(side="left")
+
+    # --- 登录 Cookie / 本机配置 ---
+    opt = ttk.Frame(root, padding=(12, 0, 12, 6))
+    opt.pack(fill="x")
+    ttk.Label(opt, text="登录 Cookie（B站会员画质）：").pack(side="left")
+    _ck = (config._load_config().get("cookies") or {})
+    _ck_init = "cookies.txt" if _ck.get("file") else (_ck.get("browser") or "不用")
+    cookie_var = tk.StringVar(value=_ck_init)
+    cookie_box = ttk.Combobox(opt, textvariable=cookie_var, width=12,
+                              state="readonly",
+                              values=["不用", "cookies.txt", "edge", "chrome",
+                                      "firefox", "brave", "opera"])
+    cookie_box.pack(side="left", padx=(0, 6))
+    ttk.Label(opt, text="（读浏览器已有登录态，不碰密码）",
+              foreground="#888", font=("Microsoft YaHei UI", 9)).pack(side="left")
+    pick_ck_btn = ttk.Button(opt, text="选 cookies.txt")
+    pick_ck_btn.pack(side="left", padx=(8, 0))
+    check_login_btn = ttk.Button(opt, text="验证登录")
+    check_login_btn.pack(side="left", padx=(6, 0))
+    qr_btn = ttk.Button(opt, text="扫码登录")
+    qr_btn.pack(side="left", padx=(6, 0))
+    ttk.Label(opt, text="点播：").pack(side="left", padx=(10, 0))
+    _vm = str(config._load_config().get("vod_mode") or "cache")
+    vod_var = tk.StringVar(value="先下载（可拖进度条）" if _vm == "cache" else "边下边播（省时间）")
+    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=20, state="readonly",
+                           values=["先下载（可拖进度条）", "边下边播（省时间）"])
+    vod_box.pack(side="left", padx=(0, 6))
+    diag_btn = ttk.Button(opt, text="检测本机配置")
+    diag_btn.pack(side="right")
+
+    # --- 画质列表（含 B站多P/番剧选集行）---
+    qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=8)
+    qual_frame.pack(fill="x", padx=12, pady=(0, 8))
+    part_row = ttk.Frame(qual_frame)
+    part_row.pack(fill="x", pady=(0, 4))
+    ttk.Label(part_row, text="选集/分P（B站多P或番剧自动启用）：").pack(side="left")
+    part_var = tk.StringVar(value="（单集视频）")
+    part_box = ttk.Combobox(part_row, textvariable=part_var, state="disabled")
+    part_box.pack(side="left", fill="x", expand=True, padx=(6, 0))
+    bili_parts_items = []  # [{"page","part","label","url"}]
+    qual_list = tk.Listbox(qual_frame, height=5, selectmode="single",
+                           font=("Microsoft YaHei UI", 10))
+    qual_list.pack(fill="x")
+    quality_items = []  # [{"name","label"}]
+
+    # --- 播放与实时翻译 ---
+    play_frame = ttk.Frame(root, padding=(12, 0))
+    play_frame.pack(fill="x")
+    play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=20)
+    play_btn.pack(side="left", pady=(0, 8))
+    _tcfg_init = config._translate_cfg()
+    translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
+    translate_chk = ttk.Checkbutton(play_frame, text="实时翻译（英→中）", variable=translate_var)
+    translate_chk.pack(side="left", padx=(8, 4), pady=(0, 8))
+    danmaku_var = tk.BooleanVar(value=bool(config._ui_cfg().get("danmaku_enabled", False)))
+    danmaku_chk = ttk.Checkbutton(play_frame, text="直播弹幕", variable=danmaku_var)
+    danmaku_chk.pack(side="left", padx=(0, 4), pady=(0, 8))
+    translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
+    translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
+    export_srt_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    stop_cap_btn = ttk.Button(play_frame, text="停止字幕")
+    stop_cap_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
+    unlock_ct_btn = ttk.Button(play_frame, text="解除穿透")
+    unlock_ct_btn.pack(side="left", padx=(0, 6), pady=(0, 8))
+    info_var = tk.StringVar(value="")
+    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=4)
+
+    # --- 收藏 / 播放历史（Notebook 双标签页）---
+    nb = ttk.Notebook(root)
+    nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+    fav_frame = ttk.Frame(nb, padding=8)
+    nb.add(fav_frame, text="  收藏  ")
+
+    add_row = ttk.Frame(fav_frame)
+    add_row.pack(fill="x", pady=(0, 6))
+    ttk.Label(add_row, text="主播名：").pack(side="left")
+    anchor_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=anchor_var, width=14).pack(side="left", padx=(0, 6))
+    ttk.Label(add_row, text="分组：").pack(side="left")
+    fav_group_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=fav_group_var, width=9).pack(side="left", padx=(0, 6))
+    ttk.Label(add_row, text="首选画质：").pack(side="left")
+    fav_qual_var = tk.StringVar(value="best")
+    ttk.Entry(add_row, textvariable=fav_qual_var, width=10).pack(side="left", padx=(0, 6))
+    add_btn = ttk.Button(add_row, text="加收藏")
+    add_btn.pack(side="left", padx=(0, 10))
+    ttk.Label(add_row, text="筛选：").pack(side="left")
+    fav_filter_var = tk.StringVar()
+    ttk.Entry(add_row, textvariable=fav_filter_var, width=14).pack(side="left", fill="x", expand=True)
+
+    fav_list = tk.Listbox(fav_frame, selectmode="single", font=("Microsoft YaHei UI", 10))
+    fav_list.pack(fill="both", expand=True, pady=(0, 6))
+
+    fav_btns = ttk.Frame(fav_frame)
+    fav_btns.pack(fill="x")
+    play_fav_btn = ttk.Button(fav_btns, text="一键播")
+    play_fav_btn.pack(side="left")
+    radar_btn = ttk.Button(fav_btns, text="检测开播状态")
+    radar_btn.pack(side="left", padx=6)
+    del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
+    del_fav_btn.pack(side="left", padx=(0, 6))
+    shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
+    shortcut_btn.pack(side="left")
+
+    # Tab 2：播放历史
+    hist_frame = ttk.Frame(nb, padding=8)
+    nb.add(hist_frame, text="  播放历史（最近30条）  ")
+    hist_list = tk.Listbox(hist_frame, selectmode="single", font=("Microsoft YaHei UI", 10))
+    hist_list.pack(fill="both", expand=True, pady=(0, 6))
+    hist_btns = ttk.Frame(hist_frame)
+    hist_btns.pack(fill="x")
+    hist_play_btn = ttk.Button(hist_btns, text="重播选中")
+    hist_play_btn.pack(side="left")
+    hist_copy_btn = ttk.Button(hist_btns, text="复制链接")
+    hist_copy_btn.pack(side="left", padx=6)
+    hist_to_fav_btn = ttk.Button(hist_btns, text="转入收藏")
+    hist_to_fav_btn.pack(side="left")
+    hist_del_btn = ttk.Button(hist_btns, text="删除此条")
+    hist_del_btn.pack(side="left", padx=6)
+    hist_clear_btn = ttk.Button(hist_btns, text="清空历史")
+    hist_clear_btn.pack(side="right")
+
+    # --- 日志区（带实用工具栏）---
+    log_frame = ttk.LabelFrame(root, text="日志", padding=6)
+    log_frame.pack(fill="x", padx=12, pady=(0, 6))
+    log_bar = ttk.Frame(log_frame)
+    log_bar.pack(fill="x", pady=(0, 4))
+    log_copy_btn = ttk.Button(log_bar, text="复制全部")
+    log_copy_btn.pack(side="left", padx=(0, 4))
+    log_open_btn = ttk.Button(log_bar, text="打开 run.log")
+    log_open_btn.pack(side="left", padx=(0, 4))
+    log_clear_btn = ttk.Button(log_bar, text="清空视图")
+    log_clear_btn.pack(side="left", padx=(0, 4))
+    open_cache_btn = ttk.Button(log_bar, text="打开缓存目录")
+    open_cache_btn.pack(side="left", padx=(0, 4))
+    clean_cache_btn = ttk.Button(log_bar, text="清理缓存")
+    clean_cache_btn.pack(side="left", padx=(0, 4))
+    doctor_btn = ttk.Button(log_bar, text="全项体检")
+    doctor_btn.pack(side="left")
+    _ucfg_init = config._ui_cfg()
+    tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
+    hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
+    hotkey_chk = ttk.Checkbutton(log_bar, text="热键 Ctrl+Alt+P 播剪贴板", variable=hotkey_var)
+    hotkey_chk.pack(side="right", padx=(6, 0))
+    tray_chk = ttk.Checkbutton(log_bar, text="最小化到托盘", variable=tray_min_var)
+    tray_chk.pack(side="right")
+
+    log_text = tk.Text(log_frame, height=7, state="disabled", wrap="word",
+                       font=("Consolas", 9))
+    log_text.pack(fill="x")
+
+    ttk.Label(root, textvariable=status_var, foreground="#888",
+              font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=12, pady=(0, 4))
+
+    # --- 状态 ---
+    favorites = positions.load_favorites()
+    filtered_favorites = []
+    fav_live_status = {}  # {url: live_radar status dict}
+    history_items = positions.load_history()
+    last_meta_cache = {"title": "", "author": "", "url": ""}
+    last_clip_seen = {"url": ""}
+    tray_holder = {"ctrl": None}
+    caption_state = {"ctrl": None, "win": None, "stop": threading.Event()}
+    danmaku_state = {"ctrl": None, "win": None}
+
+    def _stop_danmaku(silent=False, sync=False):
+        ctrl = danmaku_state.get("ctrl")
+        win = danmaku_state.get("win")
+        danmaku_state["ctrl"] = None
+        danmaku_state["win"] = None
+        if ctrl is not None:
+            if sync:
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+            else:
+                threading.Thread(target=ctrl.stop, daemon=True).start()
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+        if not silent and (ctrl is not None or win is not None):
+            config.log("直播弹幕浮窗已关闭。")
+
+    def _save_danmaku_toggle():
+        enabled = bool(danmaku_var.get())
+        ucfg = config._ui_cfg()
+        ucfg["danmaku_enabled"] = enabled
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        if not enabled:
+            _stop_danmaku()
+        else:
+            config.log("已开启直播弹幕浮窗（支持 B站 / 抖音直播，右侧半透明停靠，支持点击穿透）。")
+
+    def _start_danmaku_for_gui(url):
+        _stop_danmaku(silent=True)
+        if config.danmaku_mod is None:
+            config.log("未加载 danmaku 模块，无法开启弹幕。")
+            return
+        norm_u = router.normalize_url(url)
+        if router.is_vod(norm_u):
+            config.log("当前为点播视频，自动跳过直播弹幕浮窗。")
+            return
+        win = config.danmaku_mod.DanmakuOverlay(
+            parent=root,
+            on_close=lambda: _stop_danmaku(silent=False),
+        )
+        danmaku_state["win"] = win
+        ctrl = config.danmaku_mod.start_danmaku(
+            norm_u,
+            on_danmaku=lambda user, text, _m: win.push(user, text),
+            on_status=win.set_status,
+            log_fn=config.log,
+        )
+        danmaku_state["ctrl"] = ctrl
+
+    def _stop_caption(silent=False, sync=False):
+        caption_state["stop"].set()
+        ctrl = caption_state.get("ctrl")
+        win = caption_state.get("win")
+        caption_state["ctrl"] = None
+        caption_state["win"] = None
+        if ctrl is not None:
+            if sync:
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+            else:
+                threading.Thread(target=ctrl.stop, daemon=True).start()
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+        if not silent and (ctrl is not None or win is not None):
+            config.log("实时翻译字幕已停止。")
+
+    def _save_translate_toggle():
+        enabled = bool(translate_var.get())
+        tcfg = config._translate_cfg()
+        tcfg["enabled"] = enabled
+        try:
+            config._save_translate_cfg(tcfg)
+        except Exception as exc:
+            config.log(f"写 config.json 失败：{exc}")
+        if not enabled:
+            _stop_caption()
+        else:
+            config.log("已开启实时翻译（英→中）：直播延迟约 3~6 秒，抖音视频约 4~8 秒。")
+
+    def _open_translate_settings():
+        tcfg = config._translate_cfg()
+        dlg = tk.Toplevel(root)
+        dlg.title("实时翻译设置（英→中 · Phase 2）")
+        dlg.geometry("540x655")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        row = 0
+
+        def _add_row(label, widget_fn):
+            nonlocal row
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
+            w = widget_fn(frm)
+            w.grid(row=row, column=1, sticky="ew", pady=3)
+            row += 1
+            return w
+
+        frm.columnconfigure(1, weight=1)
+
+        preset_labels = {
+            "fast": "fast（极速低延迟 · tiny.en）",
+            "balanced": "balanced（均衡推荐 · small.en）",
+            "accurate": "accurate（高精度 · beam=3）",
+        }
+        cur_preset = str(tcfg.get("quality_preset") or "balanced")
+        preset_var = tk.StringVar(value=preset_labels.get(cur_preset, preset_labels["balanced"]))
+        preset_box = _add_row("质量档位：", lambda p: ttk.Combobox(
+            p, textvariable=preset_var, state="readonly",
+            values=list(preset_labels.values())))
+
+        model_var = tk.StringVar(value=str(tcfg.get("model") or "small.en"))
+        _add_row("ASR 模型：", lambda p: ttk.Combobox(
+            p, textvariable=model_var, state="readonly",
+            values=["tiny.en", "base.en", "small.en", "medium.en"]))
+
+        def _on_preset_pick(*_):
+            key = preset_var.get().split("（", 1)[0].strip()
+            if config.asr_engine is not None and key in getattr(config.asr_engine, "QUALITY_PRESETS", {}):
+                model_var.set(config.asr_engine.QUALITY_PRESETS[key]["model"])
+
+        preset_box.bind("<<ComboboxSelected>>", _on_preset_pick)
+
+        mode_labels = {
+            "bilingual": "bilingual（双语：上英下中）",
+            "zh": "zh（仅中文）",
+            "en": "en（仅英文）",
+        }
+        cur_mode = str(tcfg.get("display_mode") or "bilingual")
+        mode_var = tk.StringVar(value=mode_labels.get(cur_mode, mode_labels["bilingual"]))
+        _add_row("字幕模式：", lambda p: ttk.Combobox(
+            p, textvariable=mode_var, state="readonly",
+            values=list(mode_labels.values())))
+
+        device_var = tk.StringVar(value=str(tcfg.get("device") or "auto"))
+        _add_row("计算设备：", lambda p: ttk.Combobox(
+            p, textvariable=device_var, state="readonly",
+            values=["auto", "cpu", "cuda"]))
+
+        backend_var = tk.StringVar(value=str(tcfg.get("translator") or "ollama"))
+        _add_row("翻译后端：", lambda p: ttk.Combobox(
+            p, textvariable=backend_var, state="readonly",
+            values=["ollama", "http", "argos", "none"]))
+
+        ollama_url_var = tk.StringVar(value=str(tcfg.get("ollama_url") or "http://127.0.0.1:11434"))
+        _add_row("Ollama 地址：", lambda p: ttk.Entry(p, textvariable=ollama_url_var))
+
+        ollama_model_var = tk.StringVar(value=str(tcfg.get("ollama_model") or "qwen2.5:7b-instruct"))
+        _add_row("Ollama 模型：", lambda p: ttk.Entry(p, textvariable=ollama_model_var))
+
+        api_base_var = tk.StringVar(value=str(tcfg.get("api_base") or ""))
+        _add_row("API Base：", lambda p: ttk.Entry(p, textvariable=api_base_var))
+
+        api_key_var = tk.StringVar(value=str(tcfg.get("api_key") or ""))
+        _add_row("API Key：", lambda p: ttk.Entry(p, textvariable=api_key_var, show="*"))
+
+        api_model_var = tk.StringVar(value=str(tcfg.get("api_model") or "gpt-4o-mini"))
+        _add_row("API 模型：", lambda p: ttk.Entry(p, textvariable=api_model_var))
+
+        font_var = tk.IntVar(value=int(tcfg.get("font_size") or 28))
+        _add_row("中文字号（px）：", lambda p: ttk.Spinbox(p, from_=14, to=64, textvariable=font_var))
+
+        opacity_var = tk.DoubleVar(value=float(tcfg.get("opacity") or 0.85))
+        _add_row("窗体透明度（0.3~1.0）：", lambda p: ttk.Entry(p, textvariable=opacity_var))
+
+        chk_row = ttk.Frame(frm)
+        chk_row.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        lower_q_var = tk.BooleanVar(value=bool(tcfg.get("lower_quality_audio", False)))
+        ttk.Checkbutton(chk_row, text="翻译时降档拉音频", variable=lower_q_var).pack(side="left", padx=(0, 10))
+        auto_srt_var = tk.BooleanVar(value=bool(tcfg.get("auto_export_srt", False)))
+        ttk.Checkbutton(chk_row, text="点播缓存自动生成同名双语 .srt", variable=auto_srt_var).pack(side="left", padx=(0, 10))
+        glossary_en_var = tk.BooleanVar(value=bool(tcfg.get("glossary_enabled", True)))
+        ttk.Checkbutton(chk_row, text="启用术语表", variable=glossary_en_var).pack(side="left")
+        row += 1
+
+        ttk.Label(frm, text="自定义术语表（每行 英文=中文，覆盖内置电竞/科技词库）：",
+                  font=("Microsoft YaHei UI", 9)).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        row += 1
+        gloss_text = tk.Text(frm, height=4, font=("Consolas", 9))
+        gloss_text.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        cur_gloss = tcfg.get("glossary") if isinstance(tcfg.get("glossary"), dict) else {}
+        if cur_gloss:
+            gloss_text.insert("1.0", "\n".join(f"{k}={v}" for k, v in cur_gloss.items()))
+        row += 1
+
+        # 当前生效后端状态行 + 「测试后端」按钮
+        status_row = ttk.Frame(frm)
+        status_row.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 4))
+        active_backend_var = tk.StringVar(value="当前生效后端：检测中…")
+        ttk.Label(status_row, textvariable=active_backend_var, foreground="#1E6FD9",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", fill="x", expand=True)
+        test_btn = ttk.Button(status_row, text="测试后端")
+        test_btn.pack(side="right")
+        row += 1
+
+        ttk.Label(
+            frm,
+            text="回退顺序：ollama → http(API) → argos(离线) → 仅英文字幕\n"
+                 "零改码接入 Ollama：装好 Ollama 并拉取模型后，填好上方地址点「测试后端」即可自动命中。",
+            foreground="#777", font=("Microsoft YaHei UI", 9),
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        row += 1
+
+        def _parse_glossary():
+            out_g = {}
+            for line in gloss_text.get("1.0", "end").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k and v:
+                    out_g[k] = v
+            return out_g
+
+        def _collect_cfg():
+            try:
+                fpx = max(14, min(64, int(font_var.get())))
+            except Exception:
+                fpx = 28
+            try:
+                op = max(0.25, min(1.0, float(opacity_var.get())))
+            except Exception:
+                op = 0.85
+            p_key = preset_var.get().split("（", 1)[0].strip() or "balanced"
+            m_key = mode_var.get().split("（", 1)[0].strip() or "bilingual"
+            out = config._translate_cfg()
+            out.update({
+                "enabled": bool(translate_var.get()),
+                "quality_preset": p_key,
+                "display_mode": m_key,
+                "model": model_var.get().strip() or "small.en",
+                "device": device_var.get().strip() or "auto",
+                "translator": backend_var.get().strip() or "ollama",
+                "ollama_url": ollama_url_var.get().strip() or "http://127.0.0.1:11434",
+                "ollama_model": ollama_model_var.get().strip() or "qwen2.5:7b-instruct",
+                "api_base": api_base_var.get().strip(),
+                "api_key": api_key_var.get().strip(),
+                "api_model": api_model_var.get().strip() or "gpt-4o-mini",
+                "font_size": fpx,
+                "opacity": round(op, 2),
+                "lower_quality_audio": bool(lower_q_var.get()),
+                "auto_export_srt": bool(auto_srt_var.get()),
+                "glossary_enabled": bool(glossary_en_var.get()),
+                "glossary": _parse_glossary(),
+            })
+            return out
+
+        def _run_backend_test(show_popup=True):
+            if config.asr_engine is None:
+                active_backend_var.set("当前生效后端：未安装 faster-whisper/asr_engine")
+                if show_popup:
+                    messagebox.showwarning("测试后端", "未检测到 asr_engine 依赖。", parent=dlg)
+                return
+            probe_cfg = _collect_cfg()
+            test_btn.config(state="disabled")
+            active_backend_var.set("当前生效后端：正在检测…")
+
+            def _worker():
+                res = config.asr_engine.test_translator_backend(probe_cfg, timeout=15.0)
+
+                def _done():
+                    if not dlg.winfo_exists():
+                        return
+                    test_btn.config(state="normal")
+                    b = res.get("backend", "none")
+                    det = res.get("detail") or ""
+                    active_backend_var.set(f"当前生效后端：{b}" + (f"（{det}）" if det else ""))
+                    config.log(f"翻译后端检测：{res.get('msg')}")
+                    if show_popup:
+                        if res.get("ok"):
+                            messagebox.showinfo("翻译后端测试成功", res.get("msg"), parent=dlg)
+                        else:
+                            messagebox.showwarning("翻译后端测试结果", res.get("msg"), parent=dlg)
+                root.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        test_btn.config(command=lambda: _run_backend_test(show_popup=True))
+        dlg.after(100, lambda: _run_backend_test(show_popup=False))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=row, column=0, columnspan=2, sticky="e")
+
+        def _save():
+            new_cfg = _collect_cfg()
+            try:
+                config._save_translate_cfg(new_cfg)
+                config.log(f"翻译设置已保存：档位={new_cfg['quality_preset']}，模型={new_cfg['model']}，"
+                           f"模式={new_cfg['display_mode']}，设备={new_cfg['device']}，后端={new_cfg['translator']}")
+                if caption_state.get("win") is not None:
+                    caption_state["win"].set_font(new_cfg["font_size"])
+                    caption_state["win"].set_opacity(new_cfg["opacity"])
+                    if hasattr(caption_state["win"], "set_mode"):
+                        caption_state["win"].set_mode(new_cfg["display_mode"])
+            except Exception as exc:
+                messagebox.showerror("保存失败", str(exc))
+                return
+            dlg.destroy()
+
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="保存", command=_save).pack(side="right")
+
+    def _persist_caption_win_state(st):
+        try:
+            cur = config._translate_cfg()
+            cur.update(st)
+            config._save_translate_cfg(cur)
+        except Exception:
+            pass
+
+    def _unlock_caption_click_through():
+        hit = False
+        win = caption_state.get("win")
+        if win is not None:
+            win.toggle_click_through(False)
+            hit = True
+        dwin = danmaku_state.get("win")
+        if dwin is not None:
+            dwin.toggle_click_through(False)
+            hit = True
+        if hit:
+            config.log("已解除字幕窗/弹幕窗点击穿透，可正常拖动或调整字号。")
+        else:
+            config.log("当前没有打开的字幕窗或弹幕窗。")
+
+    def _do_export_srt():
+        from tkinter import filedialog
+        raw = url_var.get().strip()
+        if not raw:
+            messagebox.showwarning("提示", "请先粘贴点播视频链接（B站 / 抖音 / YouTube）。")
+            return
+        url = router.normalize_url(raw)
+        if not router.is_vod(url) and not Path(raw).is_file():
+            messagebox.showinfo("提示", "离线导出时间轴对齐的 .srt 仅适用于点播视频或本地视频；直播请勾选「实时翻译」查看实时字幕。")
+            return
+        srt_path = filedialog.asksaveasfilename(
+            title="保存双语字幕 (.srt)",
+            defaultextension=".srt",
+            initialdir=str(config.CACHE_DIR if config.CACHE_DIR.exists() else config.BASE),
+            filetypes=[("SRT 字幕", "*.srt"), ("所有文件", "*.*")],
+        )
+        if not srt_path:
+            return
+        proxy = config.DEFAULT_PROXY if proxy_var.get() else None
+        qual = _selected_quality()
+        export_srt_btn.config(state="disabled")
+        info_var.set("正在导出双语 .srt（提取音频 + ASR + 翻译）…")
+
+        def worker():
+            try:
+                res = asr.export_srt_for_url(
+                    raw if Path(raw).is_file() else url,
+                    quality_name=qual,
+                    srt_out=srt_path,
+                    proxy=proxy,
+                    tcfg=config._translate_cfg(),
+                    on_progress=lambda m: root.after(0, lambda msg=m: info_var.set(msg)),
+                )
+                msg = (f"双语字幕已导出：\n{res['srt_path']}\n\n"
+                       f"共 {res['count']} 条，时长 {res['duration_sec']:.1f}s\n"
+                       f"ASR {res['asr_sec']:.2f}s + 翻译 {res['trans_sec']:.2f}s（{res['backend']} / {res['device']}）")
+                config.log(f"导出双语 SRT 成功：{res['srt_path']}（{res['count']} 条）")
+                root.after(0, lambda: (export_srt_btn.config(state="normal"), info_var.set("导出双语 SRT 完成"), messagebox.showinfo("导出完成", msg)))
+            except Exception as exc:
+                config.log(f"导出双语 SRT 失败：{exc}")
+                root.after(0, lambda err=str(exc): (export_srt_btn.config(state="normal"), info_var.set("导出 SRT 失败"), messagebox.showerror("导出失败", err)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_caption_for_gui():
+        _stop_caption(silent=True)
+        if config.asr_engine is None:
+            msg = "未安装 faster-whisper，请执行：pip install faster-whisper（播放照常）"
+            config.log(msg)
+            status_var.set(msg)
+            return
+        if config.caption_window is None:
+            config.log("字幕窗口模块不可用。")
+            return
+        tcfg = config._translate_cfg()
+        stop_ev = threading.Event()
+        caption_state["stop"] = stop_ev
+        win = config.caption_window.CaptionWindow(
+            parent=root,
+            font_size=tcfg.get("font_size", 28),
+            opacity=tcfg.get("opacity", 0.85),
+            on_close=lambda: _stop_caption(silent=False),
+            display_mode=tcfg.get("display_mode", "bilingual"),
+            x=tcfg.get("win_x"),
+            y=tcfg.get("win_y"),
+            width=tcfg.get("win_w"),
+            on_state_change=_persist_caption_win_state,
+        )
+        caption_state["win"] = win
+
+        def _on_cap(en, zh, meta):
+            win.show(en, zh)
+
+        def _boot():
+            ctrl = asr.start_live_caption(
+                on_caption=_on_cap,
+                on_status=win.set_status,
+                tcfg=tcfg,
+                stop_flag=stop_ev,
+                subtitle_mode=tcfg.get("display_mode", "bilingual"),
+            )
+            if stop_ev.is_set() and ctrl is not None:
+                ctrl.stop()
+            else:
+                caption_state["ctrl"] = ctrl
+
+        threading.Thread(target=_boot, daemon=True).start()
+
+    def _selected_quality():
+        sel = qual_list.curselection()
+        if sel and 0 <= sel[0] < len(quality_items):
+            return quality_items[sel[0]]["name"]
+        return "best"
+
+    def _append_log(line):
+        log_text.config(state="normal")
+        log_text.insert("end", line + "\n")
+        log_text.see("end")
+        log_text.config(state="disabled")
+
+    def _poll_log():
+        try:
+            while True:
+                _append_log(config._log_queue.get_nowait())
+        except queue.Empty:
+            pass
+        root.after(200, _poll_log)
+
+    def _save_cookie(*_):
+        cfg = config._load_config()
+        c = cfg.get("cookies") or {}
+        v = cookie_var.get()
+        if v == "cookies.txt":
+            return  # 由「选 cookies.txt」按钮负责写 file
+        c["browser"] = "" if v == "不用" else v
+        c.pop("file", None)
+        cfg["cookies"] = c
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+        except Exception as exc:
+            config.log(f"写 config.json 失败：{exc}")
+        config.log(f"Cookie 来源：{v}（只读浏览器本地登录态，不接触账号密码）")
+
+    def _save_vod_mode(*_):
+        mode = "cache" if vod_var.get().startswith("先下载") else "pipe"
+        cfg = config._load_config()
+        cfg["vod_mode"] = mode
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+        except Exception as exc:
+            config.log(f"写 config.json 失败：{exc}")
+        config.log("点播模式：" + ("先下载到本地（进度条可拖、可续播）"
+                                   if mode == "cache" else "边下边播（起播快，不能拖）"))
+
+    vod_box.bind("<<ComboboxSelected>>", _save_vod_mode)
+
+    def _check_login():
+        def worker():
+            config.log("正在验证 B 站登录状态 …")
+            r = quality.bili_login_check()
+            config.log(r["msg"])
+            if r.get("ok"):
+                config.log("大会员档位（1080P 高码率 / 4K / 杜比）已可用。")
+                root.after(0, lambda: messagebox.showinfo("B 站登录", r["msg"]))
+            else:
+                root.after(0, lambda: messagebox.showwarning("B 站登录", r["msg"]))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _qr_login():
+        if config.bili_login is None:
+            messagebox.showwarning("扫码登录", "缺少依赖：请先装 qrcode（pip install qrcode）。")
+            return
+
+        def worker():
+            config.log("正在生成登录二维码 …（用手机 B 站 App 扫码）")
+            r = config.bili_login.qr_login(log=lambda s: config.log(s), timeout=180)
+            if r.get("ok"):
+                cfg = config._load_config()
+                c = cfg.get("cookies") or {}
+                c["file"] = r.get("cookie_file") or str(config.BASE / "cookies.txt")
+                c["browser"] = ""
+                cfg["cookies"] = c
+                try:
+                    config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception as exc:
+                    config.log(f"写 config.json 失败：{exc}")
+                root.after(0, lambda: cookie_var.set("cookies.txt"))
+                chk = quality.bili_login_check()
+                config.log(chk["msg"])
+                root.after(0, lambda: messagebox.showinfo("扫码登录", chk["msg"]))
+                config.log("已就绪：点「获取画质」重新拉一次列表，会员档就会出现。")
+            else:
+                config.log(r.get("msg", "登录失败"))
+                root.after(0, lambda: messagebox.showwarning("扫码登录", r.get("msg", "登录失败")))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pick_cookie_file():
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="选择导出的 cookies.txt（Netscape 格式）",
+            filetypes=[("Cookie 文件", "*.txt"), ("所有文件", "*.*")])
+        if not p:
+            return
+        cfg = config._load_config()
+        c = cfg.get("cookies") or {}
+        c["file"] = p
+        c["browser"] = ""
+        cfg["cookies"] = c
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+            cookie_var.set("cookies.txt")
+            config.log(f"已使用 Cookie 文件：{p}")
+        except Exception as exc:
+            config.log(f"写 config.json 失败：{exc}")
+
+    def _do_diagnose():
+        def worker():
+            try:
+                config.refresh_paths()
+                config.log(f"PotPlayer：{config.POTPLAYER or '未找到'}；ffmpeg：{config.FFMPEG or '未找到'}")
+                env_data = env.probe_env(force=True)
+                s = env.env_summary(env_data)
+                for k, v in s.items():
+                    config.log(f"  {k}: {v}")
+                config.log(f"建议上限：{s.get('max_height')}P，可承受码率 "
+                           f"{s.get('capacity_kbps')} kbps")
+                missing = [n for n, ok in (("PotPlayer", bool(config.POTPLAYER)),
+                                           ("ffmpeg", bool(config.FFMPEG))) if not ok]
+                tail = ("\n\n缺少：" + "、".join(missing) + "\n点确定后可选择它们的位置。"
+                        if missing else "")
+                root.after(0, lambda: messagebox.showinfo(
+                    "本机环境",
+                    f"CPU：{s['cpu']}\n内存：{s['mem_gb']} GB\nGPU：{s['gpu']}\n"
+                    f"屏幕：{s['screen']}\n实测带宽：{s['bandwidth_mbps']} Mbps\n"
+                    f"建议最高：{s['max_height']}P{tail}"))
+                if missing:
+                    root.after(0, lambda: first_run_setup())
+            except Exception as exc:
+                config.log(f"检测失败：{exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _do_fetch():
+        raw = url_var.get().strip()
+        url = router.normalize_url(raw)
+        if url and url != raw:
+            url_var.set(url)
+            config.log(f"已把链接归一化为：{url}")
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接。")
+            return
+        proxy = config.DEFAULT_PROXY if proxy_var.get() else None
+        fetch_btn.config(state="disabled")
+        if router.is_vod(url) and "douyin.com" in url:
+            info_var.set("正在获取画质…（首次要用浏览器打开页面，约 10~15 秒）")
+        else:
+            info_var.set("正在获取画质…")
+
+        def worker():
+            try:
+                items, meta = quality.list_qualities_with_timeout(url, proxy, timeout=45.0)
+                parts = []
+                if config.live_radar is not None and router.detect_platform(url) == "bilibili" and router.is_vod(url):
+                    try:
+                        parts = config.live_radar.fetch_bili_parts(url, cookie_header=quality._bili_cookie_header())
+                    except Exception:
+                        parts = []
+                root.after(0, lambda: _on_qualities(items, meta, parts))
+            except Exception as exc:
+                root.after(0, lambda: _on_fetch_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_part_selected(*_):
+        idx = part_box.current()
+        if 0 <= idx < len(bili_parts_items):
+            chosen = bili_parts_items[idx]
+            if chosen.get("url"):
+                url_var.set(chosen["url"])
+                config.log(f"已切换 B站选集：{chosen['label']}")
+
+    def _on_qualities(items, meta, parts=None):
+        fetch_btn.config(state="normal")
+        if meta.get("resolved_url"):
+            url_var.set(meta["resolved_url"])
+        bili_parts_items.clear()
+        if parts and len(parts) > 1:
+            bili_parts_items.extend(parts)
+            part_box.config(state="readonly", values=[p["label"] for p in parts])
+            cur_u = url_var.get().strip()
+            sel_i = next((i for i, p in enumerate(parts) if p["url"] == cur_u), 0)
+            part_box.current(sel_i)
+            config.log(f"检测到 B站多P/番剧合集：共 {len(parts)} 集，可在上方「选集/分P」切换。")
+        else:
+            part_box.config(state="disabled", values=[])
+            part_var.set("（单集视频）")
+        quality_items.clear()
+        qual_list.delete(0, "end")
+        for it in items:
+            quality_items.append(it)
+            qual_list.insert("end", it["label"])
+        qual_list.selection_set(0)
+        author = meta.get("author") or ""
+        title = meta.get("title") or ""
+        last_meta_cache.update({"title": title, "author": author, "url": router.normalize_url(url_var.get().strip())})
+        platform = router.platform_name(meta.get("platform", router.detect_platform(url_var.get())))
+        info_var.set(f"{platform}{(' · ' + author) if author else ''}")
+        config.log(f"获取到 {len(items) - 1} 档画质（平台={platform}，主播={author or '未知'}）。")
+        if router.needs_proxy(url_var.get()) and not proxy_var.get():
+            messagebox.showinfo("代理提醒", "检测到海外平台（Twitch/YouTube），建议勾选「走代理」。")
+
+    def _on_fetch_error(err):
+        fetch_btn.config(state="normal")
+        info_var.set("获取画质失败")
+        config.log(f"获取画质失败：{err}")
+        messagebox.showerror("获取画质失败", err)
+
+    def _do_play(url=None, qual=None):
+        url = (url or url_var.get()).strip()
+        qual = qual or _selected_quality()
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接或选择收藏。")
+            return
+        proxy = config.DEFAULT_PROXY if proxy_var.get() else None
+        if router.needs_proxy(url) and not proxy_var.get():
+            if not messagebox.askyesno("代理提醒", "该平台为海外平台，建议走代理。是否现在启用代理？"):
+                pass  # 用户坚持直连
+            else:
+                proxy = config.DEFAULT_PROXY
+
+        config.log(f"开始播放：{url}，画质={qual}，代理={'开' if proxy else '关'}")
+        want_translate = bool(translate_var.get())
+        want_danmaku = bool(danmaku_var.get())
+        _stop_caption(silent=True)
+        _stop_danmaku(silent=True)
+
+        def worker():
+            try:
+                route = players.play(
+                    url, qual, proxy,
+                    on_done=lambda: root.after(0, lambda: (_stop_caption(silent=True), _stop_danmaku(silent=True))),
+                    on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
+                )
+                config.log(f"已用播放路线：{route}")
+                # 若有刚获取的标题/作者元信息，顺手回填到最新历史
+                norm_u = router.normalize_url(url)
+                if last_meta_cache.get("url") == norm_u and (last_meta_cache.get("title") or last_meta_cache.get("author")):
+                    positions.record_history(
+                        url=norm_u, quality=qual, platform=router.detect_platform(norm_u),
+                        route=route, proxy=bool(proxy),
+                        title=last_meta_cache.get("title", ""),
+                        author=last_meta_cache.get("author", ""),
+                    )
+                root.after(0, _refresh_history_list)
+                if want_translate:
+                    root.after(0, _start_caption_for_gui)
+                if want_danmaku:
+                    root.after(0, lambda u=norm_u: _start_danmaku_for_gui(u))
+            except config.huya.OfflineError as exc:
+                config.log(f"未开播：{exc}")
+                root.after(0, lambda: messagebox.showinfo("未开播", str(exc)))
+            except Exception as exc:
+                config.log(f"播放失败：{exc}")
+                root.after(0, lambda: messagebox.showerror("播放失败", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --- 剪贴板一键粘贴 / 失焦检测 ---
+    def _read_clipboard_url():
+        try:
+            raw = root.clipboard_get()
+        except Exception:
+            return ""
+        if not raw or not isinstance(raw, str):
+            return ""
+        if config.win_tray is not None:
+            ext = config.win_tray.extract_supported_url(raw)
+            if ext:
+                return router.normalize_url(ext)
+        norm = router.normalize_url(raw.strip())
+        if router.detect_platform(norm) != "other":
+            return norm
+        return ""
+
+    def _paste_and_fetch():
+        u = _read_clipboard_url()
+        if not u:
+            try:
+                raw = (root.clipboard_get() or "").strip()
+            except Exception:
+                raw = ""
+            if raw:
+                url_var.set(raw)
+                _do_fetch()
+            else:
+                messagebox.showinfo("提示", "剪贴板为空，或未检测到受支持的直播/视频链接。")
+            return
+        url_var.set(u)
+        if router.needs_proxy(u):
+            proxy_var.set(True)
+        config.log(f"从剪贴板识别链接：{u}")
+        _do_fetch()
+
+    def _on_focus_in(_event=None):
+        u = _read_clipboard_url()
+        if u and u != router.normalize_url(url_var.get().strip()) and u != last_clip_seen.get("url"):
+            last_clip_seen["url"] = u
+            status_var.set(f"检测到剪贴板链接（{router.platform_name(router.detect_platform(u))}），点「粘贴」即可获取画质")
+
+    # --- 收藏操作（支持搜索过滤、分组与开播状态雷达）---
+    def _refresh_fav_list(*_):
+        fav_list.delete(0, "end")
+        filtered_favorites.clear()
+        kw = fav_filter_var.get().strip().lower()
+        ordered = list(favorites)
+        # 若已执行过开播雷达检测，将直播中的主播自动置顶
+        if fav_live_status:
+            def _rank(it):
+                st = fav_live_status.get(it.get("url", "")) or {}
+                if st.get("live") is True:
+                    return 0
+                if st.get("live") is None:
+                    return 1
+                return 2
+            ordered.sort(key=_rank)
+        for it in ordered:
+            blob = f"{it.get('name','')} {it.get('group','')} {it.get('url','')} {it.get('quality','')}".lower()
+            if kw and kw not in blob:
+                continue
+            filtered_favorites.append(it)
+            st = fav_live_status.get(it.get("url", ""))
+            st_prefix = f"{st['status_text']} " if st and st.get("status_text") else ""
+            grp = f"[{it.get('group')}] " if it.get("group") else ""
+            proxy_mark = " · 代理" if it.get("proxy") else ""
+            live_title = f" — {st['title'][:22]}" if st and st.get("live") and st.get("title") else ""
+            fav_list.insert(
+                "end",
+                f"{st_prefix}{grp}{it.get('name','')}{live_title} | {positions.quality_display_name(it.get('quality','best'))} | {it.get('url','')}{proxy_mark}",
+            )
+
+    def _check_fav_live_status():
+        if config.live_radar is None:
+            messagebox.showinfo("提示", "未加载 live_radar 模块。")
+            return
+        if not favorites:
+            messagebox.showinfo("提示", "当前收藏列表为空。")
+            return
+        radar_btn.config(state="disabled")
+        status_var.set(f"正在并发检测 {len(favorites)} 个收藏的开播状态…")
+
+        def worker():
+            res = config.live_radar.check_many(favorites, max_workers=6, timeout=8.0)
+            live_cnt = sum(1 for v in res.values() if v.get("live") is True)
+
+            def _done():
+                fav_live_status.clear()
+                fav_live_status.update(res)
+                _refresh_fav_list()
+                radar_btn.config(state="normal")
+                status_var.set(f"开播检测完成：{live_cnt} 个直播中 / 共 {len(res)} 个收藏")
+                config.log(f"开播雷达检测完成：{live_cnt}/{len(res)} 正在直播（已置顶高亮）。")
+            root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _add_favorite():
+        name = anchor_var.get().strip()
+        url = router.normalize_url(url_var.get().strip())
+        qual = fav_qual_var.get().strip() or _selected_quality() or "best"
+        group = fav_group_var.get().strip()
+        if not name:
+            messagebox.showwarning("提示", "请填主播名。")
+            return
+        if not url:
+            messagebox.showwarning("提示", "请先粘贴直播间链接。")
+            return
+        item = {"name": name, "url": url, "quality": qual, "proxy": bool(proxy_var.get())}
+        if group:
+            item["group"] = group
+        favorites.append(item)
+        positions.save_favorites(favorites)
+        _refresh_fav_list()
+        anchor_var.set("")
+        config.log(f"已收藏：{name}（画质 {qual}" + (f"，分组 {group}" if group else "") + "）。")
+
+    def _selected_favorite():
+        sel = fav_list.curselection()
+        if sel and 0 <= sel[0] < len(filtered_favorites):
+            return filtered_favorites[sel[0]]
+        return None
+
+    def _play_favorite(_event=None):
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏。")
+            return
+        proxy_var.set(bool(fav.get("proxy")))
+        url_var.set(fav["url"])
+        _do_play(fav["url"], fav.get("quality", "best"))
+
+    def _del_favorite():
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏。")
+            return
+        favorites.remove(fav)
+        positions.save_favorites(favorites)
+        _refresh_fav_list()
+        config.log(f"已删除收藏：{fav.get('name')}。")
+
+    def _make_shortcut():
+        fav = _selected_favorite()
+        if not fav:
+            messagebox.showwarning("提示", "请先选中一个收藏，再从该收藏生成快捷方式。")
+            return
+        try:
+            result = positions.create_shortcut(fav.get("name", ""), fav["url"],
+                                               fav.get("quality", "best"), fav.get("proxy", False))
+            if result is None:
+                messagebox.showwarning("重名", "桌面已有同名快捷方式，请先改主播名或删除旧的，"
+                                             "本工具不会覆盖已有快捷方式。")
+            else:
+                messagebox.showinfo("完成", f"已生成：\n{result}")
+        except Exception as exc:
+            messagebox.showerror("失败", str(exc))
+
+    # --- 播放历史操作 ---
+    def _refresh_history_list():
+        nonlocal history_items
+        history_items = positions.load_history()
+        hist_list.delete(0, "end")
+        for it in history_items:
+            t_str = time.strftime("%m-%d %H:%M", time.localtime(it.get("ts") or 0))
+            plat = router.platform_name(it.get("platform") or router.detect_platform(it.get("url", "")))
+            title = it.get("title") or it.get("author") or it.get("url", "")
+            if len(title) > 42:
+                title = title[:42] + "…"
+            pos = int(it.get("position_ms") or 0)
+            pos_txt = f" · 上次 {positions._fmt_ms(pos)}" if pos > 5000 else ""
+            hist_list.insert(
+                "end",
+                f"[{t_str}] {plat} · {title} | {positions.quality_display_name(it.get('quality', 'best'))}{pos_txt}",
+            )
+
+    def _selected_history():
+        sel = hist_list.curselection()
+        if sel and 0 <= sel[0] < len(history_items):
+            return history_items[sel[0]]
+        return None
+
+    def _replay_history(_event=None):
+        it = _selected_history()
+        if not it:
+            messagebox.showwarning("提示", "请先选中一条播放历史。")
+            return
+        proxy_var.set(bool(it.get("proxy")))
+        url_var.set(it["url"])
+        _do_play(it["url"], it.get("quality", "best"))
+
+    def _copy_history_url():
+        it = _selected_history()
+        if not it:
+            return
+        root.clipboard_clear()
+        root.clipboard_append(it["url"])
+        config.log(f"已复制链接：{it['url']}")
+
+    def _history_to_fav():
+        it = _selected_history()
+        if not it:
+            return
+        name = (it.get("author") or it.get("title") or router.platform_name(it.get("platform", "")))[:24]
+        favorites.append({
+            "name": name,
+            "url": it["url"],
+            "quality": it.get("quality", "best"),
+            "proxy": bool(it.get("proxy")),
+        })
+        positions.save_favorites(favorites)
+        _refresh_fav_list()
+        config.log(f"已从历史转入收藏：{name}")
+
+    def _del_history_item():
+        it = _selected_history()
+        if not it:
+            return
+        history_items.remove(it)
+        positions.save_history(history_items)
+        _refresh_history_list()
+
+    def _clear_history():
+        if not history_items:
+            return
+        if not messagebox.askyesno("确认清空", "确定清空全部播放历史？"):
+            return
+        positions.save_history([])
+        _refresh_history_list()
+        config.log("播放历史已清空。")
+
+    # --- 日志工具栏 ---
+    def _copy_all_log():
+        txt = log_text.get("1.0", "end").strip()
+        if txt:
+            root.clipboard_clear()
+            root.clipboard_append(txt)
+            status_var.set("日志已复制到剪贴板")
+
+    def _open_log_file():
+        if config.LOG_FILE.exists():
+            try:
+                os.startfile(str(config.LOG_FILE))
+            except Exception as exc:
+                messagebox.showerror("打开失败", str(exc))
+        else:
+            messagebox.showinfo("提示", "暂无 run.log 文件。")
+
+    def _clear_log_view():
+        log_text.config(state="normal")
+        log_text.delete("1.0", "end")
+        log_text.config(state="disabled")
+
+    def _open_cache_dir():
+        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(config.CACHE_DIR))
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc))
+
+    def _do_clean_cache():
+        if not messagebox.askyesno("清理缓存", "确定清理 cache\\ 下已下载的视频和临时字幕？（会保留翻译模型就绪缓存）"):
+            return
+        r = env.clean_cache(keep_meta=True)
+        msg = f"清理完成：删除 {r['deleted']} 个文件，释放 {r['freed_mb']:.2f} MB。"
+        config.log(msg)
+        messagebox.showinfo("清理缓存", msg)
+
+    def _do_doctor():
+        doctor_btn.config(state="disabled")
+        status_var.set("正在执行全项体检…")
+
+        def worker():
+            doc = env.run_doctor()
+            config.log("全项体检完成：\n" + doc["report"])
+            root.after(0, lambda: (doctor_btn.config(state="normal"), status_var.set("全项体检完成"), messagebox.showinfo("LivePot 全项体检", doc["report"])))
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --- 系统托盘与全局热键（Ctrl+Alt+P）---
+    def _show_main_window():
+        try:
+            root.deiconify()
+            root.state("normal")
+            root.lift()
+            root.focus_force()
+        except Exception:
+            pass
+
+    def _play_clipboard_direct():
+        u = _read_clipboard_url()
+        if not u:
+            config.log("全局热键触发：剪贴板中未检测到受支持的直播/视频链接。")
+            if tray_holder.get("ctrl"):
+                tray_holder["ctrl"].notify("LivePot", "剪贴板中未识别到直播或视频链接")
+            return
+        url_var.set(u)
+        if router.needs_proxy(u):
+            proxy_var.set(True)
+        config.log(f"热键 Ctrl+Alt+P 播放剪贴板链接：{u}")
+        if tray_holder.get("ctrl"):
+            tray_holder["ctrl"].notify("LivePot 正在打开", f"{router.platform_name(router.detect_platform(u))}：{u[:48]}")
+        _do_play(u, "smart")
+
+    def _play_latest_history():
+        items = positions.load_history()
+        if not items:
+            _show_main_window()
+            return
+        top_it = items[0]
+        url_var.set(top_it["url"])
+        proxy_var.set(bool(top_it.get("proxy")))
+        _do_play(top_it["url"], top_it.get("quality", "best"))
+
+    def _save_ui_toggles():
+        ucfg = config._ui_cfg()
+        ucfg["minimize_to_tray"] = bool(tray_min_var.get())
+        ucfg["hotkey_enabled"] = bool(hotkey_var.get())
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        tc = tray_holder.get("ctrl")
+        if tc is not None:
+            ok = tc.set_hotkey(ucfg["hotkey_enabled"])
+            if ucfg["hotkey_enabled"]:
+                config.log("全局热键 Ctrl+Alt+P 已启用（一键播放剪贴板链接）。" if ok else "全局热键 Ctrl+Alt+P 注册失败（可能被其他软件占用）。")
+            else:
+                config.log("全局热键 Ctrl+Alt+P 已关闭。")
+
+    def _on_unmap(_event=None):
+        try:
+            if tray_min_var.get() and tray_holder.get("ctrl") is not None and root.state() == "iconic":
+                root.withdraw()
+                tray_holder["ctrl"].notify("LivePot 已最小化到托盘", "左键托盘图标恢复窗口，右键可快速操作")
+        except Exception:
+            pass
+
+    def _on_main_close():
+        _stop_caption(silent=True, sync=True)
+        _stop_danmaku(silent=True, sync=True)
+        if config.douyin_mod is not None and hasattr(config.douyin_mod, "shutdown_pool"):
+            try:
+                config.douyin_mod.shutdown_pool()
+            except Exception:
+                pass
+        tc = tray_holder.get("ctrl")
+        tray_holder["ctrl"] = None
+        if tc is not None:
+            try:
+                tc.stop(timeout=2.0)
+            except Exception:
+                pass
+        _clear_gui_pid()
+        root.destroy()
+
+    if config.win_tray is not None:
+        try:
+            tc = config.win_tray.TrayController(
+                tooltip=f"LivePot v{config.VERSION}",
+                icon_exe=config.POTPLAYER,
+                menu_items=[
+                    ("显示主窗口", lambda: root.after(0, _show_main_window)),
+                    ("播放最近一条", lambda: root.after(0, _play_latest_history)),
+                    ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
+                    ("---", None),
+                    ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
+                    ("关闭直播弹幕", lambda: root.after(0, lambda: _stop_danmaku(silent=False))),
+                    ("---", None),
+                    ("退出 LivePot", lambda: root.after(0, _on_main_close)),
+                ],
+                on_left_click=lambda: root.after(0, _show_main_window),
+                on_hotkey=lambda: root.after(0, _play_clipboard_direct),
+                hotkey_enabled=bool(hotkey_var.get()),
+                log_fn=config.log,
+            )
+            if tc.start():
+                tray_holder["ctrl"] = tc
+        except Exception as exc:
+            config.log(f"系统托盘初始化跳过：{exc}")
+
+    # 绑定
+    paste_btn.config(command=_paste_and_fetch)
+    fetch_btn.config(command=_do_fetch)
+    play_btn.config(command=_do_play)
+    translate_chk.config(command=_save_translate_toggle)
+    danmaku_chk.config(command=_save_danmaku_toggle)
+    translate_cfg_btn.config(command=_open_translate_settings)
+    export_srt_btn.config(command=_do_export_srt)
+    stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
+    unlock_ct_btn.config(command=_unlock_caption_click_through)
+    cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
+    pick_ck_btn.config(command=_pick_cookie_file)
+    check_login_btn.config(command=_check_login)
+    qr_btn.config(command=_qr_login)
+    diag_btn.config(command=_do_diagnose)
+    add_btn.config(command=_add_favorite)
+    play_fav_btn.config(command=_play_favorite)
+    radar_btn.config(command=_check_fav_live_status)
+    del_fav_btn.config(command=_del_favorite)
+    shortcut_btn.config(command=_make_shortcut)
+    part_box.bind("<<ComboboxSelected>>", _on_part_selected)
+    fav_filter_var.trace_add("write", _refresh_fav_list)
+    fav_list.bind("<Double-Button-1>", _play_favorite)
+    hist_play_btn.config(command=_replay_history)
+    hist_copy_btn.config(command=_copy_history_url)
+    hist_to_fav_btn.config(command=_history_to_fav)
+    hist_del_btn.config(command=_del_history_item)
+    hist_clear_btn.config(command=_clear_history)
+    hist_list.bind("<Double-Button-1>", _replay_history)
+    log_copy_btn.config(command=_copy_all_log)
+    log_open_btn.config(command=_open_log_file)
+    log_clear_btn.config(command=_clear_log_view)
+    open_cache_btn.config(command=_open_cache_dir)
+    clean_cache_btn.config(command=_do_clean_cache)
+    doctor_btn.config(command=_do_doctor)
+    tray_chk.config(command=_save_ui_toggles)
+    hotkey_chk.config(command=_save_ui_toggles)
+    url_entry.bind("<Return>", lambda e: _do_fetch())
+    root.bind("<FocusIn>", _on_focus_in)
+    root.bind("<Unmap>", _on_unmap)
+    root.protocol("WM_DELETE_WINDOW", _on_main_close)
+
+    _refresh_fav_list()
+    _refresh_history_list()
+    config.log(f"LivePot v{config.VERSION} 启动（PID={os.getpid()}，{time.strftime('%Y-%m-%d %H:%M:%S')}）。"
+               f"PotPlayer={'OK' if config.POTPLAYER else '缺失'}，ffmpeg={'OK' if config.FFMPEG else '缺失'}，"
+               f"托盘={'OK' if tray_holder.get('ctrl') else '关闭'}。")
+    root.after(200, _poll_log)
+    root.mainloop()

@@ -26,7 +26,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
 | Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 14-item health check, `--clean-cache`, and concurrent live-status radar for favorites |
-| Automated Tests & CI | 21 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI |
+| Automated Tests & CI | 22 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & portable zip release |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
 | Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili & Douyin live streams (click-through, drag, font resize) |
 
@@ -110,6 +110,18 @@ scrubbing and speed control all behave normally.
 - **Zero-code Ollama integration**: Ollama is not required out of the box (offline `argos` works automatically). If you install Ollama later and pull a model (e.g. `ollama pull qwen2.5:7b-instruct`), **no code changes are needed** — simply enter your `ollama_url` (default `http://127.0.0.1:11434`) in **翻译设置…** and click **测试后端** to verify automatic detection.
 - **Stability guards (0.5.1+)**: 45-second watchdogs for quality fetching and stalled VOD downloads, 20-second translator init cap with local `cache/argos_ready.json` readiness cache, and single-instance old-process detection on GUI startup.
 - **Phase 2 upgrades (0.6.0+)**: offline/auto bilingual `.srt` export (UTF-8-SIG, exact Whisper timestamps for 100% PotPlayer seek sync), `fast`/`balanced`/`accurate` presets, built-in + custom glossary, persistent overlay geometry/font/mode, bilingual/zh/en toggle, copy-last-line, and 50-line history drawer.
+
+## Architecture & Portable Build (1.0.0+)
+
+Since `1.0.0`, the former monolithic `LivePot.pyw` is organized into the 11-submodule `livepot/` package (`config`, `router`, `env`, `quality`, `netproxy`, `positions`, `players`, `asr`, `cli`, `gui`, `__init__`), while `LivePot.pyw` stays a thin backward-compatible entrypoint.
+
+Build a ready-to-run Windows portable bundle (`build\dist\LivePot-portable-win64.zip`, bundling `livepot/`, `streamlink`, `yt-dlp`, and translation modules with unused 580 MB CUDA DLLs stripped):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+```
+
+Drop `ffmpeg.exe` into the `tools\` folder next to `LivePot.exe` and double-click to launch (pass `-OneFile` if you specifically want a single-file executable).
 
 ## Privacy
 

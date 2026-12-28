@@ -149,9 +149,9 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 ## 目录结构
 
 ```
-LivePot.pyw          主程序（GUI + CLI 入口）
-LivePot.py           同上（无 .pyw 的平台用这个）
+LivePot.pyw          薄入口垫片（GUI + CLI + 冻结版自调度，100% 兼容历史调用）
 LiveToPotPlayer.pyw  0.1.x 兼容入口（老快捷方式仍可用）
+livepot\             核心功能包（11 个子模块：config/router/env/quality/netproxy/positions/players/asr/cli/gui）
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
 douyin.py            抖音视频解析（常驻预热 Edge 池 + 主页最新一条解析）
 live_radar.py        收藏主播并发开播雷达、B站多P/番剧选集与全平台中文档位映射
@@ -161,15 +161,25 @@ caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点
 win_tray.py          纯 Win32 系统托盘、Ctrl+Alt+P 全局热键与分享文案提链（零外部依赖）
 bili_login.py        B 站扫码登录，写 cookies.txt
 env_probe.py         独立硬件/网络探测脚本
+build\build_exe.ps1  Windows 绿色便携包打包脚本（默认 --onedir 秒开并输出 LivePot-portable-win64.zip，可选 -OneFile）
 使用说明.md           中文使用手册
 验收报告.md           各版本实测记录
 config.json          本机路径与 Cookie 配置（不入库）
 favorites.json       收藏列表（不入库）
+history.json         最近 30 条播放历史（不入库）
 run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
 .github\             Issue 模板、CI 自动测试与 Release 工作流
-tests\               零网络离线自动化测试套件（python -m unittest discover -s tests -v）
+tests\               22 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
+
+### 构建 Windows 绿色便携版（1.0.0+）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+```
+
+产物位于 `build\dist\LivePot\` 与 `build\dist\LivePot-portable-win64.zip`（内置完整 `livepot/`、`streamlink`、`yt-dlp` 与离线翻译依赖，自动剥离未使用的 580 MB CUDA DLL；默认 `--onedir` 毫秒级启动、零临时解压；如需单文件 exe 可追加 `-OneFile`）。把 `ffmpeg.exe` 放进同级 `tools\` 目录即可零配置使用。
 
 ---
 

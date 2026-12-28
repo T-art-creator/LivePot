@@ -1,0 +1,332 @@
+# -*- coding: utf-8 -*-
+"""LivePot 命令行模式入口。"""
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import asr, config, env, gui, players, quality, router
+
+
+def cli_main():
+    config._print_to_stdout = True
+    for attr in ("stdout", "stderr"):
+        stream = getattr(sys, attr, None)
+        if stream is None:
+            setattr(sys, attr, open(os.devnull, "w", encoding="utf-8"))
+        else:
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    parser = argparse.ArgumentParser(description=f"{config.APP_NAME} — 直播间 / 视频 一键 PotPlayer")
+    parser.add_argument("--url", help="直播间或视频链接")
+    parser.add_argument("--quality", default="best", help="画质名（默认 best/自动）")
+    parser.add_argument("--proxy", action="store_true", help="走代理 127.0.0.1:7890")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="打印本机硬件/带宽报告并退出")
+    parser.add_argument("--doctor", action="store_true",
+                        help="一次性体检 PotPlayer/ffmpeg/依赖/Edge/Cookie/ASR/Argos/代理/缓存 状态")
+    parser.add_argument("--clean-cache", action="store_true",
+                        help="清理 cache\\ 下的缓存视频与字幕文件（保留翻译就绪缓存）")
+    parser.add_argument("--part", type=int,
+                        help="B站多P视频或番剧选集号（从 1 开始）")
+    parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
+    parser.add_argument("--check-login", action="store_true",
+                        help="验证 B 站 Cookie 登录状态与大会员权限")
+    parser.add_argument("--vod-mode", choices=["cache", "pipe"],
+                        help="点播播放方式：cache=先下载到本地（可拖进度条、可续播）；"
+                             "pipe=边下边播（起播快、不能拖）")
+    parser.add_argument("--translate", action="store_true",
+                        help="开启实时英译中字幕（独立置顶字幕窗）")
+    parser.add_argument("--danmaku", action="store_true",
+                        help="开启直播弹幕置顶浮窗（支持 B站 / 抖音直播）")
+    parser.add_argument("--srt-out",
+                        help="导出双语 .srt 字幕路径（点播可单独导出时间轴对齐 .srt；配合 --translate 时直播边播边录）")
+    parser.add_argument("--subtitle-mode", choices=["bilingual", "zh", "en"],
+                        help="字幕显示/导出模式：bilingual=双语 / zh=仅中文 / en=仅英文")
+    parser.add_argument("--translate-preset", choices=["fast", "balanced", "accurate"],
+                        help="翻译质量档位：fast=极速 / balanced=均衡 / accurate=高精度")
+    parser.add_argument("--force-new", action="store_true",
+                        help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
+    args = parser.parse_args()
+
+    if getattr(args, "vod_mode", None):
+        cfg = config._load_config()
+        cfg["vod_mode"] = args.vod_mode
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+            print(f"点播模式已设为 {args.vod_mode}（写入 config.json）", flush=True)
+        except OSError as exc:
+            print(f"写 config.json 失败：{exc}", flush=True)
+
+    if getattr(args, "check_login", False):
+        r = quality.bili_login_check()
+        print(r["msg"], flush=True)
+        sys.exit(0 if r.get("ok") else 3)
+
+    if getattr(args, "clean_cache", False):
+        r = env.clean_cache(keep_meta=True)
+        print(f"缓存清理完成：删除 {r['deleted']} 个文件，释放 {r['freed_mb']:.2f} MB。", flush=True)
+        if not args.url and not args.diagnose and not getattr(args, "doctor", False):
+            return
+
+    if getattr(args, "doctor", False):
+        doc = env.run_doctor()
+        print(doc["report"], flush=True)
+        if args.out:
+            try:
+                Path(args.out).expanduser().write_text(doc["report"], encoding="utf-8")
+                print(f"\n体检报告已写入：{args.out}", flush=True)
+            except OSError as exc:
+                print(f"写体检报告失败：{exc}", flush=True)
+        return
+
+    if args.diagnose:
+        env_data = env.probe_env(force=True)
+        s = env.env_summary(env_data)
+        report = env.build_diagnostic_report(env_data, s)
+        print(report, flush=True)
+        if args.out:
+            try:
+                Path(args.out).expanduser().write_text(report, encoding="utf-8")
+                print(f"\n报告已写入：{args.out}", flush=True)
+            except OSError as exc:
+                print(f"写报告失败：{exc}", flush=True)
+        return
+
+    if not args.url:
+        print("未提供 --url，打开图形窗口…", flush=True)
+        config._print_to_stdout = False
+        gui.run_gui(force_new=bool(getattr(args, "force_new", False)))
+        return
+
+    proxy = config.DEFAULT_PROXY if args.proxy else None
+    if getattr(args, "part", None) and router.detect_platform(router.normalize_url(args.url)) == "bilibili":
+        p_url, p_lbl, p_all = quality.resolve_bili_part_url(router.normalize_url(args.url), args.part)
+        if p_lbl:
+            config.log(f"B站选集（共 {len(p_all)} 集）：选中 {p_lbl}")
+            args.url = p_url
+
+    # 纯离线点播导出双语 .srt 模式（传了 --srt-out 且未同时传 --translate）
+    if getattr(args, "srt_out", None) and not getattr(args, "translate", False):
+        tcfg = config._translate_cfg()
+        if getattr(args, "subtitle_mode", None):
+            tcfg["display_mode"] = args.subtitle_mode
+        if getattr(args, "translate_preset", None):
+            tcfg["quality_preset"] = args.translate_preset
+        try:
+            res = asr.export_srt_for_url(
+                args.url,
+                quality_name=args.quality,
+                srt_out=args.srt_out,
+                proxy=proxy,
+                tcfg=tcfg,
+                mode=tcfg.get("display_mode", "bilingual"),
+            )
+            config.log(f"双语字幕导出完成：{res['srt_path']}（{res['count']} 条，时长 {res['duration_sec']:.1f}s，"
+                       f"ASR {res['asr_sec']:.2f}s + 翻译 {res['trans_sec']:.2f}s，后端={res['backend']}，设备={res['device']}）")
+            return
+        except Exception as exc:
+            config.log(f"导出字幕失败：{exc}")
+            sys.exit(1)
+
+    platform = router.detect_platform(args.url)
+    config.log(f"命令行播放：平台={router.platform_name(platform)}，画质={args.quality}，"
+               f"代理={'开' if proxy else '关'}")
+    if router.needs_proxy(args.url) and not args.proxy:
+        config.log("提示：该平台为海外平台，建议加 --proxy 走代理。")
+
+    try:
+        route = players.play(args.url, args.quality, proxy)
+        config.log(f"已用路线：{route}。播放结束后进程自动退出。")
+    except config.huya.OfflineError as exc:
+        config.log(f"未开播：{exc}")
+        sys.exit(2)
+    except Exception as exc:
+        config.log(f"播放失败：{exc}")
+        sys.exit(1)
+
+    # 播放由后台线程/子进程承载；命令行阻塞直到播放结束（用户关闭播放器），Ctrl+C 可中断。
+    dm_cli_ctrl = None
+    if getattr(args, "danmaku", False):
+        if config.danmaku_mod is None:
+            config.log("未加载 danmaku 模块，跳过弹幕。")
+        elif not getattr(args, "translate", False):
+            # 仅开启弹幕模式：主线程承载 DanmakuOverlay 独立右侧弹幕窗
+            dm_holder = {"ctrl": None, "stop": threading.Event()}
+
+            def _cli_stop_dm():
+                dm_holder["stop"].set()
+                c = dm_holder.get("ctrl")
+                dm_holder["ctrl"] = None
+                if c is not None:
+                    try:
+                        c.stop()
+                    except Exception:
+                        pass
+
+            dm_win = config.danmaku_mod.DanmakuOverlay(parent=None, on_close=_cli_stop_dm)
+
+            def _on_dm(user, text, _meta):
+                dm_win.push(user, text)
+                config.log(f"[弹幕] {user}: {text}")
+
+            dm_holder["ctrl"] = config.danmaku_mod.start_danmaku(
+                router.normalize_url(args.url),
+                on_danmaku=_on_dm,
+                on_status=dm_win.set_status,
+                log_fn=config.log,
+            )
+
+            def _poll_dm_done():
+                if config._play_done.is_set() or dm_holder["stop"].is_set():
+                    _cli_stop_dm()
+                    dm_win.close()
+                    return
+                dm_win.win.after(300, _poll_dm_done)
+
+            dm_win.win.after(300, _poll_dm_done)
+            try:
+                dm_win.mainloop()
+            except KeyboardInterrupt:
+                config.log("用户中断，退出。")
+            finally:
+                _cli_stop_dm()
+                dm_win.close()
+            try:
+                while not config._play_done.is_set():
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                config.log("用户中断，退出。")
+            return
+        else:
+            # 同时开了 --translate 与 --danmaku：弹幕在 CLI 实时输出日志，字幕窗由下方主循环承载
+            dm_cli_ctrl = config.danmaku_mod.start_danmaku(
+                router.normalize_url(args.url),
+                on_danmaku=lambda u, t, _m: config.log(f"[弹幕] {u}: {t}"),
+                on_status=lambda s: config.log(f"[弹幕状态] {s}"),
+                log_fn=config.log,
+            )
+
+    if getattr(args, "translate", False):
+        if config.asr_engine is None:
+            config.log("未安装 faster-whisper，请执行：pip install faster-whisper（播放照常进行）")
+        else:
+            tcfg = config._translate_cfg()
+            if getattr(args, "subtitle_mode", None):
+                tcfg["display_mode"] = args.subtitle_mode
+            if getattr(args, "translate_preset", None):
+                tcfg["quality_preset"] = args.translate_preset
+            cap_state = {"ctrl": None, "stop": threading.Event()}
+
+            def _cli_stop_caption():
+                cap_state["stop"].set()
+                ctrl = cap_state.get("ctrl")
+                cap_state["ctrl"] = None
+                if ctrl is not None:
+                    try:
+                        ctrl.stop()
+                    except Exception:
+                        pass
+
+            def _cli_save_win_state(st):
+                try:
+                    cur = config._translate_cfg()
+                    cur.update(st)
+                    config._save_translate_cfg(cur)
+                except Exception:
+                    pass
+
+            if config.caption_window is not None:
+                win = config.caption_window.CaptionWindow(
+                    parent=None,
+                    font_size=tcfg.get("font_size", 28),
+                    opacity=tcfg.get("opacity", 0.85),
+                    on_close=_cli_stop_caption,
+                    display_mode=tcfg.get("display_mode", "bilingual"),
+                    x=tcfg.get("win_x"),
+                    y=tcfg.get("win_y"),
+                    width=tcfg.get("win_w"),
+                    on_state_change=_cli_save_win_state,
+                )
+
+                def _on_cap(en, zh, meta):
+                    win.show(en, zh)
+                    config.log(f"[字幕#{meta['index']}] EN: {en}"
+                               + (f" | ZH: {zh}" if zh else "")
+                               + f" (ASR {meta['asr_ms']:.0f}ms, 翻译 {meta['trans_ms']:.0f}ms, 总 {meta['total_ms']:.0f}ms)")
+
+                def _boot():
+                    ctrl = asr.start_live_caption(
+                        on_caption=_on_cap,
+                        on_status=win.set_status,
+                        tcfg=tcfg,
+                        stop_flag=cap_state["stop"],
+                        srt_out=getattr(args, "srt_out", None),
+                        subtitle_mode=tcfg.get("display_mode", "bilingual"),
+                    )
+                    if cap_state["stop"].is_set() and ctrl is not None:
+                        ctrl.stop()
+                    else:
+                        cap_state["ctrl"] = ctrl
+
+                threading.Thread(target=_boot, daemon=True).start()
+
+                def _poll_done():
+                    if config._play_done.is_set() or cap_state["stop"].is_set():
+                        _cli_stop_caption()
+                        win.close()
+                        return
+                    win.win.after(300, _poll_done)
+
+                win.win.after(300, _poll_done)
+                try:
+                    win.mainloop()
+                except KeyboardInterrupt:
+                    config.log("用户中断，退出。")
+                finally:
+                    _cli_stop_caption()
+                    if dm_cli_ctrl is not None:
+                        try:
+                            dm_cli_ctrl.stop()
+                        except Exception:
+                            pass
+                    win.close()
+                # 若字幕窗先被关掉，继续等到主播放结束
+                try:
+                    while not config._play_done.is_set():
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    config.log("用户中断，退出。")
+                return
+            else:
+                def _on_cap_cli(en, zh, meta):
+                    config.log(f"[字幕#{meta['index']}] EN: {en}" + (f" | ZH: {zh}" if zh else ""))
+
+                ctrl = asr.start_live_caption(
+                    on_caption=_on_cap_cli,
+                    tcfg=tcfg,
+                    stop_flag=cap_state["stop"],
+                    srt_out=getattr(args, "srt_out", None),
+                    subtitle_mode=tcfg.get("display_mode", "bilingual"),
+                )
+                cap_state["ctrl"] = ctrl
+                try:
+                    while not config._play_done.is_set():
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    config.log("用户中断，退出。")
+                finally:
+                    _cli_stop_caption()
+                return
+
+    try:
+        while not config._play_done.is_set():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        config.log("用户中断，退出。")

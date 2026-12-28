@@ -1,7 +1,9 @@
-# 打包成单文件 exe（Windows）
-# 用法：powershell -ExecutionPolicy Bypass -File build\build_exe.ps1
+﻿# 打包 Windows 绿色便携版（默认 --onedir 秒开、零临时解压；可选 -OneFile 单文件）及 -Zip 压缩包
+# 用法：powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 [-OutDir <dir>] [-Zip] [-OneFile]
 param(
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$Zip,
+    [switch]$OneFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,31 +12,215 @@ Set-Location $root
 
 if (-not $OutDir) { $OutDir = Join-Path $root "build\dist" }
 
-python -c "import PyInstaller" 2>$null
+$py = (Get-Command python -ErrorAction SilentlyContinue)
+if ($py) { $pyExe = $py.Source } elseif (Test-Path "D:\Program Files\python\python.exe") { $pyExe = "D:\Program Files\python\python.exe" } else { throw "未找到 python.exe" }
+
+& $pyExe -c "import PyInstaller" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "未安装 PyInstaller，正在安装…"
-    python -m pip install -q pyinstaller
+    & $pyExe -m pip install -q pyinstaller
 }
 
-Write-Host "开始打包 LivePot …"
-python -m PyInstaller `
-    --noconfirm --clean --onefile --windowed `
-    --name LivePot `
-    --add-data "README.md;." `
-    --add-data "使用说明.md;." `
-    --add-data "CHANGELOG.md;." `
-    --hidden-import qrcode `
-    --hidden-import PIL.Image `
-    --hidden-import PIL.ImageTk `
-    --distpath "$OutDir" `
-    --workpath "build\build" `
-    --specpath "build" `
-    LivePot.pyw
+$rootPosix = $root.Replace('\', '/')
+$oneFilePy = if ($OneFile) { "True" } else { "False" }
+$specPath = Join-Path $root "build\LivePot.spec"
 
+$specContent = @"
+# -*- mode: python ; coding: utf-8 -*-
+import os
+from pathlib import Path
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
+
+ROOT = "$rootPosix"
+ONEFILE = $oneFilePy
+
+datas = [
+    (f"{ROOT}/README.md", "."),
+    (f"{ROOT}/使用说明.md", "."),
+    (f"{ROOT}/CHANGELOG.md", "."),
+]
+binaries = []
+hiddenimports = [
+    "huya",
+    "douyin",
+    "bili_login",
+    "env_probe",
+    "asr_engine",
+    "caption_window",
+    "win_tray",
+    "live_radar",
+    "danmaku",
+    "qrcode",
+    "PIL.Image",
+    "PIL.ImageTk",
+    "yt_dlp",
+    "yt_dlp.version",
+    "streamlink",
+    "streamlink_cli",
+    "streamlink_cli.main",
+]
+hiddenimports += collect_submodules("livepot")
+
+# 完整打包 streamlink + streamlink_cli，并显式复制 plugins/*.py 供 load_path() 运行时加载
+for pkg in ("streamlink", "streamlink_cli"):
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
+
+try:
+    import streamlink as _sl_mod
+    _sl_plugins = Path(_sl_mod.__file__).resolve().parent / "plugins"
+    if _sl_plugins.is_dir():
+        datas.append((str(_sl_plugins), "streamlink/plugins"))
+except Exception:
+    pass
+
+# 打包 yt-dlp 子模块与数据文件（排除测试与无关巨型依赖）
+try:
+    hiddenimports += [
+        m for m in collect_submodules("yt_dlp")
+        if not m.startswith("yt_dlp.extractor.test")
+    ]
+    datas += collect_data_files("yt_dlp")
+except Exception:
+    pass
+
+# 复制关键包元数据，使冻结版 --doctor / --diagnose 精准显示版本号
+for dist_name in (
+    "streamlink",
+    "yt-dlp",
+    "playwright",
+    "faster-whisper",
+    "ctranslate2",
+    "numpy",
+    "qrcode",
+):
+    try:
+        datas += copy_metadata(dist_name)
+    except Exception:
+        pass
+
+a = Analysis(
+    [f"{ROOT}/LivePot.pyw"],
+    pathex=[ROOT],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=sorted(set(hiddenimports)),
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["torch", "spacy", "stanza", "matplotlib", "scipy"],
+    noarchive=False,
+    optimize=0,
+)
+
+# 剔除未使用且无 CUDA 12 / TensorRT 10 运行库支撑的巨型 GPU provider DLL（立省 ~580 MB，保留 CPU onnxruntime）
+_DROP_DLLS = (
+    "onnxruntime_providers_cuda.dll",
+    "onnxruntime_providers_tensorrt.dll",
+)
+a.binaries = [
+    item for item in a.binaries
+    if not any(d in item[0].lower() for d in _DROP_DLLS)
+]
+
+pyz = PYZ(a.pure)
+
+if ONEFILE:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="LivePot",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="LivePot",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        disable_windowed_traceback=False,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        name="LivePot",
+    )
+"@
+
+Set-Content -Path $specPath -Value $specContent -Encoding UTF8
+
+$modeLabel = if ($OneFile) { "单文件 (--onefile)" } else { "绿色便携目录 (--onedir，秒开零临时解压)" }
+Write-Host "开始打包 LivePot [$modeLabel]（含 livepot/ + streamlink + yt-dlp + 全部同级功能模块，已剥离 580MB 冗余 CUDA DLL）…"
+
+& $pyExe -m PyInstaller --noconfirm --clean --distpath "$OutDir" --workpath "build\build" "$specPath"
 if ($LASTEXITCODE -ne 0) { throw "打包失败（退出码 $LASTEXITCODE）" }
 
-$exe = Join-Path $OutDir "LivePot.exe"
-Write-Host ""
-Write-Host "完成：$exe"
-Write-Host "提示：exe 不含 ffmpeg/PotPlayer，仍需用户自备；"
-Write-Host "      把 ffmpeg.exe 放到 exe 同目录的 tools\ 下即可被自动找到。"
+if ($OneFile) {
+    $exe = Join-Path $OutDir "LivePot.exe"
+    $sizeMb = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
+    Write-Host ""
+    Write-Host "完成：$exe ($sizeMb MB)"
+} else {
+    $dirOut = Join-Path $OutDir "LivePot"
+    $exe = Join-Path $dirOut "LivePot.exe"
+    $dirBytes = (Get-ChildItem -Recurse -File $dirOut | Measure-Object -Property Length -Sum).Sum
+    $dirMb = [Math]::Round($dirBytes / 1MB, 2)
+    New-Item -ItemType Directory -Force -Path (Join-Path $dirOut "tools") | Out-Null
+    foreach ($doc in @("README.md", "README.en.md", "使用说明.md", "CHANGELOG.md", "LICENSE")) {
+        if (Test-Path $doc) { Copy-Item $doc $dirOut -Force }
+    }
+    Write-Host ""
+    Write-Host "完成：$exe（便携目录总计 $dirMb MB）"
+}
+
+if ($Zip) {
+    $zipPath = Join-Path $OutDir "LivePot-portable-win64.zip"
+    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+    if ($OneFile) {
+        $stage = Join-Path $OutDir "LivePot-portable-win64"
+        if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+        New-Item -ItemType Directory -Path (Join-Path $stage "tools") | Out-Null
+        Copy-Item (Join-Path $OutDir "LivePot.exe") $stage
+        foreach ($doc in @("README.md", "README.en.md", "使用说明.md", "CHANGELOG.md", "LICENSE")) {
+            if (Test-Path $doc) { Copy-Item $doc $stage }
+        }
+        Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+        Remove-Item -Recurse -Force $stage
+    } else {
+        $dirOut = Join-Path $OutDir "LivePot"
+        Compress-Archive -Path "$dirOut\*" -DestinationPath $zipPath -Force
+    }
+    $zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "绿色版压缩包：$zipPath ($zipMb MB)"
+}
+
+Write-Host "提示：便携包不含 ffmpeg/PotPlayer，仍需用户自备；"
+Write-Host "      把 ffmpeg.exe 放到 LivePot.exe 同目录的 tools\ 下即可被自动找到。"

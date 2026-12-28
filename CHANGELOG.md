@@ -2,6 +2,20 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.0] — 2026-12-28
+
+### 架构重构
+- **核心代码模块化拆包（`livepot/` 11 子模块）**：将 4,109 行的单文件 `LivePot.pyw` 拆分为职责清晰的 `livepot/` 包：
+  - `config.py`（路径探测/配置/可选模块/脱敏日志）、`router.py`（平台识别与 URL 归一化）、`env.py`（硬件带宽探测/`--diagnose`/`--doctor`/缓存清理）、`quality.py`（智能选档/Cookie/登录校验/多P选集/画质列表）、`netproxy.py`（绕代理本地 Range 流代理）、`positions.py`（PotPlayer `[RememberFiles]` 续播/收藏/历史/快捷方式）、`players.py`（四条播放路线 + `_LAST_MEDIA_INFO`）、`asr.py`（实时翻译与离线 SRT 桥接）、`cli.py`（CLI 入口）、`gui.py`（Tkinter 图形界面与单实例守卫）、`__init__.py`（全量聚合导出，`VERSION = "1.0.0"`）。
+  - `LivePot.pyw` 收敛为薄入口垫片（`_LivePotFacade` 动态同步所有子模块读写与测试 monkeypatch），AST 静态比对确认 **83/83 顶层符号零缺失/零冗余**，六条核心不变量（`_ytdlp_format`、`_NO_PROXY_OPENER`、`huya.py`）零改动，22 项既有离线单测零修改全通过。
+
+### 打包与发版工程化
+- **冻结版自调度与空流防护**：`LivePot.pyw` 新增 `_dispatch_frozen_module_cli()` 拦截冻结版 `[sys.executable, [-u], -m, streamlink|yt_dlp, ...]` 子进程调用；`livepot/cli.py` 为 `--windowed` 模式补全 `sys.stdout`/`sys.stderr` 空流兜底。
+- **绿色便携包瘦身与提速（`build/build_exe.ps1` + `.github/workflows/release.yml`）**：
+  - 完整打包 `livepot/`、`streamlink`（含 `plugins/*.py`）、`yt-dlp` 与包元数据，同时自动剥离 580 MB 未使用的 `onnxruntime_providers_cuda.dll` / `onnxruntime_providers_tensorrt.dll`。
+  - 默认改为秒开、零临时解压的 `--onedir` 绿色便携包打入 `LivePot-portable-win64.zip`（保留 `-OneFile` 选项）：压缩包由 `371.53 MB` 降至 **`190.08 MB`**，冻结版 `--doctor` 启动耗时由 `~114s` 降至 **`1.16s`**，实测冻结版 `-m streamlink`、`-u -m yt_dlp` 及真实 B 站视频解析全通过。
+- **CI 护航升级（`.github/workflows/ci.yml`）**：`py_compile` 同步覆盖全部 11 个 `livepot/*.py` 子模块，Release 工作流增加冻结版 `--doctor` 冒烟验证。
+
 ## [0.10.0] — 2026-12-28
 
 ### 新增

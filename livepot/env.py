@@ -1,0 +1,303 @@
+# -*- coding: utf-8 -*-
+"""本机硬件与带宽探测、诊断报告、缓存清理与全项健康体检。"""
+import json
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from . import config
+
+# ---------------------------------------------------------------------------
+# 本机环境探测 + 智能画质上限
+# ---------------------------------------------------------------------------
+
+ENV_FILE = config.BASE / "env.json"
+ENV_TTL = 6 * 3600          # 6 小时内复用上次探测结果
+_ENV_CACHE = {"t": 0.0, "data": None}
+
+# 没有码率信息时，按分辨率估算所需码率（kbps）
+RES_KBPS = {2160: 20000, 1440: 12000, 1080: 6000, 720: 2800, 480: 1200, 360: 700}
+
+HARDWARE_PS = (
+    "$c=Get-CimInstance Win32_Processor|Select-Object -First 1 Name,NumberOfCores,"
+    "NumberOfLogicalProcessors;"
+    "$m=Get-CimInstance Win32_ComputerSystem|Select-Object TotalPhysicalMemory;"
+    "$g=Get-CimInstance Win32_VideoController|Sort-Object AdapterRAM -Descending|"
+    "Select-Object -First 1 Name,AdapterRAM;"
+    "$s=Get-CimInstance Win32_VideoController|Where-Object {$_.CurrentHorizontalResolution}"
+    "|Select-Object -First 1 CurrentHorizontalResolution,CurrentVerticalResolution,"
+    "CurrentRefreshRate;"
+    "[pscustomobject]@{cpu=$c.Name;cores=$c.NumberOfCores;"
+    "threads=$c.NumberOfLogicalProcessors;"
+    "mem_gb=[math]::Round($m.TotalPhysicalMemory/1GB,1);gpu=$g.Name;"
+    "vram_gb=[math]::Round($g.AdapterRAM/1GB,1);width=$s.CurrentHorizontalResolution;"
+    "height=$s.CurrentVerticalResolution;hz=$s.CurrentRefreshRate}"
+)
+
+SPEED_URLS = [
+    ("清华镜像", "https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/win-64/repodata.json"),
+    ("B站CDN", "https://upos-sz-mirrorcos.bilivideo.com/"),
+    ("Cloudflare", "https://speed.cloudflare.com/__down?bytes=20000000"),
+]
+
+
+def _ps_json(script):
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            script + " | ConvertTo-Json -Compress -Depth 3"],
+                           capture_output=True, timeout=30, creationflags=config.NO_WINDOW)
+        txt = p.stdout.decode("utf-8", "replace").strip()
+        if not txt:
+            return None
+        v = json.loads(txt)
+        return (v[0] if v else None) if isinstance(v, list) else v
+    except Exception:
+        return None
+
+
+def measure_speed(budget=5.0):
+    """实测下载带宽（Mbps）：直连、绕开系统代理，多源取最快。"""
+    best = None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for name, url in SPEED_URLS:
+        try:
+            t0 = time.time()
+            got = 0
+            req = urllib.request.Request(url, headers={"User-Agent": config.UA})
+            with opener.open(req, timeout=8) as resp:
+                while time.time() - t0 < budget and got < 24 * 1024 * 1024:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+            dt = max(time.time() - t0, 0.001)
+            if got < 262144:
+                continue
+            mbps = got * 8 / dt / 1024 / 1024
+            if best is None or mbps > best["mbps"]:
+                best = {"source": name, "mbps": round(mbps, 1)}
+            if mbps >= 40:
+                break
+        except Exception:
+            continue
+    return best
+
+
+def _limits_from(hw, speed):
+    """由硬件与带宽推出：最高可用分辨率、可承受码率（留 40% 余量）。"""
+    cores = hw.get("cores") or 0
+    mem = hw.get("mem_gb") or 0
+    scr_h = hw.get("height") or 1080
+    max_h = 2160 if scr_h >= 2160 else (1440 if scr_h >= 1440 else 1080)
+    if cores and cores <= 2:
+        max_h = min(max_h, 1080)
+    if mem and mem < 8:
+        max_h = min(max_h, 1080)
+    mbps = (speed or {}).get("mbps")
+    return {"max_height": max_h,
+            "capacity_kbps": round(mbps * 1000 * 0.6) if mbps else None,
+            "measured_mbps": mbps}
+
+
+def probe_env(force=False, with_speed=True):
+    """探测硬件 + 带宽，缓存到 env.json（6 小时）。返回 dict。"""
+    now = time.time()
+    if not force and _ENV_CACHE["data"] and now - _ENV_CACHE["t"] < ENV_TTL:
+        return _ENV_CACHE["data"]
+    if not force and ENV_FILE.exists():
+        try:
+            d = json.loads(ENV_FILE.read_text(encoding="utf-8"))
+            if d and now - float(d.get("_ts", 0)) < ENV_TTL:
+                _ENV_CACHE.update(t=float(d.get("_ts", now)), data=d)
+                return d
+        except Exception:
+            pass
+    config.log("探测本机硬件与网络带宽（约 5~10 秒）…")
+    hw = _ps_json(HARDWARE_PS) or {}
+    speed = measure_speed() if with_speed else None
+    data = {"_ts": now, "hardware": hw, "speed": speed}
+    data["limits"] = _limits_from(hw, speed)
+    try:
+        ENV_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+    except Exception:
+        pass
+    _ENV_CACHE.update(t=now, data=data)
+    return data
+
+
+def env_summary(env=None):
+    env = env or probe_env()
+    hw = env.get("hardware") or {}
+    lim = env.get("limits") or {}
+    sp = env.get("speed") or {}
+    return {
+        "cpu": f"{hw.get('cpu') or '未知'}（{hw.get('cores') or '?'}核"
+               f"{hw.get('threads') or '?'}线程）",
+        "mem_gb": hw.get("mem_gb"),
+        "gpu": f"{hw.get('gpu') or '未知'}（显存 {hw.get('vram_gb') or '?'}G）",
+        "screen": f"{hw.get('width')}x{hw.get('height')} @{hw.get('hz')}Hz",
+        "bandwidth_mbps": sp.get("mbps"),
+        "bandwidth_src": sp.get("source"),
+        "max_height": lim.get("max_height"),
+        "capacity_kbps": lim.get("capacity_kbps"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 诊断报告、缓存清理与健康体检
+# ---------------------------------------------------------------------------
+
+def _mod_version(dist_name, module=None, attr="__version__"):
+    try:
+        from importlib.metadata import version as _v
+        return _v(dist_name)
+    except Exception:
+        pass
+    try:
+        import importlib
+        return getattr(importlib.import_module(module or dist_name), attr, "?")
+    except Exception:
+        return "未安装"
+
+
+def build_diagnostic_report(env=None, summary=None):
+    import platform
+    from . import quality
+
+    env = env or probe_env()
+    summary = summary or env_summary(env)
+    rows = [
+        f"# {config.APP_NAME} 诊断报告",
+        "",
+        f"- 版本：{config.VERSION}",
+        f"- 系统：{platform.platform()}  ({platform.machine()})",
+        f"- Python：{platform.python_version()}  可执行文件：{sys.executable}",
+        f"- PotPlayer：{config.POTPLAYER or '未找到'}",
+        f"- ffmpeg：{config.FFMPEG or '未找到'}",
+        f"- ffprobe：{config.FFPROBE or '未找到'}",
+        f"- streamlink：{_mod_version('streamlink')}",
+        f"- yt-dlp：{_mod_version('yt-dlp', 'yt_dlp.version')}",
+        f"- qrcode：{_mod_version('qrcode')}",
+        "",
+        "## 本机环境",
+    ]
+    for k, v in summary.items():
+        rows.append(f"- {k}: {v}")
+    rows += [
+        "",
+        "## 建议画质上限",
+        f"- 最高分辨率：{summary.get('max_height')}P",
+        f"- 可承受码率：{summary.get('capacity_kbps')} kbps",
+        "",
+        "## B 站登录",
+        f"- {quality.bili_login_check().get('msg')}",
+        "",
+        "<sub>本报告不含 Cookie 原文与带签名的播放地址，可直接粘贴到 issue。</sub>",
+    ]
+    return config.sanitize("\n".join(rows))
+
+
+def clean_cache(keep_meta=True):
+    """清理 cache\\ 下的缓存视频与字幕文件（默认保留 argos_ready.json 与 pid 文件）。"""
+    deleted = 0
+    freed_bytes = 0
+    if not config.CACHE_DIR.exists():
+        return {"deleted": 0, "freed_bytes": 0, "freed_mb": 0.0}
+    keep_names = {"argos_ready.json", "livepot_gui.pid"} if keep_meta else set()
+    for p in list(config.CACHE_DIR.iterdir()):
+        if not p.is_file() or p.name in keep_names:
+            continue
+        try:
+            sz = p.stat().st_size
+            p.unlink()
+            deleted += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+    return {"deleted": deleted, "freed_bytes": freed_bytes, "freed_mb": round(freed_bytes / 1048576.0, 2)}
+
+
+def run_doctor():
+    """全项健康体检（PotPlayer/ffmpeg/依赖/Playwright+Edge/B站登录/Whisper/Argos/代理/缓存）。"""
+    from . import quality
+
+    rows = []
+
+    def _add(name, ok, detail):
+        mark = "✅" if ok is True else ("⚠️" if ok is None else "❌")
+        rows.append({"name": name, "ok": ok, "mark": mark, "detail": detail})
+
+    _add("PotPlayer", bool(config.POTPLAYER), config.POTPLAYER or "未找到（请在 config.json 指定）")
+    _add("ffmpeg", bool(config.FFMPEG), config.FFMPEG or "未找到")
+    _add("ffprobe", bool(config.FFPROBE), config.FFPROBE or "未找到")
+
+    for dist, mod, label in (
+        ("streamlink", "streamlink", "streamlink"),
+        ("yt-dlp", "yt_dlp.version", "yt-dlp"),
+        ("playwright", "playwright", "playwright"),
+        ("faster-whisper", "faster_whisper", "faster-whisper"),
+        ("ctranslate2", "ctranslate2", "ctranslate2"),
+        ("numpy", "numpy", "numpy"),
+    ):
+        v = _mod_version(dist, mod)
+        _add(label, v != "未安装", v)
+
+    # Edge / Chrome 探测（供 douyin.py 复用）
+    edge_cands = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+    ]
+    browser_found = next((str(p) for p in edge_cands if p.is_file()), "")
+    _add("本机 Edge/Chrome", bool(browser_found), browser_found or "未在默认目录找到（抖音视频解析依赖）")
+
+    # B站 Cookie 登录态
+    try:
+        ck = quality.bili_login_check()
+        _add("B站登录态", bool(ck.get("ok")), ck.get("msg") or "未登录")
+    except Exception as exc:
+        _add("B站登录态", None, f"检测异常：{exc}")
+
+    # Argos 离线翻译模型缓存状态
+    argos_cache = config.CACHE_DIR / "argos_ready.json"
+    argos_ok = False
+    argos_detail = "未初始化（首次开启翻译自动准备，或点「测试后端」）"
+    if argos_cache.is_file():
+        try:
+            d = json.loads(argos_cache.read_text(encoding="utf-8"))
+            if d.get("installed") and Path(d.get("model_dir", "")).is_dir():
+                argos_ok = True
+                argos_detail = f"已就绪（离线零联网直载：{Path(d.get('package_dir', '')).name}）"
+        except Exception:
+            pass
+    _add("Argos 离线英译中", True if argos_ok else None, argos_detail)
+
+    # 本地代理端口 127.0.0.1:7890
+    proxy_up = False
+    try:
+        with socket.create_connection(("127.0.0.1", 7890), timeout=0.6):
+            proxy_up = True
+    except Exception:
+        pass
+    _add("本地代理 127.0.0.1:7890", True if proxy_up else None, "在线（海外平台可用）" if proxy_up else "未开启（国内平台不受影响）")
+
+    # 缓存目录统计
+    c_files, c_bytes = 0, 0
+    if config.CACHE_DIR.exists():
+        for p in config.CACHE_DIR.iterdir():
+            if p.is_file():
+                c_files += 1
+                try:
+                    c_bytes += p.stat().st_size
+                except OSError:
+                    pass
+    _add("缓存目录 (cache\\)", True, f"{c_files} 个文件，共 {c_bytes / 1048576.0:.1f} MB")
+
+    lines = [f"# {config.APP_NAME} v{config.VERSION} 健康体检报告", ""]
+    for r in rows:
+        lines.append(f"- {r['mark']} **{r['name']}**：{r['detail']}")
+    return {"rows": rows, "report": config.sanitize("\n".join(lines))}
