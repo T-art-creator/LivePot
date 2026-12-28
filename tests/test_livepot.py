@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -313,7 +314,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_danmaku_unsupported_and_dedupe_offline(self):
         statuses = []
-        c = danmaku.start_danmaku("https://www.huya.com/660000", on_danmaku=lambda *a: None, on_status=statuses.append)
+        c = danmaku.start_danmaku("https://www.twitch.tv/shroud", on_danmaku=lambda *a: None, on_status=statuses.append)
         self.assertFalse(c.is_running)
         c.stop()
         self.assertTrue(any("暂不支持" in s for s in statuses))
@@ -324,6 +325,68 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertTrue(d.add("c"))
         self.assertTrue(d.add("d"))
         self.assertTrue(d.add("a"))  # evicted after maxlen=3
+
+    def test_douyu_stt_pack_unescape_and_extract(self):
+        body = "type@=chatmsg/nn@=测试@A用户/txt@=hello@Sworld/cid@=999/uid@=42/"
+        packed = danmaku._douyu_pack(body) + danmaku._douyu_pack("type@=uenter/nn@=foo/")
+        frames = danmaku._douyu_extract_frames(packed)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0]["type"], "chatmsg")
+        self.assertEqual(frames[0]["nn"], "测试@用户")
+        self.assertEqual(frames[0]["txt"], "hello/world")
+        self.assertEqual(frames[1]["type"], "uenter")
+
+    def test_douyu_and_huya_room_parsing_and_routing(self):
+        self.assertEqual(danmaku._parse_douyu_room_id("https://www.douyu.com/9999", resolve_online=False), "9999")
+        self.assertEqual(danmaku._parse_douyu_room_id("https://www.douyu.com/topic/lpl?rid=288016", resolve_online=False), "288016")
+        self.assertEqual(danmaku._parse_huya_room_id("https://www.huya.com/257085"), "257085")
+        self.assertEqual(danmaku._parse_huya_room_id("https://www.huya.com/baozha?from=1"), "baozha")
+        with mock.patch.object(danmaku.DouyuDanmakuClient, "start", lambda self: self), \
+             mock.patch.object(danmaku.HuyaDanmakuClient, "start", lambda self: self):
+            c_dy = danmaku.start_danmaku("https://www.douyu.com/9999", on_danmaku=lambda *a: None)
+            c_hy = danmaku.start_danmaku("https://www.huya.com/257085", on_danmaku=lambda *a: None)
+            self.assertIsInstance(c_dy, danmaku.DouyuDanmakuClient)
+            self.assertIsInstance(c_hy, danmaku.HuyaDanmakuClient)
+
+    def test_danmaku_media_blocker_rules(self):
+        self.assertTrue(danmaku._should_block_danmaku_resource("media", "https://cdn/live.flv"))
+        self.assertTrue(danmaku._should_block_danmaku_resource("image", "https://cdn/a.png"))
+        self.assertTrue(danmaku._should_block_danmaku_resource("xhr", "https://cdn/stream.m3u8?token=1"))
+        self.assertFalse(danmaku._should_block_danmaku_resource("websocket", "wss://cdnws.api.huya.com/"))
+        self.assertFalse(danmaku._should_block_danmaku_resource("script", "https://cdn/app.js"))
+
+    def test_compute_part_sequence_clamping_and_range(self):
+        parts = [{"page": i, "label": f"P{i}", "url": f"https://www.bilibili.com/video/BV1x?p={i}"} for i in range(1, 6)]
+        seq = LP.compute_part_sequence(parts, start_part=2, end_part=4)
+        self.assertEqual([p["page"] for p in seq], [2, 3, 4])
+        seq_tail = LP.compute_part_sequence(parts, start_part=4, end_part=None)
+        self.assertEqual([p["page"] for p in seq_tail], [4, 5])
+        seq_clamp = LP.compute_part_sequence(parts, start_part=99, end_part=100)
+        self.assertEqual([p["page"] for p in seq_clamp], [5])
+        self.assertEqual(LP.compute_part_sequence([], 1, 3), [])
+
+    def test_asr_probe_acceleration_offline_structure(self):
+        res = asr_engine.probe_acceleration(ollama_url="http://127.0.0.1:19999", timeout=0.2)
+        for key in ("cuda_devices", "cublas_ok", "cudnn_ok", "cuda_ready",
+                    "recommended_device", "cuda_detail", "ollama_online",
+                    "ollama_models", "ollama_detail"):
+            self.assertIn(key, res)
+        self.assertFalse(res["ollama_online"])
+        self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
+
+    def test_livepot_facade_version_and_doctor_16_items(self):
+        self.assertEqual(LP.VERSION, "1.1.0")
+        with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
+             mock.patch.object(asr_engine, "probe_acceleration", return_value={
+                 "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
+                 "recommended_device": "cpu (int8)", "cuda_detail": "mock cuda",
+                 "ollama_online": False, "ollama_models": [], "ollama_detail": "mock ollama",
+             }):
+            doc = LP.run_doctor()
+            names = [r["name"] for r in doc["rows"]]
+            self.assertEqual(len(names), 16)
+            self.assertIn("GPU/CUDA 加速(ASR)", names)
+            self.assertIn("本地 Ollama 服务", names)
 
 
 if __name__ == "__main__":

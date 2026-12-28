@@ -18,7 +18,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 能力 | 说明 |
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
-| 点播视频 | B站视频（含多P选集）与番剧（`ep`/`ss` 选集）、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
+| 点播视频 | B站视频（含多P选集与自动连播）与番剧（`ep`/`ss` 选集连播）、YouTube 视频；先缓存到本地再播，**进度条可随意拖动** |
 | 抖音视频 | 直接粘 `www.douyin.com/video/<id>`、带 `modal_id=` 的残缺链接或主页/合集链接；本机常驻 Edge 预热池抓真实档位（连续解析 ~3 秒、无需 cookie），本地代理播放可拖进度条 |
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
@@ -27,10 +27,10 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 | 播放历史 | 记录最近 30 条播放（`history.json` 自动去重并回填点播续播位置），支持双击重播与转入收藏 |
 | 分享文案 & 托盘热键 | 支持整段粘贴手机 App 分享口令自动提链；纯 Win32 零依赖系统托盘（最小化到托盘）+ 全局热键 `Ctrl+Alt+P` 一键播剪贴板链接 |
 | 智能画质 | 首次使用探测 CPU/内存/GPU/屏幕/带宽，写入 `env.json` 缓存 6 小时 |
-| 诊断报告 | `--diagnose --out report.md` 生成硬件/带宽脱敏报告；`--doctor` 全项健康体检；`--clean-cache` 一键清理媒体缓存 |
+| 诊断报告 | `--diagnose --out report.md` 生成硬件/带宽脱敏报告；`--doctor` 16 项全项体检（含 GPU/CUDA 与 Ollama 自检）；`--clean-cache` 一键清理媒体缓存 |
 | 收藏开播雷达 | 收藏页一键并发检测虎牙 / B站 / 斗鱼 / 抖音开播状态与人气，直播中主播自动置顶高亮 |
 | 实时翻译（英→中） | 直播与点播通用：独立第二路音频拉流 + `faster-whisper`（`small.en`）+ 四级翻译回退（Ollama → OpenAI 兼容 API → `argos` 离线 → 仅英文）+ 置顶半透明双语字幕窗（支持拖动/调字号/点击穿透） |
-| 直播弹幕浮窗 | B 站与抖音直播通用：右侧半透明置顶弹幕窗（与底部字幕窗互不遮挡），支持拖动、调字号、清空与 64 位点击穿透 |
+| 直播弹幕浮窗 | B站 / 抖音 / 斗鱼 / 虎牙 四平台直播通用：右侧半透明置顶弹幕窗（与底部字幕窗互不遮挡），支持拖动、调字号、清空与 64 位点击穿透 |
 
 > 截图 / 演示 GIF 待补：`docs/screenshots/main.png`、`docs/screenshots/demo.gif`
 
@@ -110,13 +110,14 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 | `--quality` | 画质名，默认 `best`；支持 `smart`/`智能`、`1080P`、`蓝光4M`、`原画`… |
 | `--proxy` | 走 `127.0.0.1:7890`（海外平台） |
 | `--diagnose [--out 文件]` | 输出本机硬件/带宽诊断报告（脱敏） |
-| `--doctor [--out 文件]` | 一次性全项体检（PotPlayer / ffmpeg / 依赖 / Edge / B站登录 / ASR / Argos / 代理 / 缓存） |
+| `--doctor [--out 文件]` | 一次性 16 项全项体检（PotPlayer / ffmpeg / 依赖 / Edge / B站登录 / GPU CUDA / Ollama / Argos / 代理 / 缓存） |
 | `--clean-cache` | 清理 `cache\` 下的缓存视频与字幕（保留翻译模型就绪缓存） |
 | `--part N` | B 站多 P 视频或番剧选集号（从 1 开始） |
+| `--auto-next` | B 站多 P 视频或番剧播完当前集后自动连播下一集（可配合 `--part-end M` 指定结束集号） |
 | `--check-login` | 检查 B 站登录态与大会员，退出码 0/3 |
 | `--vod-mode {cache,pipe}` | 点播播放方式：`cache` 先缓存再播（可拖进度条，默认）/ `pipe` 边下边播 |
 | `--translate` | 开启实时英译中字幕（独立置顶无边框字幕窗；直播延迟约 3~6 秒，抖音视频约 4~8 秒） |
-| `--danmaku` | 开启右侧置顶半透明直播弹幕浮窗（支持 B 站 / 抖音直播） |
+| `--danmaku` | 开启右侧置顶半透明直播弹幕浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播） |
 | `--srt-out 文件` | 导出时间轴对齐的双语 `.srt`（点播可单独离线导出，PotPlayer 同名自动挂载；配合 `--translate` 时边播边录） |
 | `--subtitle-mode {bilingual,zh,en}` | 字幕显示/导出模式：`bilingual` 双语 / `zh` 仅中文 / `en` 仅英文 |
 | `--translate-preset {fast,balanced,accurate}` | 翻译质量预设：`fast` 极速 / `balanced` 均衡 / `accurate` 高精度 |
@@ -155,7 +156,7 @@ livepot\             核心功能包（11 个子模块：config/router/env/quali
 huya.py              虎牙签名取流（算法移植自 streamlink，BSD-2-Clause）
 douyin.py            抖音视频解析（常驻预热 Edge 池 + 主页最新一条解析）
 live_radar.py        收藏主播并发开播雷达、B站多P/番剧选集与全平台中文档位映射
-danmaku.py           B站 / 抖音直播弹幕采集与右侧置顶半透明弹幕浮窗
+danmaku.py           B站 / 抖音 / 斗鱼 / 虎牙 直播弹幕采集与右侧置顶半透明弹幕浮窗
 asr_engine.py        实时语音转写与四级英译中引擎（faster-whisper + Ollama/API/Argos）
 caption_window.py    独立置顶无边框双语字幕窗（拖动/改字号/点击穿透/模式切换/历史）
 win_tray.py          纯 Win32 系统托盘、Ctrl+Alt+P 全局热键与分享文案提链（零外部依赖）
@@ -170,16 +171,20 @@ history.json         最近 30 条播放历史（不入库）
 run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
 .github\             Issue 模板、CI 自动测试与 Release 工作流
-tests\               22 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
+tests\               28 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
 
-### 构建 Windows 绿色便携版（1.0.0+）
+### 构建 Windows 绿色便携版（1.0.0+ / 1.1.0 轻量版）
 
 ```powershell
+# 全功能离线便携版（含实时英译中 ASR 与抖音 Playwright 解析，约 190 MB）
 powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+
+# 轻量绿色便携版（不含本地 AI 翻译与 Playwright，约 50 MB，保留全平台播放 + B站/斗鱼弹幕 + 托盘热键 + 开播雷达）
+powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip
 ```
 
-产物位于 `build\dist\LivePot\` 与 `build\dist\LivePot-portable-win64.zip`（内置完整 `livepot/`、`streamlink`、`yt-dlp` 与离线翻译依赖，自动剥离未使用的 580 MB CUDA DLL；默认 `--onedir` 毫秒级启动、零临时解压；如需单文件 exe 可追加 `-OneFile`）。把 `ffmpeg.exe` 放进同级 `tools\` 目录即可零配置使用。
+产物位于 `build\dist\LivePot-portable-win64.zip` 与 `build\dist\LivePot-lite-win64.zip`（均采用默认 `--onedir` 1 秒内启动、零临时解压；如需单文件 exe 可追加 `-OneFile`）。把 `ffmpeg.exe` 放进同级 `tools\` 目录即可零配置使用。
 
 ---
 

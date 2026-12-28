@@ -2,6 +2,21 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] — 2026-12-28
+
+### 新增
+- **全平台直播弹幕补齐（`danmaku.py`，B站 + 抖音 + 斗鱼 + 虎牙四大平台）**：
+  - `DouyuDanmakuClient`：零第三方依赖，纯标准库 `ssl` + `socket` 实现 RFC6455 WSS 与斗鱼二进制 STT 协议直连 `danmuproxy.douyu.com:8506~8501`，支持 `40s` `mrkl` 心跳、指数退避重连与 `<1ms` 停机回收（轻量版同样开箱可用）。
+  - `HuyaDanmakuClient`：独立线程无头 Edge 监听 `#chat-room__list`（`MutationObserver` + `data-cmid` 去重），自动过滤系统公告/粉丝牌前缀并提取纯净昵称与弹幕；退出 `finally` 彻底关闭浏览器确保零孤儿 `msedge`。
+  - 媒体资源拦截优化（`_install_media_blocker`）：为虎牙与抖音弹幕页面统一拦截 `media`/`image`/`font` 及 `.flv`/`.m3u8`/`.ts`/`.mp4` 流，显著降低无头浏览器带宽与 CPU 占用。
+- **B 站多 P / 番剧自动连播队列**：
+  - `livepot/quality.py` 新增 `compute_part_sequence()`；GUI 选集行新增「自动连播」勾选框（多集自动启用，带会话令牌防误触发），CLI 新增 `--auto-next` 与 `--part-end M`。
+- **GPU/CUDA 与本地 Ollama 加速自检**：
+  - `asr_engine.py` 新增只读快速探测 `probe_acceleration()`（`<0.5s`，绕系统代理），检测 NVIDIA GPU、`cublas64_12` / `cudnn` 运行库以及本地 Ollama 在线状态与已装模型；`--doctor` 由 14 项升级为 **16 项**，GUI「翻译设置…」同步展示加速环境状态行。
+- **轻量绿色便携版 `-Lite` 构建模式（`build/build_exe.ps1` + `.github/workflows/release.yml`）**：
+  - 新增 `-Lite` 参数排除 `faster-whisper`/`ctranslate2`/`onnxruntime`/`av`/`playwright`/`numpy` 等重型可选包，输出 `LivePot-lite-win64.zip`（**`49.55 MB`**，主程序 `14.61 MB`，较全功能版 `190.08 MB` 瘦身 **74%**），完整保留多平台播放（虎牙/`streamlink`/`yt-dlp`）、B 站扫码、托盘热键、开播雷达与 B站/斗鱼弹幕。
+- **自动化测试扩充（`tests/test_livepot.py`）**：由 22 项扩充至 **28 项**零网络离线单元测试（覆盖斗鱼 STT 编解码与拆包、斗鱼/虎牙路由、弹幕媒体拦截规则、多 P 连播切片、加速探测与 16 项 `--doctor`）。
+
 ## [1.0.0] — 2026-12-28
 
 ### 架构重构

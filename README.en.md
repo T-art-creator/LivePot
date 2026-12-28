@@ -17,7 +17,7 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Capability | Notes |
 |---|---|
 | Live rooms | Huya, Bilibili, Douyu, Douyin, YouTube, Twitch (Kuaishou via yt-dlp fallback) |
-| Videos & Multi-P | Bilibili videos (multi-P picker), bangumi (`ep`/`ss` episode picker), and YouTube; separate audio/video tracks are muxed automatically |
+| Videos & Multi-P | Bilibili videos (multi-P picker & auto-next queue), bangumi (`ep`/`ss` episode picker), and YouTube; separate audio/video tracks are muxed automatically |
 | Douyin videos | Paste `www.douyin.com/video/<id>`, a leftover `modal_id=…` fragment, or a user/collection page; a warm local Edge pool fetches tiers in ~3s (no cookies) and plays via a seekable local proxy |
 | Quality picker | Auto / Smart (picks from your bandwidth and hardware) / explicit tiers (1080P, 4K, 60fps…) |
 | Bilibili premium | Scan-to-login; unlocks 1080P high-bitrate, 60fps, 4K and Dolby tiers |
@@ -25,10 +25,10 @@ link ──┬─ Huya             → signed stream URLs + ffmpeg remux → Pot
 | Resume | Remembers where you stopped and picks up there next time |
 | Favorites & History | Save rooms with groups/search + last-30 playback history (`history.json`) with resume position & one-click replay |
 | Share text, tray & hotkey | Paste messy mobile share text directly; zero-dependency Win32 system tray + global `Ctrl+Alt+P` hotkey to play clipboard URL |
-| Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 14-item health check, `--clean-cache`, and concurrent live-status radar for favorites |
-| Automated Tests & CI | 22 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & portable zip release |
+| Diagnostics & Radar | `--diagnose` hardware/network report, `--doctor` 16-item health check (incl. CUDA & Ollama probe), `--clean-cache`, and concurrent live-status radar for favorites |
+| Automated Tests & CI | 28 zero-network unit tests (`python -m unittest discover -s tests -v`) + Windows GitHub Actions CI & full/lite portable zip releases |
 | Real-time EN→ZH captions | Works on both live rooms and videos: independent audio tap + `faster-whisper` (`small.en`, auto CPU int8 fallback) + 4-tier translation fallback (Ollama → OpenAI-compatible API → offline `argos` → English-only) + topmost translucent bilingual subtitle window (draggable, resizable font, click-through) |
-| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili & Douyin live streams (click-through, drag, font resize) |
+| Live danmaku overlay | Topmost right-docked translucent chat overlay for Bilibili, Douyin, Douyu (zero-dep WSS) & Huya live streams (click-through, drag, font resize) |
 
 ## Requirements
 
@@ -77,13 +77,14 @@ The tool never asks for your password. It uses a browser session or a QR login:
 | `--quality` | tier name, default `best`; accepts `smart`/`智能`, `1080P`, `蓝光4M`, `原画`… |
 | `--proxy` | use `127.0.0.1:7890` (overseas platforms) |
 | `--diagnose [--out FILE]` | write a redacted hardware/network report |
-| `--doctor [--out FILE]` | run 14-item environment/dependency/ASR/Argos/cache health check |
+| `--doctor [--out FILE]` | run 16-item environment/dependency/CUDA/Ollama/Argos/cache health check |
 | `--clean-cache` | remove cached media/subtitle files while keeping translation cache |
 | `--part N` | select episode/part index (1-based) for Bilibili multi-P videos & bangumi |
+| `--auto-next` | automatically advance through remaining parts/episodes (optionally up to `--part-end M`) |
 | `--check-login` | check the Bilibili session and premium status (exit 0/3) |
 | `--vod-mode {cache,pipe}` | how videos play: `cache` downloads first so seeking works (default) / `pipe` streams while downloading |
 | `--translate` | enable real-time English-to-Chinese captions in a topmost borderless overlay window |
-| `--danmaku` | open right-docked topmost live danmaku overlay (Bilibili & Douyin live) |
+| `--danmaku` | open right-docked topmost live danmaku overlay (Bilibili, Douyin, Douyu & Huya live) |
 | `--srt-out FILE` | export timeline-aligned bilingual `.srt` (offline for VOD so PotPlayer auto-loads with seek sync; live recorder with `--translate`) |
 | `--subtitle-mode {bilingual,zh,en}` | caption display/export mode (`bilingual` / `zh` / `en`) |
 | `--translate-preset {fast,balanced,accurate}` | translation quality preset (`fast` / `balanced` / `accurate`) |
@@ -115,10 +116,11 @@ scrubbing and speed control all behave normally.
 
 Since `1.0.0`, the former monolithic `LivePot.pyw` is organized into the 11-submodule `livepot/` package (`config`, `router`, `env`, `quality`, `netproxy`, `positions`, `players`, `asr`, `cli`, `gui`, `__init__`), while `LivePot.pyw` stays a thin backward-compatible entrypoint.
 
-Build a ready-to-run Windows portable bundle (`build\dist\LivePot-portable-win64.zip`, bundling `livepot/`, `streamlink`, `yt-dlp`, and translation modules with unused 580 MB CUDA DLLs stripped):
+Build ready-to-run Windows portable bundles (full offline edition ~190 MB, or `-Lite` edition ~50 MB without local AI/Playwright):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip         # LivePot-portable-win64.zip
+powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip   # LivePot-lite-win64.zip
 ```
 
 Drop `ffmpeg.exe` into the `tools\` folder next to `LivePot.exe` and double-click to launch (pass `-OneFile` if you specifically want a single-file executable).

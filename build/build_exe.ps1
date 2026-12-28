@@ -1,9 +1,12 @@
-﻿# 打包 Windows 绿色便携版（默认 --onedir 秒开、零临时解压；可选 -OneFile 单文件）及 -Zip 压缩包
-# 用法：powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 [-OutDir <dir>] [-Zip] [-OneFile]
+﻿# 打包 Windows 绿色便携版（默认 --onedir 秒开、零临时解压；支持 -Lite 轻量版、-OneFile 单文件、-Zip 压缩包）
+# 用法：
+#   全功能绿色版：powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+#   轻量绿色版  ：powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip
 param(
     [string]$OutDir = "",
     [switch]$Zip,
-    [switch]$OneFile
+    [switch]$OneFile,
+    [switch]$Lite
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,11 +26,13 @@ if ($LASTEXITCODE -ne 0) {
 
 $rootPosix = $root.Replace('\', '/')
 $oneFilePy = if ($OneFile) { "True" } else { "False" }
-$specPath = Join-Path $root "build\LivePot.spec"
+$litePy = if ($Lite) { "True" } else { "False" }
+$appDirName = if ($Lite) { "LivePot-lite" } else { "LivePot" }
+$zipName = if ($Lite) { "LivePot-lite-win64.zip" } else { "LivePot-portable-win64.zip" }
+$specPath = Join-Path $root "build\$appDirName.spec"
 
 $specContent = @"
 # -*- mode: python ; coding: utf-8 -*-
-import os
 from pathlib import Path
 from PyInstaller.utils.hooks import (
     collect_all,
@@ -38,6 +43,8 @@ from PyInstaller.utils.hooks import (
 
 ROOT = "$rootPosix"
 ONEFILE = $oneFilePy
+LITE = $litePy
+APP_DIR_NAME = "$appDirName"
 
 datas = [
     (f"{ROOT}/README.md", "."),
@@ -47,10 +54,8 @@ datas = [
 binaries = []
 hiddenimports = [
     "huya",
-    "douyin",
     "bili_login",
     "env_probe",
-    "asr_engine",
     "caption_window",
     "win_tray",
     "live_radar",
@@ -64,6 +69,8 @@ hiddenimports = [
     "streamlink_cli",
     "streamlink_cli.main",
 ]
+if not LITE:
+    hiddenimports += ["douyin", "asr_engine"]
 hiddenimports += collect_submodules("livepot")
 
 # 完整打包 streamlink + streamlink_cli，并显式复制 plugins/*.py 供 load_path() 运行时加载
@@ -84,7 +91,7 @@ try:
 except Exception:
     pass
 
-# 打包 yt-dlp 子模块与数据文件（排除测试与无关巨型依赖）
+# 打包 yt-dlp 子模块与数据文件（排除测试）
 try:
     hiddenimports += [
         m for m in collect_submodules("yt_dlp")
@@ -95,19 +102,31 @@ except Exception:
     pass
 
 # 复制关键包元数据，使冻结版 --doctor / --diagnose 精准显示版本号
-for dist_name in (
-    "streamlink",
-    "yt-dlp",
-    "playwright",
-    "faster-whisper",
-    "ctranslate2",
-    "numpy",
-    "qrcode",
-):
+meta_pkgs = ["streamlink", "yt-dlp", "qrcode"]
+if not LITE:
+    meta_pkgs += ["playwright", "faster-whisper", "ctranslate2", "numpy"]
+for dist_name in meta_pkgs:
     try:
         datas += copy_metadata(dist_name)
     except Exception:
         pass
+
+excludes = ["torch", "spacy", "stanza", "matplotlib", "scipy", "pandas", "pyarrow", "cv2", "sklearn"]
+if LITE:
+    excludes += [
+        "faster_whisper",
+        "ctranslate2",
+        "onnxruntime",
+        "av",
+        "playwright",
+        "tokenizers",
+        "huggingface_hub",
+        "numpy",
+        "argostranslate",
+        "sentencepiece",
+        "asr_engine",
+        "douyin",
+    ]
 
 a = Analysis(
     [f"{ROOT}/LivePot.pyw"],
@@ -118,12 +137,12 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["torch", "spacy", "stanza", "matplotlib", "scipy"],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )
 
-# 剔除未使用且无 CUDA 12 / TensorRT 10 运行库支撑的巨型 GPU provider DLL（立省 ~580 MB，保留 CPU onnxruntime）
+# 剔除未使用且无 CUDA 12 / TensorRT 10 运行库支撑的巨型 GPU provider DLL（立省 ~580 MB）
 _DROP_DLLS = (
     "onnxruntime_providers_cuda.dll",
     "onnxruntime_providers_tensorrt.dll",
@@ -171,14 +190,15 @@ else:
         a.datas,
         strip=False,
         upx=False,
-        name="LivePot",
+        name=APP_DIR_NAME,
     )
 "@
 
 Set-Content -Path $specPath -Value $specContent -Encoding UTF8
 
+$editionLabel = if ($Lite) { "轻量版 (-Lite，不含离线 ASR / Playwright)" } else { "全功能离线版" }
 $modeLabel = if ($OneFile) { "单文件 (--onefile)" } else { "绿色便携目录 (--onedir，秒开零临时解压)" }
-Write-Host "开始打包 LivePot [$modeLabel]（含 livepot/ + streamlink + yt-dlp + 全部同级功能模块，已剥离 580MB 冗余 CUDA DLL）…"
+Write-Host "开始打包 LivePot [$editionLabel | $modeLabel] …"
 
 & $pyExe -m PyInstaller --noconfirm --clean --distpath "$OutDir" --workpath "build\build" "$specPath"
 if ($LASTEXITCODE -ne 0) { throw "打包失败（退出码 $LASTEXITCODE）" }
@@ -189,7 +209,7 @@ if ($OneFile) {
     Write-Host ""
     Write-Host "完成：$exe ($sizeMb MB)"
 } else {
-    $dirOut = Join-Path $OutDir "LivePot"
+    $dirOut = Join-Path $OutDir $appDirName
     $exe = Join-Path $dirOut "LivePot.exe"
     $dirBytes = (Get-ChildItem -Recurse -File $dirOut | Measure-Object -Property Length -Sum).Sum
     $dirMb = [Math]::Round($dirBytes / 1MB, 2)
@@ -202,10 +222,10 @@ if ($OneFile) {
 }
 
 if ($Zip) {
-    $zipPath = Join-Path $OutDir "LivePot-portable-win64.zip"
+    $zipPath = Join-Path $OutDir $zipName
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     if ($OneFile) {
-        $stage = Join-Path $OutDir "LivePot-portable-win64"
+        $stage = Join-Path $OutDir "$appDirName-stage"
         if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
         New-Item -ItemType Directory -Path (Join-Path $stage "tools") | Out-Null
         Copy-Item (Join-Path $OutDir "LivePot.exe") $stage
@@ -215,7 +235,7 @@ if ($Zip) {
         Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
         Remove-Item -Recurse -Force $stage
     } else {
-        $dirOut = Join-Path $OutDir "LivePot"
+        $dirOut = Join-Path $OutDir $appDirName
         Compress-Archive -Path "$dirOut\*" -DestinationPath $zipPath -Force
     }
     $zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)

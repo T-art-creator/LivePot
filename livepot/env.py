@@ -235,16 +235,21 @@ def run_doctor():
     _add("ffmpeg", bool(config.FFMPEG), config.FFMPEG or "未找到")
     _add("ffprobe", bool(config.FFPROBE), config.FFPROBE or "未找到")
 
-    for dist, mod, label in (
-        ("streamlink", "streamlink", "streamlink"),
-        ("yt-dlp", "yt_dlp.version", "yt-dlp"),
-        ("playwright", "playwright", "playwright"),
-        ("faster-whisper", "faster_whisper", "faster-whisper"),
-        ("ctranslate2", "ctranslate2", "ctranslate2"),
-        ("numpy", "numpy", "numpy"),
+    for dist, mod, label, required in (
+        ("streamlink", "streamlink", "streamlink", True),
+        ("yt-dlp", "yt_dlp.version", "yt-dlp", True),
+        ("playwright", "playwright", "playwright", False),
+        ("faster-whisper", "faster_whisper", "faster-whisper", False),
+        ("ctranslate2", "ctranslate2", "ctranslate2", False),
+        ("numpy", "numpy", "numpy", False),
     ):
         v = _mod_version(dist, mod)
-        _add(label, v != "未安装", v)
+        if v != "未安装":
+            _add(label, True, v)
+        elif required:
+            _add(label, False, "未安装")
+        else:
+            _add(label, None, "未安装（可选依赖 / 轻量版不含）")
 
     # Edge / Chrome 探测（供 douyin.py 复用）
     edge_cands = [
@@ -261,6 +266,22 @@ def run_doctor():
         _add("B站登录态", bool(ck.get("ok")), ck.get("msg") or "未登录")
     except Exception as exc:
         _add("B站登录态", None, f"检测异常：{exc}")
+
+    # GPU/CUDA 加速(ASR) 与本地 Ollama 服务探测
+    tcfg = config._translate_cfg()
+    if config.asr_engine is not None and hasattr(config.asr_engine, "probe_acceleration"):
+        try:
+            acc = config.asr_engine.probe_acceleration(
+                ollama_url=tcfg.get("ollama_url", "http://127.0.0.1:11434")
+            )
+            _add("GPU/CUDA 加速(ASR)", True if acc["cuda_ready"] else None, acc["cuda_detail"])
+            _add("本地 Ollama 服务", True if acc["ollama_online"] else None, acc["ollama_detail"])
+        except Exception as exc:
+            _add("GPU/CUDA 加速(ASR)", None, f"探测异常：{exc}")
+            _add("本地 Ollama 服务", None, f"探测异常：{exc}")
+    else:
+        _add("GPU/CUDA 加速(ASR)", None, "未加载 asr_engine（轻量版或未安装 faster-whisper）")
+        _add("本地 Ollama 服务", None, "未加载 asr_engine（离线翻译未启用）")
 
     # Argos 离线翻译模型缓存状态
     argos_cache = config.CACHE_DIR / "argos_ready.json"

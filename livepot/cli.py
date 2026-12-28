@@ -34,6 +34,10 @@ def cli_main():
                         help="清理 cache\\ 下的缓存视频与字幕文件（保留翻译就绪缓存）")
     parser.add_argument("--part", type=int,
                         help="B站多P视频或番剧选集号（从 1 开始）")
+    parser.add_argument("--auto-next", action="store_true",
+                        help="B站多P视频或番剧播完当前集后自动连播下一集")
+    parser.add_argument("--part-end", type=int,
+                        help="配合 --auto-next 指定结束集号（含，默认播至最后一集）")
     parser.add_argument("--out", help="配合 --diagnose，把报告（已脱敏）写到文件")
     parser.add_argument("--check-login", action="store_true",
                         help="验证 B 站 Cookie 登录状态与大会员权限")
@@ -43,7 +47,7 @@ def cli_main():
     parser.add_argument("--translate", action="store_true",
                         help="开启实时英译中字幕（独立置顶字幕窗）")
     parser.add_argument("--danmaku", action="store_true",
-                        help="开启直播弹幕置顶浮窗（支持 B站 / 抖音直播）")
+                        help="开启直播弹幕置顶浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播）")
     parser.add_argument("--srt-out",
                         help="导出双语 .srt 字幕路径（点播可单独导出时间轴对齐 .srt；配合 --translate 时直播边播边录）")
     parser.add_argument("--subtitle-mode", choices=["bilingual", "zh", "en"],
@@ -106,11 +110,28 @@ def cli_main():
         return
 
     proxy = config.DEFAULT_PROXY if args.proxy else None
-    if getattr(args, "part", None) and router.detect_platform(router.normalize_url(args.url)) == "bilibili":
-        p_url, p_lbl, p_all = quality.resolve_bili_part_url(router.normalize_url(args.url), args.part)
-        if p_lbl:
-            config.log(f"B站选集（共 {len(p_all)} 集）：选中 {p_lbl}")
-            args.url = p_url
+    auto_next_queue = []
+    norm_entry = router.normalize_url(args.url)
+    if router.detect_platform(norm_entry) == "bilibili" and (
+        getattr(args, "part", None) or getattr(args, "auto_next", False)
+    ):
+        p_url, p_lbl, p_all = quality.resolve_bili_part_url(norm_entry, getattr(args, "part", None) or 1)
+        if p_all:
+            if getattr(args, "auto_next", False) and len(p_all) > 1:
+                auto_next_queue = quality.compute_part_sequence(
+                    p_all,
+                    start_part=getattr(args, "part", None) or 1,
+                    end_part=getattr(args, "part_end", None),
+                )
+                if auto_next_queue:
+                    args.url = auto_next_queue[0]["url"]
+                    config.log(
+                        f"B站连播队列（共 {len(auto_next_queue)}/{len(p_all)} 集）："
+                        f"{auto_next_queue[0]['label']} → {auto_next_queue[-1]['label']}"
+                    )
+            elif p_lbl:
+                config.log(f"B站选集（共 {len(p_all)} 集）：选中 {p_lbl}")
+                args.url = p_url
 
     # 纯离线点播导出双语 .srt 模式（传了 --srt-out 且未同时传 --translate）
     if getattr(args, "srt_out", None) and not getattr(args, "translate", False):
@@ -328,5 +349,21 @@ def cli_main():
     try:
         while not config._play_done.is_set():
             time.sleep(0.5)
+        # B 站多 P / 番剧自动连播：顺序播放剩余集数（Ctrl+C 随时中断）
+        if len(auto_next_queue) > 1:
+            for nxt in auto_next_queue[1:]:
+                nxt_url = nxt.get("url") or ""
+                nxt_lbl = nxt.get("label") or nxt_url
+                if not nxt_url:
+                    continue
+                config.log(f"自动连播下一集：{nxt_lbl}")
+                try:
+                    route = players.play(nxt_url, args.quality, proxy)
+                    config.log(f"已用路线：{route}（{nxt_lbl}）。")
+                except Exception as exc:
+                    config.log(f"连播下一集失败（{nxt_lbl}）：{exc}")
+                    break
+                while not config._play_done.is_set():
+                    time.sleep(0.5)
     except KeyboardInterrupt:
         config.log("用户中断，退出。")

@@ -7,12 +7,15 @@
 对外接口：
     BiliDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
     DouyinDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
+    DouyuDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
+    HuyaDanmakuClient(room_url, on_danmaku, on_status=None, log_fn=None)
     start_danmaku(url, on_danmaku, on_status=None, log_fn=None)
     DanmakuOverlay(parent=None, font_size=13, opacity=0.78, width=360, height=440, on_close=None)
 """
 from __future__ import annotations
 
 import atexit
+import base64
 import collections
 import ctypes
 import gzip
@@ -20,6 +23,9 @@ import json
 import os
 import queue
 import re
+import socket
+import ssl
+import struct
 import threading
 import time
 import tkinter as tk
@@ -557,6 +563,38 @@ _DOUYIN_DRAIN_JS = r"""
 """
 
 
+_BLOCKED_MEDIA_EXTS = (".flv", ".m3u8", ".ts", ".mp4", ".m4s", ".webm", ".aac")
+
+
+def _should_block_danmaku_resource(resource_type: str, url: str) -> bool:
+    """无头浏览器仅采弹幕时拦截音视频/图片/字体流，显著降低带宽与 CPU 占用。"""
+    rt = (resource_type or "").lower()
+    if rt in ("media", "image", "font"):
+        return True
+    u = (url or "").lower().split("?", 1)[0]
+    return any(u.endswith(ext) for ext in _BLOCKED_MEDIA_EXTS)
+
+
+def _install_media_blocker(page) -> None:
+    def _route_handler(route):
+        try:
+            req = route.request
+            if _should_block_danmaku_resource(req.resource_type, req.url):
+                route.abort()
+                return
+        except Exception:
+            pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
+    try:
+        page.route("**/*", _route_handler)
+    except Exception:
+        pass
+
+
 def _launch_douyin_browser(pw):
     """按本机 Edge -> Chrome -> 默认 Chromium 顺序启动无头浏览器。"""
     last_exc = None
@@ -683,6 +721,7 @@ class DouyinDanmakuClient:
                 return
 
             page = context.new_page()
+            _install_media_blocker(page)
             self._status("正在打开抖音直播间…")
             try:
                 page.goto(
@@ -835,6 +874,635 @@ atexit.register(_cleanup_douyin_clients_at_exit)
 
 
 # ---------------------------------------------------------------------------
+# 2.5 斗鱼直播实时弹幕采集器（纯标准库 WSS + 二进制 STT 协议，零第三方依赖）
+# ---------------------------------------------------------------------------
+
+_DOUYU_WSS_HOST = "danmuproxy.douyu.com"
+_DOUYU_WSS_PORTS = (8506, 8505, 8504, 8503, 8502, 8501)
+
+
+def _douyu_pack(body: str) -> bytes:
+    """按斗鱼 STT 协议打包：4B长度 + 4B长度 + 2B消息类型(689) + 2B保留 + UTF8正文 + \\0。"""
+    payload = body.encode("utf-8") + b"\x00"
+    length = len(payload) + 8
+    return struct.pack("<IIHBB", length, length, 689, 0, 0) + payload
+
+
+def _douyu_unescape(s: str) -> str:
+    return s.replace("@S", "/").replace("@A", "@")
+
+
+def _douyu_parse_stt(body: str) -> dict:
+    out: dict[str, str] = {}
+    for kv in body.split("/"):
+        if "@=" in kv:
+            k, v = kv.split("@=", 1)
+            out[_douyu_unescape(k)] = _douyu_unescape(v)
+    return out
+
+
+def _douyu_extract_frames(data: bytes) -> list[dict]:
+    """从一条 WebSocket 二进制帧中解析出全部粘包/单包斗鱼 STT 消息字典。"""
+    msgs: list[dict] = []
+    pos = 0
+    total_len = len(data)
+    while pos + 12 <= total_len:
+        plen = struct.unpack_from("<I", data, pos)[0]
+        frame_len = plen + 4
+        if plen < 8 or pos + frame_len > total_len:
+            break
+        raw = data[pos + 12 : pos + frame_len].rstrip(b"\x00").decode("utf-8", errors="replace")
+        pos += frame_len
+        if raw:
+            msgs.append(_douyu_parse_stt(raw))
+    return msgs
+
+
+def _parse_douyu_room_id(room_url: str, resolve_online: bool = True, timeout: float = 4.0) -> str:
+    s = str(room_url or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    candidate = s if "://" in s else f"https://{s}"
+    p = urllib.parse.urlparse(candidate)
+    qs = urllib.parse.parse_qs(p.query or "")
+    for key in ("rid", "room_id", "roomid"):
+        vals = qs.get(key)
+        if vals and vals[0].isdigit():
+            return vals[0]
+    m = re.search(r"/(\d+)(?:[/?#]|$)", p.path or "")
+    if m:
+        return m.group(1)
+    if not resolve_online:
+        return ""
+    # 个性域名兜底：通过 _NO_PROXY_OPENER 抓取页面中的 $ROOM.room_id
+    try:
+        req = urllib.request.Request(candidate, headers={"User-Agent": UA})
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read(262144)
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            html = raw.decode("utf-8", errors="ignore")
+        m2 = re.search(r'"room_id"\s*:\s*(\d+)|\$ROOM\.room_id\s*=\s*(\d+)', html)
+        if m2:
+            return m2.group(1) or m2.group(2) or ""
+    except Exception:
+        pass
+    return ""
+
+
+def _ws_send_binary(sock, data: bytes) -> None:
+    mask = os.urandom(4)
+    hdr = bytearray([0x82])
+    n = len(data)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr.extend([0x80 | 126, (n >> 8) & 0xFF, n & 0xFF])
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack(">Q", n))
+    hdr.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    sock.sendall(bytes(hdr) + masked)
+
+
+def _ws_send_pong(sock, payload: bytes = b"") -> None:
+    mask = os.urandom(4)
+    hdr = bytearray([0x8A, 0x80 | min(125, len(payload))])
+    hdr.extend(mask)
+    p = payload[:125]
+    sock.sendall(bytes(hdr) + bytes(b ^ mask[i & 3] for i, b in enumerate(p)))
+
+
+def _ws_recv_frame(sock) -> tuple[int, bytes]:
+    def _exact(n: int) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            chunk = sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    b1, b2 = _exact(2)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    ln = b2 & 0x7F
+    if ln == 126:
+        ln = struct.unpack(">H", _exact(2))[0]
+    elif ln == 127:
+        ln = struct.unpack(">Q", _exact(8))[0]
+    mask = _exact(4) if masked else b""
+    payload = _exact(ln) if ln else b""
+    if masked and mask:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_connect_douyu(host: str, port: int, timeout: float = 5.0):
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.set_ciphers("ALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+    ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    hs = (
+        f"GET / HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n"
+        f"Origin: https://www.douyu.com\r\n"
+        f"User-Agent: {UA}\r\n\r\n"
+    )
+    ssock.sendall(hs.encode("ascii"))
+    resp = b""
+    while b"\r\n\r\n" not in resp and len(resp) < 8192:
+        chunk = ssock.recv(1024)
+        if not chunk:
+            break
+        resp += chunk
+    if b"101 " not in resp.split(b"\r\n", 1)[0]:
+        ssock.close()
+        raise RuntimeError(f"斗鱼 WSS 握手失败：{resp[:120]!r}")
+    return ssock
+
+
+class DouyuDanmakuClient:
+    """斗鱼直播间实时弹幕采集器（纯 stdlib WSS + STT 协议，零第三方依赖、毫秒级停机）。"""
+
+    platform = "douyu"
+
+    def __init__(
+        self,
+        room_url: str,
+        on_danmaku,
+        on_status=None,
+        log_fn=None,
+        timeout: float = 5.0,
+        heartbeat_sec: float = 40.0,
+    ):
+        self.room_url = str(room_url or "").strip()
+        self._on_danmaku = on_danmaku
+        self._on_status = on_status
+        self._log_fn = log_fn
+        self._timeout = max(1.0, float(timeout))
+        self._heartbeat_sec = max(10.0, float(heartbeat_sec))
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._sock = None
+        self._dedupe = _BoundedDedupe(maxlen=500)
+        self.room_id: str | None = None
+
+    def _log(self, msg: str) -> None:
+        _safe_call(self._log_fn, f"[弹幕/斗鱼] {msg}")
+
+    def _status(self, msg: str) -> None:
+        _safe_call(self._on_status, msg)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "DouyuDanmakuClient":
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop_event.clear()
+            self._dedupe.clear()
+            t = threading.Thread(target=self._run, name="DouyuDanmakuClient", daemon=True)
+            self._thread = t
+            t.start()
+        return self
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """幂等停止：立即关闭底层 socket 解除 recv 阻塞并在 timeout 内回收线程。"""
+        self._stop_event.set()
+        with self._lock:
+            s = self._sock
+            self._sock = None
+            t = self._thread
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=max(0.1, float(timeout)))
+            except Exception:
+                pass
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+
+    def _run(self) -> None:
+        rid = _parse_douyu_room_id(self.room_url, resolve_online=True, timeout=self._timeout)
+        if not rid:
+            self._status("无法识别斗鱼直播间号")
+            self._log(f"无效的斗鱼房间链接：{self.room_url}")
+            return
+        self.room_id = rid
+        self._status(f"正在连接 斗鱼直播间 {rid}…")
+
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            sock = None
+            connected_port = None
+            last_err = None
+            for port in _DOUYU_WSS_PORTS:
+                if self._stop_event.is_set():
+                    return
+                try:
+                    sock = _ws_connect_douyu(_DOUYU_WSS_HOST, port, timeout=self._timeout)
+                    connected_port = port
+                    break
+                except Exception as exc:
+                    last_err = exc
+            if sock is None:
+                self._log(f"连接斗鱼弹幕服务器失败：{last_err}")
+                self._status(f"斗鱼直播间 {rid} 连接失败，重试中…")
+                if self._stop_event.wait(min(backoff, 8.0)):
+                    break
+                backoff = min(backoff * 2.0, 8.0)
+                continue
+
+            backoff = 1.0
+            with self._lock:
+                self._sock = sock
+            try:
+                sock.settimeout(1.0)
+                _ws_send_binary(sock, _douyu_pack(f"type@=loginreq/roomid@={rid}/"))
+                _ws_send_binary(sock, _douyu_pack(f"type@=joingroup/rid@={rid}/gid@=-9999/"))
+                self._status(f"已连接 斗鱼直播间 {rid}")
+                self._log(f"已连接 {_DOUYU_WSS_HOST}:{connected_port}（房间 {rid}）")
+                last_hb = time.monotonic()
+
+                while not self._stop_event.is_set():
+                    now = time.monotonic()
+                    if now - last_hb >= self._heartbeat_sec:
+                        _ws_send_binary(sock, _douyu_pack("type@=mrkl/"))
+                        last_hb = now
+                    try:
+                        opcode, payload = _ws_recv_frame(sock)
+                    except socket.timeout:
+                        continue
+                    if opcode == 0x8:  # close
+                        break
+                    if opcode == 0x9:  # ping
+                        try:
+                            _ws_send_pong(sock, payload)
+                        except Exception:
+                            pass
+                        continue
+                    if opcode not in (0x1, 0x2) or not payload:
+                        continue
+                    for msg in _douyu_extract_frames(payload):
+                        if msg.get("type") != "chatmsg":
+                            continue
+                        text = str(msg.get("txt") or "").strip()
+                        if not text:
+                            continue
+                        user = str(msg.get("nn") or "").strip() or "观众"
+                        cid = str(msg.get("cid") or "").strip()
+                        uid = str(msg.get("uid") or "").strip()
+                        key = (cid, uid, text) if cid else (uid, user, text)
+                        if self._dedupe.add(key):
+                            _safe_call(
+                                self._on_danmaku,
+                                user,
+                                text,
+                                {
+                                    "platform": "douyu",
+                                    "room_id": rid,
+                                    "uid": uid,
+                                    "cid": cid,
+                                    "initial": False,
+                                },
+                            )
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self._log(f"斗鱼弹幕连接中断（将重连）：{exc}")
+                    self._status(f"斗鱼直播间 {rid} 连接波动，正在重连…")
+            finally:
+                with self._lock:
+                    if self._sock is sock:
+                        self._sock = None
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+            if not self._stop_event.is_set():
+                if self._stop_event.wait(1.5):
+                    break
+
+        self._log(f"已停止斗鱼直播间 {rid} 弹幕采集")
+
+
+# ---------------------------------------------------------------------------
+# 2.6 虎牙直播实时弹幕采集器（独立线程无头 Edge + 媒体拦截 + DOM 监听）
+# ---------------------------------------------------------------------------
+
+_HUYA_DRAIN_JS = r"""
+() => {
+  const NOISE_RE = /^(系统消息|主播：|禁止未成年人|虎牙依法|温馨提示|欢迎来到)/;
+
+  if (!window.__livepotHuyaDm) {
+    window.__livepotHuyaDm = {
+      seen: new WeakSet(),
+      queue: [],
+      observer: null,
+      root: null
+    };
+  }
+  const st = window.__livepotHuyaDm;
+  const cleanText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  const extractLi = (li) => {
+    if (!li || li.nodeType !== 1 || st.seen.has(li)) return;
+    const msgBox = li.querySelector('.msg-normal, .msg-bubble, .msg-onTVLottery') || li;
+    const msgEl = msgBox.querySelector('.msg.J_msg, .J_msg, .msg');
+    if (!msgEl) {
+      // 跳过公告/系统提示卡片（无 .msg 元素）
+      st.seen.add(li);
+      return;
+    }
+    const nameEl = msgBox.querySelector('.name.J_userMenu, .J_userMenu, .name');
+    const user = cleanText(nameEl ? (nameEl.innerText || nameEl.textContent) : '').replace(/[：:]\s*$/, '');
+    let text = cleanText(msgEl.innerText || msgEl.textContent || '');
+    st.seen.add(li);
+    if (!text || NOISE_RE.test(text)) return;
+    if (text.length > 300) text = text.slice(0, 300);
+    const cmid = li.getAttribute('data-cmid') || li.id || '';
+    st.queue.push({ id: cmid, user: user || '观众', text });
+    if (st.queue.length > 300) {
+      st.queue.splice(0, st.queue.length - 300);
+    }
+  };
+
+  const listEl = document.querySelector('#chat-room__list, .chat-room__list');
+  if (listEl && st.root !== listEl) {
+    if (st.observer) {
+      try { st.observer.disconnect(); } catch (e) {}
+    }
+    st.root = listEl;
+    st.observer = new MutationObserver((mutations) => {
+      for (const mut of mutations) {
+        for (const added of mut.addedNodes) {
+          if (added && added.nodeType === 1) extractLi(added);
+        }
+      }
+    });
+    try {
+      st.observer.observe(listEl, { childList: true });
+    } catch (e) {}
+  }
+
+  if (listEl) {
+    for (const child of listEl.children) extractLi(child);
+  }
+
+  try {
+    document.querySelectorAll('video').forEach((v) => {
+      v.muted = true;
+      if (!v.paused) v.pause();
+    });
+  } catch (e) {}
+
+  const bodySnippet = cleanText((document.body && document.body.innerText) || '').slice(0, 500);
+  let status = listEl ? 'ok' : 'loading';
+  if (/主播暂未开播|该主播不在播/.test(bodySnippet) && !listEl) {
+    status = 'offline';
+  }
+  const items = st.queue.splice(0, st.queue.length);
+  return { status, items, title: cleanText(document.title || '') };
+}
+"""
+
+
+def _parse_huya_room_id(room_url: str) -> str:
+    s = str(room_url or "").strip()
+    if not s:
+        return ""
+    if "://" not in s and "/" not in s:
+        return s
+    candidate = s if "://" in s else f"https://{s}"
+    p = urllib.parse.urlparse(candidate)
+    segs = [seg for seg in (p.path or "").split("/") if seg]
+    return segs[0] if segs else ""
+
+
+class HuyaDanmakuClient:
+    """虎牙直播间实时弹幕采集器（独立线程无头 Edge + 拦截视频流 + #chat-room__list 监听）。"""
+
+    platform = "huya"
+
+    def __init__(
+        self,
+        room_url: str,
+        on_danmaku,
+        on_status=None,
+        log_fn=None,
+        poll_interval: float = 0.8,
+        goto_timeout: float = 25.0,
+    ):
+        self.room_url = str(room_url or "").strip()
+        self._on_danmaku = on_danmaku
+        self._on_status = on_status
+        self._log_fn = log_fn
+        self._poll_interval = max(0.25, float(poll_interval))
+        self._goto_timeout = max(5.0, float(goto_timeout))
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._dedupe = _BoundedDedupe(maxlen=500)
+
+    def _log(self, msg: str) -> None:
+        _safe_call(self._log_fn, f"[弹幕/虎牙] {msg}")
+
+    def _status(self, msg: str) -> None:
+        _safe_call(self._on_status, msg)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "HuyaDanmakuClient":
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop_event.clear()
+            self._dedupe.clear()
+            t = threading.Thread(target=self._run, name="HuyaDanmakuClient", daemon=True)
+            self._thread = t
+            with _ACTIVE_CLIENTS_LOCK:
+                _ACTIVE_DOUYIN_CLIENTS.add(self)
+            t.start()
+        return self
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """幂等停止：在专属线程 finally 中关闭 page/context/browser + pw.stop()，零残留 msedge。"""
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=max(0.2, float(timeout)))
+            except Exception:
+                pass
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+
+    def _run(self) -> None:
+        target_url = self.room_url
+        if not target_url:
+            self._status("无效的虎牙直播间链接")
+            return
+        if "://" not in target_url:
+            target_url = f"https://{target_url}"
+        rid = _parse_huya_room_id(target_url)
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:
+            self._log(f"缺少 playwright：{exc}")
+            self._status("虎牙实时弹幕需要 playwright，请先安装 playwright")
+            return
+
+        pw = browser = context = page = None
+        try:
+            if self._stop_event.is_set():
+                return
+            self._status(f"正在连接 虎牙直播间 {rid} 弹幕…")
+            pw = sync_playwright().start()
+            if self._stop_event.is_set():
+                return
+            browser = _launch_douyin_browser(pw)
+            if self._stop_event.is_set():
+                return
+            context = browser.new_context(
+                user_agent=UA,
+                locale="zh-CN",
+                viewport={"width": 1280, "height": 800},
+            )
+            context.add_init_script(_DOUYIN_STEALTH_JS)
+            if self._stop_event.is_set():
+                return
+            page = context.new_page()
+            _install_media_blocker(page)
+            try:
+                page.goto(
+                    target_url,
+                    wait_until="domcontentloaded",
+                    timeout=int(self._goto_timeout * 1000),
+                )
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    return
+                self._log(f"虎牙页面加载告警（继续监听聊天室）：{exc}")
+
+            last_state = ""
+            first_batch = True
+            err_streak = 0
+            while not self._stop_event.is_set():
+                try:
+                    res = page.evaluate(_HUYA_DRAIN_JS)
+                    err_streak = 0
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        break
+                    err_streak += 1
+                    self._log(f"虎牙 DOM 采样异常（第 {err_streak} 次）：{exc}")
+                    if err_streak >= 5:
+                        self._status("虎牙直播页连接中断，弹幕采集停止")
+                        break
+                    if self._stop_event.wait(self._poll_interval):
+                        break
+                    continue
+
+                if self._stop_event.is_set():
+                    break
+                res = res if isinstance(res, dict) else {}
+                state = str(res.get("status") or "loading")
+                items = res.get("items") or []
+
+                if state != last_state:
+                    last_state = state
+                    if state == "ok":
+                        self._status(f"已连接 虎牙直播间 {rid}")
+                    elif state == "offline":
+                        self._status(f"虎牙直播间 {rid} 暂未开播")
+                    else:
+                        self._status(f"正在等待虎牙直播间 {rid} 聊天室加载…")
+
+                if items:
+                    normalized = []
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        user = str(it.get("user") or "").strip() or "观众"
+                        text = str(it.get("text") or "").strip()
+                        if not text:
+                            continue
+                        cmid = str(it.get("id") or "").strip()
+                        key = (cmid, user, text) if cmid else (user, text)
+                        normalized.append((key, user, text, cmid))
+                    if first_batch:
+                        for key, _u, _t, _cid in normalized:
+                            self._dedupe.add(key)
+                        for _key, user, text, cmid in normalized[-5:]:
+                            if self._stop_event.is_set():
+                                break
+                            _safe_call(
+                                self._on_danmaku,
+                                user,
+                                text,
+                                {"platform": "huya", "room_id": rid, "item_id": cmid, "initial": True},
+                            )
+                        first_batch = False
+                    else:
+                        for key, user, text, cmid in normalized:
+                            if self._stop_event.is_set():
+                                break
+                            if self._dedupe.add(key):
+                                _safe_call(
+                                    self._on_danmaku,
+                                    user,
+                                    text,
+                                    {"platform": "huya", "room_id": rid, "item_id": cmid, "initial": False},
+                                )
+
+                if self._stop_event.wait(self._poll_interval):
+                    break
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._log(f"虎牙弹幕线程异常：{exc}")
+                self._status("虎牙弹幕连接失败")
+        finally:
+            for obj, meth in ((page, "close"), (context, "close"), (browser, "close"), (pw, "stop")):
+                if obj is not None:
+                    try:
+                        getattr(obj, meth)()
+                    except Exception:
+                        pass
+            self._log(f"已关闭虎牙无头浏览器并停止房间 {rid} 弹幕采集")
+
+
+# ---------------------------------------------------------------------------
 # 3. 统一入口
 # ---------------------------------------------------------------------------
 
@@ -858,7 +1526,7 @@ class _NoopDanmakuClient:
 
 
 def start_danmaku(url: str, on_danmaku, on_status=None, log_fn=None):
-    """根据直播间 URL 自动选择 B 站或抖音弹幕采集器并启动。
+    """根据直播间 URL 自动选择 B站 / 抖音 / 斗鱼 / 虎牙 弹幕采集器并启动。
 
     返回具备 `.stop()` 方法的控制器对象；不支持的平台返回空操作控制器。
     """
@@ -891,7 +1559,25 @@ def start_danmaku(url: str, on_danmaku, on_status=None, log_fn=None):
             )
             return client.start()
 
-    _safe_call(on_status, "当前平台暂不支持实时弹幕（已支持 B站 / 抖音直播）")
+        if host == "douyu.com" or host.endswith(".douyu.com"):
+            client = DouyuDanmakuClient(
+                raw,
+                on_danmaku=on_danmaku,
+                on_status=on_status,
+                log_fn=log_fn,
+            )
+            return client.start()
+
+        if host == "huya.com" or host.endswith(".huya.com"):
+            client = HuyaDanmakuClient(
+                raw,
+                on_danmaku=on_danmaku,
+                on_status=on_status,
+                log_fn=log_fn,
+            )
+            return client.start()
+
+    _safe_call(on_status, "当前平台暂不支持实时弹幕（已支持 B站 / 抖音 / 斗鱼 / 虎牙直播）")
     return _NoopDanmakuClient(raw)
 
 

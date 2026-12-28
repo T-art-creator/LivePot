@@ -150,6 +150,7 @@ from .quality import (
     _ytdlp_cookie_args,
     _ytdlp_info,
     bili_login_check,
+    compute_part_sequence,
     list_qualities,
     list_qualities_with_timeout,
     pick_smart,
@@ -186,7 +187,7 @@ __all__ = [
     "_pick_by_kbps", "pick_smart", "_cookie_cfg", "_ytdlp_cookie_args", "_netscape_cookies",
     "_streamlink_common", "_cookie_error_hint", "_vod_label", "_bili_cookie_header",
     "bili_login_check", "_ytdlp_info", "list_qualities", "list_qualities_with_timeout",
-    "resolve_bili_part_url",
+    "resolve_bili_part_url", "compute_part_sequence",
     # netproxy
     "_PROXY_SRV", "_PROXY_LOCK", "_NO_PROXY_OPENER",
     "_StreamProxyHandler", "_stream_proxy_base", "_proxied",

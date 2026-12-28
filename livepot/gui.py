@@ -286,8 +286,12 @@ def run_gui(force_new=False):
     ttk.Label(part_row, text="选集/分P（B站多P或番剧自动启用）：").pack(side="left")
     part_var = tk.StringVar(value="（单集视频）")
     part_box = ttk.Combobox(part_row, textvariable=part_var, state="disabled")
-    part_box.pack(side="left", fill="x", expand=True, padx=(6, 0))
+    part_box.pack(side="left", fill="x", expand=True, padx=(6, 6))
+    auto_next_var = tk.BooleanVar(value=False)
+    auto_next_chk = ttk.Checkbutton(part_row, text="自动连播", variable=auto_next_var, state="disabled")
+    auto_next_chk.pack(side="left")
     bili_parts_items = []  # [{"page","part","label","url"}]
+    play_session = {"id": 0}
     qual_list = tk.Listbox(qual_frame, height=5, selectmode="single",
                            font=("Microsoft YaHei UI", 10))
     qual_list.pack(fill="x")
@@ -447,7 +451,7 @@ def run_gui(force_new=False):
         if not enabled:
             _stop_danmaku()
         else:
-            config.log("已开启直播弹幕浮窗（支持 B站 / 抖音直播，右侧半透明停靠，支持点击穿透）。")
+            config.log("已开启直播弹幕浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播，右侧半透明停靠，支持点击穿透）。")
 
     def _start_danmaku_for_gui(url):
         _stop_danmaku(silent=True)
@@ -615,6 +619,13 @@ def run_gui(force_new=False):
             gloss_text.insert("1.0", "\n".join(f"{k}={v}" for k, v in cur_gloss.items()))
         row += 1
 
+        # 硬件加速 / Ollama 快速自检状态行（1.1.0）
+        accel_var = tk.StringVar(value="加速环境：正在探测 CUDA 与本地 Ollama…")
+        ttk.Label(frm, textvariable=accel_var, foreground="#2E7D32",
+                  font=("Microsoft YaHei UI", 9), wraplength=480, justify="left").grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        row += 1
+
         # 当前生效后端状态行 + 「测试后端」按钮
         status_row = ttk.Frame(frm)
         status_row.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 4))
@@ -689,11 +700,22 @@ def run_gui(force_new=False):
             active_backend_var.set("当前生效后端：正在检测…")
 
             def _worker():
+                acc_text = ""
+                if hasattr(config.asr_engine, "probe_acceleration"):
+                    try:
+                        acc = config.asr_engine.probe_acceleration(
+                            ollama_url=probe_cfg.get("ollama_url", "http://127.0.0.1:11434")
+                        )
+                        acc_text = f"ASR 推荐：{acc['recommended_device']}｜Ollama：{acc['ollama_detail']}"
+                    except Exception:
+                        pass
                 res = config.asr_engine.test_translator_backend(probe_cfg, timeout=15.0)
 
                 def _done():
                     if not dlg.winfo_exists():
                         return
+                    if acc_text:
+                        accel_var.set(acc_text)
                     test_btn.config(state="normal")
                     b = res.get("backend", "none")
                     det = res.get("detail") or ""
@@ -1028,13 +1050,16 @@ def run_gui(force_new=False):
         if parts and len(parts) > 1:
             bili_parts_items.extend(parts)
             part_box.config(state="readonly", values=[p["label"] for p in parts])
+            auto_next_chk.config(state="normal")
             cur_u = url_var.get().strip()
             sel_i = next((i for i, p in enumerate(parts) if p["url"] == cur_u), 0)
             part_box.current(sel_i)
-            config.log(f"检测到 B站多P/番剧合集：共 {len(parts)} 集，可在上方「选集/分P」切换。")
+            config.log(f"检测到 B站多P/番剧合集：共 {len(parts)} 集，可在上方「选集/分P」切换或勾选「自动连播」。")
         else:
             part_box.config(state="disabled", values=[])
             part_var.set("（单集视频）")
+            auto_next_var.set(False)
+            auto_next_chk.config(state="disabled")
         quality_items.clear()
         qual_list.delete(0, "end")
         for it in items:
@@ -1074,12 +1099,35 @@ def run_gui(force_new=False):
         want_danmaku = bool(danmaku_var.get())
         _stop_caption(silent=True)
         _stop_danmaku(silent=True)
+        play_session["id"] += 1
+        my_sid = play_session["id"]
+
+        def _on_play_finished():
+            _stop_caption(silent=True)
+            _stop_danmaku(silent=True)
+            if play_session["id"] != my_sid:
+                return
+            if auto_next_var.get() and len(bili_parts_items) > 1:
+                cur_norm = router.normalize_url(url)
+                cur_idx = next(
+                    (i for i, p in enumerate(bili_parts_items)
+                     if router.normalize_url(p.get("url", "")) == cur_norm),
+                    part_box.current(),
+                )
+                if 0 <= cur_idx < len(bili_parts_items) - 1:
+                    nxt = bili_parts_items[cur_idx + 1]
+                    nxt_url = nxt.get("url") or ""
+                    if nxt_url:
+                        part_box.current(cur_idx + 1)
+                        url_var.set(nxt_url)
+                        config.log(f"自动连播下一集：{nxt.get('label', nxt_url)}")
+                        root.after(600, lambda u=nxt_url, q=qual: _do_play(u, q))
 
         def worker():
             try:
                 route = players.play(
                     url, qual, proxy,
-                    on_done=lambda: root.after(0, lambda: (_stop_caption(silent=True), _stop_danmaku(silent=True))),
+                    on_done=lambda: root.after(0, _on_play_finished),
                     on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
                 )
                 config.log(f"已用播放路线：{route}")

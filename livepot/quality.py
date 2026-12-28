@@ -366,3 +366,27 @@ def resolve_bili_part_url(url, part_num):
     if chosen is None:
         chosen = parts[min(len(parts) - 1, idx - 1)]
     return chosen.get("url") or url, chosen.get("label") or "", parts
+
+
+def compute_part_sequence(parts, start_part=1, end_part=None):
+    """按 1-indexed 集号范围切出多 P / 番剧自动连播队列。"""
+    if not parts:
+        return []
+    n = len(parts)
+    try:
+        s = max(1, min(n, int(start_part or 1)))
+    except Exception:
+        s = 1
+    if end_part is None:
+        e = n
+    else:
+        try:
+            e = max(s, min(n, int(end_part)))
+        except Exception:
+            e = n
+    # 优先按 page 字段匹配起止索引，未命中则按位置切片
+    start_idx = next((i for i, p in enumerate(parts) if int(p.get("page") or 0) == s), s - 1)
+    end_idx = next((i for i, p in enumerate(parts) if int(p.get("page") or 0) == e), e - 1)
+    if end_idx < start_idx:
+        end_idx = start_idx
+    return list(parts[start_idx : end_idx + 1])

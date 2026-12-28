@@ -1867,3 +1867,92 @@ def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
         subtitle_mode=subtitle_mode,
     )
     return ctrl.start()
+
+
+def probe_acceleration(ollama_url="http://127.0.0.1:11434", timeout=0.6):
+    """快速只读探测 GPU/CUDA 运行库就绪度与本地 Ollama 服务状态（<0.5s，绕系统代理）。"""
+    cuda_devices = 0
+    try:
+        import ctranslate2
+        cuda_devices = int(ctranslate2.get_cuda_device_count())
+    except Exception:
+        cuda_devices = 0
+
+    cublas_ok = False
+    cudnn_ok = False
+    if os.name == "nt":
+        import ctypes
+        for dll in ("cublas64_12.dll", "cublasLt64_12.dll"):
+            try:
+                ctypes.WinDLL(dll)
+                cublas_ok = True
+                break
+            except OSError:
+                pass
+        for dll in ("cudnn_ops64_9.dll", "cudnn_ops_infer64_8.dll", "cudnn64_9.dll", "cudnn64_8.dll"):
+            try:
+                ctypes.WinDLL(dll)
+                cudnn_ok = True
+                break
+            except OSError:
+                pass
+
+    cuda_ready = bool(cuda_devices > 0 and (cublas_ok and cudnn_ok if os.name == "nt" else True))
+    if cuda_ready:
+        recommended_device = "cuda (float16)"
+        cuda_detail = f"已就绪（{cuda_devices} 块 CUDA GPU + cuBLAS/cuDNN 可用，推荐 cuda/float16）"
+    elif cuda_devices > 0:
+        missing = []
+        if not cublas_ok:
+            missing.append("cublas64_12")
+        if not cudnn_ok:
+            missing.append("cudnn")
+        recommended_device = "cpu (int8)"
+        cuda_detail = (
+            f"检测到 {cuda_devices} 块 NVIDIA GPU，但缺少 CUDA 12 运行库（{', '.join(missing) or 'cuBLAS/cuDNN'}）；"
+            "当前自动回退 CPU int8（可选安装 nvidia-cublas-cu12 nvidia-cudnn-cu12 提速）"
+        )
+    else:
+        recommended_device = "cpu (int8)"
+        cuda_detail = "未检测到 CUDA GPU，当前使用 CPU int8"
+
+    base_url = (ollama_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    ollama_online = False
+    ollama_models = []
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=min(0.45, float(timeout))):
+            pass
+        req = urllib.request.Request(f"{base_url}/api/tags", headers={"User-Agent": UA})
+        with _NO_PROXY_OPENER.open(req, timeout=float(timeout)) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            ollama_online = True
+            ollama_models = [
+                str(m.get("name")) for m in (data.get("models") or [])
+                if isinstance(m, dict) and m.get("name")
+            ]
+    except Exception:
+        ollama_online = False
+
+    if ollama_online:
+        if ollama_models:
+            preview = ", ".join(ollama_models[:4]) + ("…" if len(ollama_models) > 4 else "")
+            ollama_detail = f"在线（{len(ollama_models)} 个模型：{preview}）"
+        else:
+            ollama_detail = "在线（暂未拉取模型，可运行 ollama pull qwen2.5:7b-instruct）"
+    else:
+        ollama_detail = "未启动（默认由离线 argos 兜底，安装 Ollama 后零改码自动接入）"
+
+    return {
+        "cuda_devices": cuda_devices,
+        "cublas_ok": cublas_ok,
+        "cudnn_ok": cudnn_ok,
+        "cuda_ready": cuda_ready,
+        "recommended_device": recommended_device,
+        "cuda_detail": cuda_detail,
+        "ollama_online": ollama_online,
+        "ollama_models": ollama_models,
+        "ollama_detail": ollama_detail,
+    }

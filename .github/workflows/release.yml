@@ -29,15 +29,17 @@ jobs:
         run: |
           python -X utf8 -m unittest discover -s tests -v
 
-      - name: Build portable directory + zip
+      - name: Build portable full + lite zips
         run: |
           powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
+          powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip
 
-      - name: Smoke test (frozen exe --doctor + CLI help)
+      - name: Smoke test (frozen full + lite exe --doctor & CLI help)
         run: |
           python -X utf8 LivePot.pyw --help
           build\dist\LivePot\LivePot.exe --doctor --out _ci_doctor.md
-          type _ci_doctor.md
+          build\dist\LivePot-lite\LivePot.exe --doctor --out _ci_doctor_lite.md
+          type _ci_doctor_lite.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -45,6 +47,7 @@ jobs:
           name: LivePot-windows
           path: |
             build/dist/LivePot-portable-win64.zip
+            build/dist/LivePot-lite-win64.zip
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
@@ -52,4 +55,5 @@ jobs:
         with:
           files: |
             build/dist/LivePot-portable-win64.zip
+            build/dist/LivePot-lite-win64.zip
           generate_release_notes: true
