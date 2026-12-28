@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import asr_engine
+import caption_window
 import danmaku
 import douyin
 import live_radar
@@ -376,7 +377,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "1.5.0")
+        self.assertEqual(LP.VERSION, "2.0.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -626,6 +627,46 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
             self.assertEqual(len(res["rows"]), 7)
             self.assertIn("全平台线路延迟测速", res["report"])
             self.assertTrue(all(r["ok"] for r in res["rows"]))
+
+    def test_v200_complete_exports_and_invariants(self):
+        import livepot as pkg
+        self.assertEqual(LP.VERSION, "2.0.0")
+        for sym in pkg.__all__:
+            self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
+        # 不变量 2：各档均严禁 av01
+        for h in (2160, 1440, 1080, 720, 480):
+            fmt = LP._ytdlp_format(h)
+            self.assertIn("vcodec!^=av01", fmt)
+        # 不变量 5：_NO_PROXY_OPENER 不含任何启用的系统代理处理器
+        import urllib.request
+        active_proxy_handlers = [
+            h for h in LP._NO_PROXY_OPENER.handlers
+            if isinstance(h, urllib.request.ProxyHandler) and getattr(h, "proxies", None)
+        ]
+        self.assertEqual(active_proxy_handlers, [])
+
+    def test_caption_window_500_history_search_and_export(self):
+        self.assertEqual(caption_window.HISTORY_MAXLEN, 500)
+        win = caption_window.CaptionWindow(parent=None)
+        try:
+            self.assertEqual(win._history.maxlen, 500)
+            win.show("Welcome to LivePot 2.0", "欢迎使用 LivePot 2.0")
+            win.show("Lossless recording enabled", "无损录制已开启")
+            win.show("GPU check ready", "GPU 检测就绪")
+            win.win.update()
+            self.assertEqual(len(win.get_history()), 3)
+            self.assertEqual(len(win.get_history(query="livepot")), 1)
+            self.assertEqual(len(win.get_history(query="无损")), 1)
+            with tempfile.TemporaryDirectory() as td:
+                srt_p = pathlib.Path(td) / "hist.srt"
+                txt_p = pathlib.Path(td) / "hist.txt"
+                self.assertEqual(win.export_history(srt_p), 3)
+                self.assertEqual(win.export_history(txt_p), 3)
+                self.assertTrue(srt_p.read_bytes().startswith(b"\xef\xbb\xbf"))
+                self.assertIn("-->", srt_p.read_text(encoding="utf-8-sig"))
+                self.assertIn("欢迎使用 LivePot 2.0", txt_p.read_text(encoding="utf-8-sig"))
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

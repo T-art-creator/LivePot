@@ -880,6 +880,7 @@ def run_gui(force_new=False):
         ttk.Button(bbar, text="重置浮窗位置", command=_reset_pos).pack(side="left")
         ttk.Button(bbar, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bbar, text="保存", command=_save_dm).pack(side="right")
+        theme.apply_theme(root, cur_theme["name"], style=style)
 
     def _stop_caption(silent=False, sync=False):
         caption_state["stop"].set()
@@ -1174,6 +1175,7 @@ def run_gui(force_new=False):
 
         ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(btns, text="保存", command=_save).pack(side="right")
+        theme.apply_theme(root, cur_theme["name"], style=style)
 
     def _persist_caption_win_state(st):
         try:
@@ -2055,6 +2057,10 @@ def run_gui(force_new=False):
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())
+    root.bind("<F5>", lambda e: _do_fetch())
+    root.bind("<Control-Return>", lambda e: _do_play())
+    root.bind("<Control-d>", lambda e: _toggle_theme())
+    root.bind("<Control-r>", lambda e: _toggle_recording())
     root.bind("<FocusIn>", _on_focus_in)
     root.bind("<Unmap>", _on_unmap)
     root.protocol("WM_DELETE_WINDOW", _on_main_close)
