@@ -30,6 +30,8 @@ def cli_main():
                         help="打印本机硬件/带宽报告并退出")
     parser.add_argument("--doctor", action="store_true",
                         help="一次性体检 PotPlayer/ffmpeg/依赖/Edge/Cookie/ASR/Argos/代理/缓存 状态")
+    parser.add_argument("--bench", action="store_true",
+                        help="并发测速四大国内平台、斗鱼弹幕 WSS、本地代理与海外线路延迟（毫秒）")
     parser.add_argument("--clean-cache", action="store_true",
                         help="清理 cache\\ 下的缓存视频与字幕文件（保留翻译就绪缓存）")
     parser.add_argument("--part", type=int,
@@ -48,6 +50,8 @@ def cli_main():
                         help="开启实时英译中字幕（独立置顶字幕窗）")
     parser.add_argument("--danmaku", action="store_true",
                         help="开启直播弹幕置顶浮窗（支持 B站 / 抖音 / 斗鱼 / 虎牙直播）")
+    parser.add_argument("--danmaku-out",
+                        help="配合 --danmaku：将直播弹幕同步录制为 PotPlayer 原生滚动 .ass 或 .txt 文件")
     parser.add_argument("--record", nargs="?", const="AUTO", default=None,
                         help="零转码(-c copy)同步录制当前直播到 .ts；不填路径则自动保存到 recordings\\")
     parser.add_argument("--record-mp4", action="store_true",
@@ -142,6 +146,17 @@ def cli_main():
                 print(f"\n体检报告已写入：{args.out}", flush=True)
             except OSError as exc:
                 print(f"写体检报告失败：{exc}", flush=True)
+        return
+
+    if getattr(args, "bench", False):
+        b = env.run_bench()
+        print(b["report"], flush=True)
+        if args.out:
+            try:
+                Path(args.out).expanduser().write_text(b["report"], encoding="utf-8")
+                print(f"\n测速报告已写入：{args.out}", flush=True)
+            except OSError as exc:
+                print(f"写测速报告失败：{exc}", flush=True)
         return
 
     if args.diagnose:
@@ -269,6 +284,15 @@ def cli_main():
             # 仅开启弹幕模式：主线程承载 DanmakuOverlay 独立右侧弹幕窗
             dm_holder = {"ctrl": None, "stop": threading.Event()}
 
+            dm_rec = None
+            dm_out_path = getattr(args, "danmaku_out", None)
+            if dm_out_path and hasattr(config.danmaku_mod, "DanmakuRecorder"):
+                try:
+                    dm_rec = config.danmaku_mod.DanmakuRecorder(dm_out_path)
+                    config.log(f"弹幕同步录制已开启：{dm_out_path}")
+                except Exception as exc:
+                    config.log(f"无法创建弹幕录制文件 {dm_out_path}：{exc}")
+
             def _cli_stop_dm():
                 dm_holder["stop"].set()
                 c = dm_holder.get("ctrl")
@@ -276,6 +300,11 @@ def cli_main():
                 if c is not None:
                     try:
                         c.stop()
+                    except Exception:
+                        pass
+                if dm_rec is not None:
+                    try:
+                        dm_rec.close()
                     except Exception:
                         pass
 
@@ -309,7 +338,8 @@ def cli_main():
             )
 
             def _on_dm(user, text, _meta):
-                dm_win.push(user, text)
+                if dm_win.push(user, text) and dm_rec is not None:
+                    dm_rec.add(user, text)
                 config.log(f"[弹幕] {user}: {text}")
 
             dm_holder["ctrl"] = config.danmaku_mod.start_danmaku(

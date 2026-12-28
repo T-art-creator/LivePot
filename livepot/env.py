@@ -322,3 +322,71 @@ def run_doctor():
     for r in rows:
         lines.append(f"- {r['mark']} **{r['name']}**：{r['detail']}")
     return {"rows": rows, "report": config.sanitize("\n".join(lines))}
+
+
+def run_bench(timeout=4.0):
+    """并发检测四大国内直播平台、斗鱼弹幕 WSS、本地代理与海外线路延迟（毫秒），严守不变量 5。"""
+    import concurrent.futures
+
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    t_all = time.perf_counter()
+
+    def _probe_http(name, url, use_proxy=False):
+        t0 = time.perf_counter()
+        try:
+            opener = (
+                urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": config.DEFAULT_PROXY, "https": config.DEFAULT_PROXY})
+                )
+                if use_proxy
+                else no_proxy
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": config.UA}, method="GET")
+            with opener.open(req, timeout=float(timeout)) as resp:
+                code = getattr(resp, "status", 200)
+                resp.read(128)
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"name": name, "ok": True, "ms": ms, "detail": f"HTTP {code} · {ms:.1f} ms"}
+        except urllib.error.HTTPError as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"name": name, "ok": exc.code < 500, "ms": ms, "detail": f"HTTP {exc.code} · {ms:.1f} ms"}
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"name": name, "ok": False, "ms": ms, "detail": f"不可达（{type(exc).__name__}）"}
+
+    def _probe_tcp(name, host, port):
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((host, int(port)), timeout=min(2.0, float(timeout))):
+                pass
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"name": name, "ok": True, "ms": ms, "detail": f"TCP 连通 · {ms:.1f} ms"}
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"name": name, "ok": False, "ms": ms, "detail": f"未连通（{type(exc).__name__}）"}
+
+    tasks = [
+        ("虎牙直连 (huya.com)", lambda: _probe_http("虎牙直连 (huya.com)", "https://www.huya.com", False)),
+        ("B站直连 (bilibili.com)", lambda: _probe_http("B站直连 (bilibili.com)", "https://api.bilibili.com/x/web-interface/nav", False)),
+        ("斗鱼直连 (douyu.com)", lambda: _probe_http("斗鱼直连 (douyu.com)", "https://www.douyu.com", False)),
+        ("抖音直连 (douyin.com)", lambda: _probe_http("抖音直连 (douyin.com)", "https://www.douyin.com", False)),
+        ("斗鱼弹幕 WSS (8506)", lambda: _probe_tcp("斗鱼弹幕 WSS (8506)", "danmuproxy.douyu.com", 8506)),
+        ("本地代理 (127.0.0.1:7890)", lambda: _probe_tcp("本地代理 (127.0.0.1:7890)", "127.0.0.1", 7890)),
+        ("海外代理测试 (YouTube)", lambda: _probe_http("海外代理测试 (YouTube)", "https://www.youtube.com/generate_204", True)),
+    ]
+    rows = [None] * len(tasks)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futs = {pool.submit(fn): i for i, (_n, fn) in enumerate(tasks)}
+        for fut in concurrent.futures.as_completed(futs):
+            i = futs[fut]
+            try:
+                rows[i] = fut.result()
+            except Exception as exc:
+                rows[i] = {"name": tasks[i][0], "ok": False, "ms": 0.0, "detail": str(exc)}
+
+    total_ms = round((time.perf_counter() - t_all) * 1000.0, 1)
+    lines = [f"# {config.APP_NAME} v{config.VERSION} 全平台线路延迟测速（总耗时 {total_ms:.0f} ms）", ""]
+    for r in rows:
+        mark = "✅" if r["ok"] else "⚠️"
+        lines.append(f"- {mark} **{r['name']}**：{r['detail']}")
+    return {"rows": rows, "total_ms": total_ms, "report": config.sanitize("\n".join(lines))}

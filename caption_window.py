@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""LivePot 独立置顶无边框字幕窗（Tkinter，Phase 2 增强版）。
+"""LivePot 独立置顶无边框字幕窗（Tkinter，1.5.0 历史增强版）。
 
 特性：
 - overrideredirect(True) + -topmost + 半透明黑底
 - 上排英文小字灰色，下排中文大字白色，支持 [双语] / [仅中] / [仅英] 一键切换
 - 支持鼠标拖动与位置/字号/透明度/模式持久化回调（on_state_change），初始坐标自动钳制到屏幕可见区
-- 支持一键复制最新字幕（copy_last）、最近 20 条双语历史回看/全部复制面板（toggle_history）
+- 支持一键复制最新字幕（copy_last）、最近 500 条双语历史回看/实时关键词搜索/全部复制/UTF-8-SIG (.txt/.srt) 导出面板（toggle_history / export_history）
 - 支持 Windows 点击穿透（WS_EX_TRANSPARENT）
 - 线程安全：show() / set_status() / set_mode() / close() 均可从后台线程安全调用
 """
@@ -15,11 +15,14 @@ import os
 import threading
 import time
 import tkinter as tk
+from tkinter import filedialog
 
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
+
+HISTORY_MAXLEN = 500
 
 DISPLAY_MODES = ("bilingual", "zh", "en")
 DISPLAY_MODE_LABELS = {
@@ -27,6 +30,56 @@ DISPLAY_MODE_LABELS = {
     "zh": "仅中",
     "en": "仅英",
 }
+
+
+def _format_srt_time(seconds):
+    """将秒数格式化为 SRT 时间戳 HH:MM:SS,mmm（小于 0 钳制为 0）。"""
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val < 0.0 or val != val:
+        val = 0.0
+    total_ms = int(round(val * 1000.0))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _format_rel_time(seconds):
+    """将相对秒数格式化为 HH:MM:SS。"""
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val < 0.0 or val != val:
+        val = 0.0
+    total_s = int(val)
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _unpack_history_item(item):
+    """兼容解包历史记录条目，统一返回 (ts_str, rel_sec, en, zh)。"""
+    if len(item) >= 4:
+        return item[0], float(item[1]), item[2], item[3]
+    ts_str, en_s, zh_s = item
+    return ts_str, 0.0, en_s, zh_s
+
+
+def _match_history_item(item, query_lower):
+    """大小写不敏感子串匹配英文或中文字幕。"""
+    if not query_lower:
+        return True
+    _, _, en_s, zh_s = _unpack_history_item(item)
+    return (query_lower in (en_s or "").lower()) or (query_lower in (zh_s or "").lower())
 
 
 class CaptionWindow:
@@ -53,14 +106,22 @@ class CaptionWindow:
         self._win_y = None
         self._win_w = None
 
+        self._started_at = time.monotonic()
         self._data_lock = threading.Lock()
-        self._history = collections.deque(maxlen=50)  # (ts_str, en, zh)
+        self._history = collections.deque(maxlen=HISTORY_MAXLEN)  # (ts_str, rel_sec, en, zh)
         self._last_en = ""
         self._last_zh = ""
         self._last_status = "LivePot 实时翻译准备中…（可拖动；点 × 关闭）"
         self._status_flash_after = None
         self._history_win = None
         self._history_text = None
+        self._history_search_var = None
+        self._history_search_entry = None
+        self._history_search_placeholder = None
+        self._history_count_lbl = None
+        self._history_query = ""
+        self._history_match_count = 0
+        self._history_total_count = 0
 
         self.win.title("LivePot 实时字幕")
         self.win.overrideredirect(True)
@@ -326,11 +387,12 @@ class CaptionWindow:
         en_s = (en or "").strip()
         zh_s = (zh or "").strip()
         ts_str = time.strftime("%H:%M:%S")
+        rel_sec = round(max(0.0, time.monotonic() - self._started_at), 3)
         with self._data_lock:
             self._last_en = en_s
             self._last_zh = zh_s
             if en_s or zh_s:
-                self._history.append((ts_str, en_s, zh_s))
+                self._history.append((ts_str, rel_sec, en_s, zh_s))
 
         def _apply():
             if self._closed:
@@ -409,20 +471,25 @@ class CaptionWindow:
             self._run_ui(_apply)
         return text
 
-    def get_history(self, limit=20):
-        """返回最近 limit 条字幕历史 [(ts_str, en, zh), ...]。"""
+    def get_history(self, limit=None, query=""):
+        """返回字幕历史 [(ts_str, rel_sec, en, zh), ...]，支持可选关键词过滤与条数上限。"""
         with self._data_lock:
             items = list(self._history)
+        q = (query or "").strip().lower()
+        if q:
+            items = [item for item in items if _match_history_item(item, q)]
         if limit is None or limit <= 0:
             return items
         return items[-int(limit):]
 
-    def copy_history(self, limit=20):
-        """复制最近 20 条双语字幕历史到剪贴板。"""
-        items = self.get_history(limit=limit)
+    def copy_history(self, limit=None, query=None):
+        """复制双语字幕历史到剪贴板（默认复制全部缓冲历史，可按条数或关键词过滤）。"""
+        q = (query or "").strip()
+        items = self.get_history(limit=limit, query=q)
         lines = []
-        for ts_str, en_s, zh_s in items:
-            parts = [f"[{ts_str}]"]
+        for item in items:
+            ts_str, rel_sec, en_s, zh_s = _unpack_history_item(item)
+            parts = [f"[{ts_str} | {_format_rel_time(rel_sec)}]"]
             if zh_s:
                 parts.append(zh_s)
             if en_s:
@@ -434,7 +501,7 @@ class CaptionWindow:
             if self._closed:
                 return
             if not text:
-                self._flash_status("暂无历史字幕")
+                self._flash_status("暂无匹配的字幕记录" if q else "暂无历史字幕")
                 return
             try:
                 self.win.clipboard_clear()
@@ -442,7 +509,7 @@ class CaptionWindow:
                 self.win.update_idletasks()
             except Exception:
                 pass
-            self._flash_status(f"已复制最近 {len(items)} 条字幕")
+            self._flash_status(f"已复制 {len(items)} 条字幕")
 
         if self._is_main_thread():
             _apply()
@@ -450,27 +517,219 @@ class CaptionWindow:
             self._run_ui(_apply)
         return text
 
+    def export_history(self, path, fmt=None, query=None):
+        """将字幕历史导出为 UTF-8-SIG 格式的 .txt 或 .srt 文件，返回导出条数。
+
+        - fmt=None 时根据 path 扩展名自动判断（.srt -> 'srt'，其余默认 'txt'）。
+        - .srt 使用相对耗时 rel_sec 生成标准 HH:MM:SS,mmm --> HH:MM:SS,mmm 时间轴。
+        - .txt 保留墙钟时间与相对耗时双时间戳 [HH:MM:SS | HH:MM:SS]。
+        """
+        out_path = os.fspath(path)
+        if fmt is None or not str(fmt).strip():
+            ext = os.path.splitext(out_path)[1].lower().lstrip(".")
+            resolved_fmt = "srt" if ext == "srt" else "txt"
+        else:
+            resolved_fmt = str(fmt).strip().lower().lstrip(".")
+        if resolved_fmt not in ("txt", "srt"):
+            raise ValueError(f"不支持的导出格式: {fmt!r}（仅支持 'txt' 或 'srt'）")
+
+        raw_items = self.get_history(limit=None, query=query or "")
+        entries = []
+        for item in raw_items:
+            ts_str, rel_sec, en_s, zh_s = _unpack_history_item(item)
+            en_clean = (en_s or "").strip()
+            zh_clean = (zh_s or "").strip()
+            if en_clean or zh_clean:
+                entries.append((ts_str, max(0.0, float(rel_sec)), en_clean, zh_clean))
+
+        parent_dir = os.path.dirname(os.path.abspath(out_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        if resolved_fmt == "srt":
+            blocks = []
+            total = len(entries)
+            for idx, (_ts_str, rel_sec, en_s, zh_s) in enumerate(entries):
+                start = rel_sec
+                if idx + 1 < total:
+                    next_start = entries[idx + 1][1]
+                    if next_start > start + 0.5:
+                        end = min(next_start, start + 5.0)
+                    else:
+                        end = start + 3.0
+                else:
+                    end = start + 3.0
+                if zh_s and en_s:
+                    body = f"{zh_s}\n{en_s}"
+                else:
+                    body = zh_s or en_s
+                blocks.append(
+                    f"{idx + 1}\n"
+                    f"{_format_srt_time(start)} --> {_format_srt_time(end)}\n"
+                    f"{body}\n"
+                )
+            content = "\n".join(blocks)
+            if content and not content.endswith("\n"):
+                content += "\n"
+        else:
+            blocks = []
+            for ts_str, rel_sec, en_s, zh_s in entries:
+                parts = [f"[{ts_str} | {_format_rel_time(rel_sec)}]"]
+                if zh_s:
+                    parts.append(zh_s)
+                if en_s:
+                    parts.append(en_s)
+                blocks.append("\n".join(parts))
+            content = "\n\n".join(blocks)
+            if content:
+                content += "\n"
+
+        with open(out_path, "w", encoding="utf-8-sig", newline="\n") as fp:
+            fp.write(content)
+        return len(entries)
+
+    def set_history_filter(self, query):
+        """设置历史抽屉搜索关键词并即时刷新过滤结果，返回 (匹配条数, 总条数)。"""
+        q = "" if query is None else str(query)
+        self._history_query = q
+        if self._history_search_var is not None:
+            try:
+                if self._history_search_var.get() != q:
+                    self._history_search_var.set(q)
+                else:
+                    self._on_history_search_change()
+                return self._history_match_count, self._history_total_count
+            except Exception:
+                pass
+        all_items = self.get_history(limit=None)
+        q_low = q.strip().lower()
+        matched = [it for it in all_items if _match_history_item(it, q_low)] if q_low else all_items
+        self._history_match_count = len(matched)
+        self._history_total_count = len(all_items)
+        return self._history_match_count, self._history_total_count
+
+    def _on_history_search_change(self, *_args):
+        if self._closed or self._history_win is None:
+            return
+        q = ""
+        if self._history_search_var is not None:
+            try:
+                q = self._history_search_var.get()
+            except Exception:
+                q = ""
+        self._history_query = q
+        ph = self._history_search_placeholder
+        if ph is not None:
+            try:
+                if q:
+                    ph.place_forget()
+                else:
+                    ph.place(x=1, rely=0.5, anchor="w")
+            except Exception:
+                pass
+        self._refresh_history_view()
+
+    def _copy_drawer_history(self):
+        return self.copy_history(limit=None, query=self._history_query)
+
+    def _export_history_dialog(self):
+        if self._closed:
+            return
+        q = self._history_query
+        if not self.get_history(limit=None, query=q):
+            self._flash_status("暂无可导出的字幕记录")
+            return
+        parent_win = self.win
+        if self._history_win is not None:
+            try:
+                if self._history_win.winfo_exists():
+                    parent_win = self._history_win
+            except Exception:
+                pass
+        default_name = time.strftime("LivePot_captions_%Y%m%d_%H%M%S.srt")
+        try:
+            path = filedialog.asksaveasfilename(
+                parent=parent_win,
+                title="导出双语字幕历史",
+                initialfile=default_name,
+                defaultextension=".srt",
+                filetypes=[
+                    ("SRT 双语字幕 (*.srt)", "*.srt"),
+                    ("纯文本记录 (*.txt)", "*.txt"),
+                    ("所有文件 (*.*)", "*.*"),
+                ],
+            )
+        except Exception as exc:
+            self._flash_status(f"打开导出对话框失败：{exc}")
+            return
+        if not path:
+            return
+        try:
+            count = self.export_history(path, query=q)
+            self._flash_status(f"已导出 {count} 条字幕：{os.path.basename(path)}")
+        except Exception as exc:
+            self._flash_status(f"导出失败：{exc}")
+
+    def _insert_highlighted_line(self, txt, text, base_tag, query_lower):
+        if not query_lower:
+            txt.insert("end", text, base_tag)
+            return
+        low = text.lower()
+        if len(low) != len(text):
+            txt.insert("end", text, base_tag)
+            return
+        qlen = len(query_lower)
+        pos = 0
+        while True:
+            idx = low.find(query_lower, pos)
+            if idx < 0:
+                if pos < len(text):
+                    txt.insert("end", text[pos:], base_tag)
+                break
+            if idx > pos:
+                txt.insert("end", text[pos:idx], base_tag)
+            txt.insert("end", text[idx:idx + qlen], (base_tag, "match"))
+            pos = idx + qlen
+
+    def _clear_history_refs(self):
+        self._history_win = None
+        self._history_text = None
+        self._history_search_var = None
+        self._history_search_entry = None
+        self._history_search_placeholder = None
+        self._history_count_lbl = None
+        self._history_query = ""
+
     def _refresh_history_view(self):
         if self._closed or self._history_win is None or self._history_text is None:
             return
         try:
             if not self._history_win.winfo_exists():
-                self._history_win = None
-                self._history_text = None
+                self._clear_history_refs()
                 return
-            items = self.get_history(limit=20)
+            all_items = self.get_history(limit=None)
+            q_low = (self._history_query or "").strip().lower()
+            items = [it for it in all_items if _match_history_item(it, q_low)] if q_low else all_items
+            self._history_match_count = len(items)
+            self._history_total_count = len(all_items)
+            if self._history_count_lbl is not None:
+                self._history_count_lbl.config(text=f"共 {len(items)} / {len(all_items)} 条")
+
             txt = self._history_text
             txt.config(state="normal")
             txt.delete("1.0", "end")
-            if not items:
+            if not all_items:
                 txt.insert("end", "暂无字幕记录…\n", "meta")
+            elif not items:
+                txt.insert("end", "未找到匹配的字幕记录…\n", "meta")
             else:
-                for ts_str, en_s, zh_s in items:
-                    txt.insert("end", f"[{ts_str}] ", "meta")
+                for item in items:
+                    ts_str, rel_sec, en_s, zh_s = _unpack_history_item(item)
+                    txt.insert("end", f"[{ts_str} · {_format_rel_time(rel_sec)}] ", "meta")
                     if zh_s:
-                        txt.insert("end", f"{zh_s}\n", "zh")
+                        self._insert_highlighted_line(txt, f"{zh_s}\n", "zh", q_low)
                     if en_s:
-                        txt.insert("end", f"  {en_s}\n", "en")
+                        self._insert_highlighted_line(txt, f"  {en_s}\n", "en", q_low)
                     txt.insert("end", "\n")
             txt.see("end")
             txt.config(state="disabled")
@@ -478,7 +737,7 @@ class CaptionWindow:
             pass
 
     def toggle_history(self, show=None):
-        """切换最近 20 条双语字幕历史面板，返回当前是否打开。"""
+        """切换双语字幕历史抽屉（支持 500 条缓冲、关键词搜索与导出），返回当前是否打开。"""
         is_open = False
         if self._history_win is not None:
             try:
@@ -490,8 +749,7 @@ class CaptionWindow:
 
         def _close_panel():
             hw = self._history_win
-            self._history_win = None
-            self._history_text = None
+            self._clear_history_refs()
             if hw is not None:
                 try:
                     hw.destroy()
@@ -510,17 +768,18 @@ class CaptionWindow:
                 except Exception:
                     pass
             hw = tk.Toplevel(self.win)
-            hw.title("LivePot 字幕历史（最近 20 条）")
+            hw.title(f"LivePot 字幕历史（最多 {HISTORY_MAXLEN} 条）")
             hw.configure(bg="#181818")
             try:
                 hw.wm_attributes("-topmost", True)
+                hw.minsize(420, 240)
             except Exception:
                 pass
             top = tk.Frame(hw, bg="#181818", padx=10, pady=6)
             top.pack(fill="x")
             tk.Label(
                 top,
-                text="最近 20 条双语字幕",
+                text=f"双语字幕历史（上限 {HISTORY_MAXLEN} 条）",
                 fg="#CCCCCC",
                 bg="#181818",
                 font=("Microsoft YaHei UI", 10, "bold"),
@@ -537,7 +796,69 @@ class CaptionWindow:
                 cursor="hand2",
             )
             tk.Button(top, text="关闭", command=lambda: self.toggle_history(False), **hbtn).pack(side="right", padx=(4, 0))
-            tk.Button(top, text="复制全部", command=self.copy_history, **hbtn).pack(side="right", padx=4)
+            tk.Button(top, text="复制全部", command=self._copy_drawer_history, **hbtn).pack(side="right", padx=4)
+            tk.Button(top, text="导出记录…", command=self._export_history_dialog, **hbtn).pack(side="right", padx=4)
+
+            # 实时关键词过滤栏（搜索… + 清空 + 匹配条数）
+            search_bar = tk.Frame(hw, bg="#181818")
+            search_bar.pack(fill="x", padx=10, pady=(0, 6))
+            search_box = tk.Frame(
+                search_bar,
+                bg="#222222",
+                highlightthickness=1,
+                highlightbackground="#333333",
+                highlightcolor="#5A8DEE",
+            )
+            search_box.pack(side="left", fill="x", expand=True)
+
+            search_var = tk.StringVar(master=hw, value="")
+            search_entry = tk.Entry(
+                search_box,
+                textvariable=search_var,
+                bg="#222222",
+                fg="#F0F0F0",
+                insertbackground="#FFFFFF",
+                bd=0,
+                highlightthickness=0,
+                font=("Microsoft YaHei UI", 9),
+            )
+            search_entry.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
+
+            placeholder_lbl = tk.Label(
+                search_entry,
+                text="搜索…",
+                fg="#7A7A7A",
+                bg="#222222",
+                font=("Microsoft YaHei UI", 9),
+                cursor="xterm",
+            )
+            placeholder_lbl.place(x=1, rely=0.5, anchor="w")
+            placeholder_lbl.bind("<Button-1>", lambda _e: search_entry.focus_set())
+            search_entry.bind("<Escape>", lambda _e: search_var.set(""))
+
+            tk.Button(
+                search_box,
+                text="×",
+                command=lambda: search_var.set(""),
+                bg="#222222",
+                fg="#888888",
+                activebackground="#333333",
+                activeforeground="#FFFFFF",
+                bd=0,
+                padx=6,
+                pady=0,
+                font=("Microsoft YaHei UI", 9),
+                cursor="hand2",
+            ).pack(side="right", padx=(0, 2))
+
+            count_lbl = tk.Label(
+                search_bar,
+                text="共 0 / 0 条",
+                fg="#9A9A9A",
+                bg="#181818",
+                font=("Microsoft YaHei UI", 9),
+            )
+            count_lbl.pack(side="right", padx=(10, 0))
 
             body = tk.Frame(hw, bg="#141414")
             body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -559,16 +880,24 @@ class CaptionWindow:
             txt.tag_configure("meta", foreground="#808080", font=("Microsoft YaHei UI", 9))
             txt.tag_configure("zh", foreground="#FFFFFF", font=("Microsoft YaHei UI", 11, "bold"))
             txt.tag_configure("en", foreground="#B0B0B0", font=("Microsoft YaHei UI", 9))
+            txt.tag_configure("match", background="#4A3B00", foreground="#FFE082")
+            txt.tag_raise("match")
 
             hw.protocol("WM_DELETE_WINDOW", lambda: self.toggle_history(False))
             self._history_win = hw
             self._history_text = txt
+            self._history_search_var = search_var
+            self._history_search_entry = search_entry
+            self._history_search_placeholder = placeholder_lbl
+            self._history_count_lbl = count_lbl
+            self._history_query = ""
+            search_var.trace_add("write", self._on_history_search_change)
 
             try:
                 hw.update_idletasks()
                 sw = max(320, self.win.winfo_screenwidth())
                 sh = max(240, self.win.winfo_screenheight())
-                pw, ph = min(600, max(360, sw - 40)), min(340, max(200, sh - 80))
+                pw, ph = min(680, max(440, sw - 40)), min(420, max(240, sh - 80))
                 base_x = self._win_x if self._win_x is not None else (sw - pw) // 2
                 base_y = (self._win_y - ph - 12) if self._win_y is not None else (sh - ph) // 2
                 px = max(0, min(int(base_x), max(0, sw - pw)))
@@ -714,12 +1043,12 @@ class CaptionWindow:
                 pass
             self._status_flash_after = None
         if self._history_win is not None:
+            hw = self._history_win
+            self._clear_history_refs()
             try:
-                self._history_win.destroy()
+                hw.destroy()
             except Exception:
                 pass
-            self._history_win = None
-            self._history_text = None
         try:
             if self._owns_root:
                 self.win.quit()

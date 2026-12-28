@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.5.0] — 2026-12-28
+
+### 新增
+- **PotPlayer 原生滚动 `.ass` / `.txt` 弹幕录制器（`danmaku.py` `DanmakuRecorder`）**：
+  - 支持将过滤后的实时弹幕按精确相对时间轴写入 UTF-8-SIG `.ass`（10 轨道防重叠 `\move(...)` 滚动弹幕 + ASS 控制符转义防注入）或 `.txt` 文本记录；
+  - GUI 同时开启「● 录制直播」与「直播弹幕」时自动生成同名 `.ass`（PotPlayer 播放录像自动挂载滚动弹幕）；CLI 新增 `--danmaku-out FILE`。
+- **字幕历史抽屉全面升级（`caption_window.py`）**：
+  - 历史缓冲由 50 条扩容至 **500 条**（双时间戳记录），内置实时关键词搜索框与匹配计数（`共 X / Y 条` + 高亮），新增「导出记录…」按钮与 `export_history()` 方法（一键导出 UTF-8-SIG `.srt` 或 `.txt`）。
+- **全平台线路延迟并发测速（`livepot/env.py` `run_bench()`）**：
+  - 一键并发探测虎牙 / B站 / 斗鱼 / 抖音直连（严格 `_NO_PROXY_OPENER`）、斗鱼弹幕 WSS 8506、本地代理 `127.0.0.1:7890` 与海外代理连通延迟（毫秒）；GUI 新增「线路测速」按钮，CLI 新增 `--bench`。
+- **自动化测试扩充**：离线单测扩充至 **40 项**。
+
 ## [1.4.0] — 2026-12-28
 
 ### 新增

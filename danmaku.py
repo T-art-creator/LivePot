@@ -12,6 +12,9 @@
     DanmakuFilter(blocked_keywords=(), dedupe_window_sec=3.0, max_same_text=2, min_len=1, enabled=True)
     start_danmaku(url, on_danmaku, on_status=None, log_fn=None)
     DanmakuOverlay(parent=None, font_size=13, opacity=0.78, width=360, height=440, x=None, y=None, on_close=None, on_state_change=None, dm_filter=None)
+    format_ass_time(seconds)
+    escape_ass_text(text)
+    DanmakuRecorder(out_path, fmt=None, duration_sec=8.0, font_size=38, tracks=10, play_res_x=1920, play_res_y=1080)
 """
 from __future__ import annotations
 
@@ -2105,23 +2108,24 @@ class DanmakuOverlay:
         if was_dragging:
             self._emit_state()
 
-    def push(self, user: str, text: str, meta=None) -> None:
-        """线程安全：过滤后追加一条弹幕并保持最多 120 行（UI 线程 after(0, ...) 立即刷新，后台线程零阻塞入队）。"""
+    def push(self, user: str, text: str, meta=None) -> bool:
+        """线程安全：过滤后追加一条弹幕并保持最多 120 行，返回是否通过过滤。"""
         del meta
         if self._closed:
-            return
+            return False
         u = re.sub(r"[\r\n]+", " ", str(user or "")).strip()
         t = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
         if not t and not u:
-            return
+            return False
         if self._filter is not None and not self._filter.allow(u, t):
-            return
+            return False
         self._ui_queue.put(("push", u, t))
         if self._is_ui_thread():
             try:
                 self.win.after(0, self._drain_ui_queue)
             except Exception:
                 pass
+        return True
 
     def set_status(self, msg: str) -> None:
         """线程安全：更新顶部状态标签。"""
@@ -2251,6 +2255,225 @@ class DanmakuOverlay:
     def mainloop(self) -> None:
         if self._owns_root and not self._closed:
             self.win.mainloop()
+
+
+# ---------------------------------------------------------------------------
+# 实时弹幕录制器（PotPlayer 原生滚动 .ass 字幕 / .txt 文本记录）
+# ---------------------------------------------------------------------------
+
+def format_ass_time(seconds: float) -> str:
+    """将非负秒数格式化为 ASS 时间戳 ``H:MM:SS.cc``（厘秒精度，负数/异常值钳位到 0）。"""
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val != val or val == float("inf") or val <= 0.0:
+        return "0:00:00.00"
+    total_cs = int(round(val * 100.0))
+    cs = total_cs % 100
+    total_s = total_cs // 100
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def escape_ass_text(text: str) -> str:
+    """清理换行并转义 ASS 特殊字符（\\、{、}），防止弹幕文本破坏 ASS 覆写标签。"""
+    if text is None:
+        return ""
+    s = str(text).replace("\x00", "")
+    s = re.sub(r"[\r\n]+", " ", s)
+    # ASS 中 { } 为覆写标签定界符，\ 可触发 \N/\n/\h 控制序列；
+    # 转为全角字符可彻底杜绝标签注入，且在 Microsoft YaHei / PotPlayer 中正常渲染。
+    s = s.replace("\\", "＼").replace("{", "｛").replace("}", "｝")
+    return s.strip()
+
+
+def _estimate_ass_width(text: str, font_size: int) -> int:
+    """估算单行弹幕在指定字号下的渲染像素宽度（区分全角/CJK 与半角字符）。"""
+    units = 0.0
+    for ch in text:
+        if ch == " ":
+            units += 0.35
+        elif ord(ch) > 0x7F:
+            units += 1.0
+        else:
+            units += 0.58
+    return max(font_size, int(round(units * font_size)) + font_size)
+
+
+class DanmakuRecorder:
+    """线程安全的实时弹幕录制器，支持 PotPlayer 原生滚动 ``.ass`` 字幕与 ``.txt`` 文本记录。
+
+    所有输出文件统一以 UTF-8 with BOM（UTF-8-SIG）编码写入，确保 PotPlayer 与 Windows 记事本
+    打开中文弹幕零乱码。
+    """
+
+    def __init__(
+        self,
+        out_path: str | os.PathLike,
+        fmt: str | None = None,
+        duration_sec: float = 8.0,
+        font_size: int = 38,
+        tracks: int = 10,
+        play_res_x: int = 1920,
+        play_res_y: int = 1080,
+    ) -> None:
+        self._path = Path(out_path)
+        if fmt is None or not str(fmt).strip():
+            detected = "txt" if self._path.suffix.lower() == ".txt" else "ass"
+        else:
+            detected = str(fmt).strip().lower().lstrip(".")
+            if detected not in ("ass", "txt"):
+                raise ValueError(
+                    f"Unsupported danmaku record format: {fmt!r} (expected 'ass' or 'txt')"
+                )
+        self._fmt = detected
+        self._duration_sec = max(0.5, float(duration_sec))
+        self._font_size = max(12, int(font_size))
+        self._tracks = max(1, int(tracks))
+        self._play_res_x = max(320, int(play_res_x))
+        self._play_res_y = max(240, int(play_res_y))
+
+        self._lock = threading.Lock()
+        self._count = 0
+        self._closed = False
+        self._started_at = time.monotonic()
+
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp = self._path.open("w", encoding="utf-8", newline="\n")
+        try:
+            # 立即写入 UTF-8 BOM（\xef\xbb\xbf），即使 0 条弹幕也可被 PotPlayer/记事本正确识别编码
+            self._fp.write("\ufeff")
+            if self._fmt == "ass":
+                self._write_ass_header()
+            self._fp.flush()
+        except Exception:
+            self.close()
+            raise
+
+    def _write_ass_header(self) -> None:
+        header = (
+            "[Script Info]\n"
+            "; Script generated by LivePot DanmakuRecorder\n"
+            "Title: LivePot Danmaku\n"
+            "ScriptType: v4.00+\n"
+            "WrapStyle: 2\n"
+            "ScaledBorderAndShadow: yes\n"
+            "YCbCr Matrix: TV.709\n"
+            f"PlayResX: {self._play_res_x}\n"
+            f"PlayResY: {self._play_res_y}\n"
+            "\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+            "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+            "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: Danmaku,Microsoft YaHei,{self._font_size},"
+            "&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+            "-1,0,0,0,100,100,0,0,1,2,1,7,0,0,0,1\n"
+            "\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        )
+        self._fp.write(header)
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def fmt(self) -> str:
+        return self._fmt
+
+    def add(self, user: str, text: str, rel_sec: float | None = None) -> int:
+        """线程安全地追加一条弹幕并立即刷新落盘，返回累计条数（空内容或已关闭返回 0）。"""
+        if self._fmt == "ass":
+            escaped_text = escape_ass_text(text)
+            if not escaped_text:
+                return 0
+            clean_user = ""
+            clean_text = ""
+        else:
+            escaped_text = ""
+            clean_user = re.sub(
+                r"[\r\n]+", " ", "" if user is None else str(user)
+            ).replace("\x00", "").strip()
+            clean_text = re.sub(
+                r"[\r\n]+", " ", "" if text is None else str(text)
+            ).replace("\x00", "").strip()
+            if not clean_text:
+                return 0
+
+        with self._lock:
+            if self._closed or self._fp is None:
+                return 0
+
+            if rel_sec is None:
+                rel = max(0.0, time.monotonic() - self._started_at)
+            else:
+                try:
+                    rel = float(rel_sec)
+                except (TypeError, ValueError):
+                    rel = 0.0
+                if rel != rel or rel == float("inf") or rel < 0.0:
+                    rel = 0.0
+
+            if self._fmt == "ass":
+                track_idx = self._count % self._tracks
+                y = 48 + track_idx * (self._font_size + 10)
+                end_sec = rel + self._duration_sec
+                est_w = _estimate_ass_width(escaped_text, self._font_size)
+                x1 = self._play_res_x
+                x2 = -est_w
+                start = format_ass_time(rel)
+                end = format_ass_time(end_sec)
+                line = (
+                    f"Dialogue: 0,{start},{end},Danmaku,,0,0,0,,"
+                    f"{{\\move({x1},{y},{x2},{y})}}{escaped_text}\n"
+                )
+            else:
+                total_tenths = int(round(rel * 10.0))
+                mm, rem_tenths = divmod(total_tenths, 600)
+                ss = rem_tenths / 10.0
+                line = f"[{mm:02d}:{ss:04.1f}] {clean_user}: {clean_text}\n"
+
+            self._fp.write(line)
+            self._fp.flush()
+            self._count += 1
+            return self._count
+
+    def close(self) -> None:
+        """幂等刷盘并关闭输出文件句柄。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            fp = self._fp
+            self._fp = None
+        if fp is not None:
+            try:
+                fp.flush()
+            except Exception:
+                pass
+            try:
+                fp.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "DanmakuRecorder":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self.close()
+        return False
 
 
 if __name__ == "__main__":

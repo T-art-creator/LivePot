@@ -376,7 +376,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "1.4.0")
+        self.assertEqual(LP.VERSION, "1.5.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -587,6 +587,45 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
             self.assertIn(k, LP.THEMES["light"])
         mode = LP.enable_high_dpi()
         self.assertIn(mode, ("per-monitor-v2", "per-monitor", "system", "none"))
+
+    def test_danmaku_recorder_ass_and_txt_export(self):
+        self.assertEqual(danmaku.format_ass_time(65.43), "0:01:05.43")
+        self.assertEqual(danmaku.format_ass_time(-5.0), "0:00:00.00")
+        esc = danmaku.escape_ass_text("{hack}\\N\nhello")
+        self.assertNotIn("{", esc)
+        self.assertNotIn("\\", esc)
+        with tempfile.TemporaryDirectory() as td:
+            ass_p = pathlib.Path(td) / "live.ass"
+            txt_p = pathlib.Path(td) / "live.txt"
+            with danmaku.DanmakuRecorder(ass_p) as r_ass:
+                r_ass.add("Alice", "666666", rel_sec=1.25)
+                r_ass.add("Bob", "{tag}test", rel_sec=3.5)
+                self.assertEqual(r_ass.count, 2)
+            raw_ass = ass_p.read_bytes()
+            self.assertTrue(raw_ass.startswith(b"\xef\xbb\xbf"))
+            txt_ass = raw_ass.decode("utf-8-sig")
+            self.assertIn("[Script Info]", txt_ass)
+            self.assertIn("[Events]", txt_ass)
+            self.assertIn(r"\move(", txt_ass)
+            with danmaku.DanmakuRecorder(txt_p) as r_txt:
+                r_txt.add("Alice", "hello", rel_sec=12.3)
+                self.assertEqual(r_txt.count, 1)
+            self.assertIn("[00:12.3] Alice: hello", txt_p.read_text(encoding="utf-8-sig"))
+
+    def test_env_run_bench_mocked_structure(self):
+        class _FakeResp:
+            status = 200
+            def read(self, n=-1): return b"ok"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        class _FakeOpener:
+            def open(self, req, timeout=4.0): return _FakeResp()
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()), \
+             mock.patch("socket.create_connection", return_value=_FakeResp()):
+            res = LP.run_bench(timeout=1.0)
+            self.assertEqual(len(res["rows"]), 7)
+            self.assertIn("全平台线路延迟测速", res["report"])
+            self.assertTrue(all(r["ok"] for r in res["rows"]))
 
 
 if __name__ == "__main__":

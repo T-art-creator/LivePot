@@ -91,6 +91,7 @@ from .env import (
     env_summary,
     measure_speed,
     probe_env,
+    run_bench,
     run_doctor,
 )
 from .gui import (
@@ -198,7 +199,7 @@ __all__ = [
     # env
     "ENV_FILE", "ENV_TTL", "_ENV_CACHE", "RES_KBPS", "HARDWARE_PS", "SPEED_URLS",
     "_ps_json", "measure_speed", "_limits_from", "probe_env", "env_summary",
-    "_mod_version", "build_diagnostic_report", "clean_cache", "run_doctor",
+    "_mod_version", "build_diagnostic_report", "clean_cache", "run_doctor", "run_bench",
     # quality
     "_pick_by_kbps", "pick_smart", "_cookie_cfg", "_ytdlp_cookie_args", "_netscape_cookies",
     "_streamlink_common", "_cookie_error_hint", "_vod_label", "_bili_cookie_header",

@@ -412,6 +412,8 @@ def run_gui(force_new=False):
     clean_cache_btn.pack(side="left", padx=(0, 4))
     doctor_btn = ttk.Button(log_bar, text="全项体检")
     doctor_btn.pack(side="left", padx=(0, 4))
+    bench_btn = ttk.Button(log_bar, text="线路测速")
+    bench_btn.pack(side="left", padx=(0, 4))
     stats_btn = ttk.Button(log_bar, text="观看统计")
     stats_btn.pack(side="left")
     _ucfg_init = config._ui_cfg()
@@ -457,6 +459,23 @@ def run_gui(force_new=False):
         st = positions.compute_watch_stats()
         config.log("观看统计：" + st["report"].replace("\n", " | "))
         messagebox.showinfo("观看与存储统计", st["report"], parent=root)
+
+    def _do_bench():
+        bench_btn.config(state="disabled")
+        status_var.set("正在并发测速各平台线路延迟…")
+
+        def worker():
+            res = env.run_bench(timeout=4.0)
+
+            def _done():
+                bench_btn.config(state="normal")
+                status_var.set(f"线路测速完成（耗时 {res['total_ms']:.0f} ms）")
+                config.log("线路测速：\n" + res["report"])
+                messagebox.showinfo("全平台线路延迟测速", res["report"], parent=root)
+
+            root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     custom_queue_state = {"urls": [], "idx": -1, "active": False}
 
@@ -504,12 +523,26 @@ def run_gui(force_new=False):
         ttk.Button(bar, text="▶ 开始顺序连播", command=_start_queue).pack(side="right")
         theme.apply_theme(root, cur_theme["name"], style=style)
 
-    danmaku_state = {"ctrl": None, "win": None}
+    danmaku_state = {"ctrl": None, "win": None, "rec": None}
     rec_state = {"rec": None, "stop": threading.Event()}
     live_monitor_state = {"mon": None}
 
+    def _close_dm_recorder():
+        drec = danmaku_state.get("rec")
+        danmaku_state["rec"] = None
+        if drec is not None:
+            try:
+                cnt = drec.count
+                p = drec.path
+                drec.close()
+                if cnt > 0:
+                    config.log(f"同名弹幕字幕已保存：{p}（共 {cnt} 条，PotPlayer 播放录像自动挂载）")
+            except Exception:
+                pass
+
     def _stop_recording(silent=False, sync=False):
         rec_state["stop"].set()
+        _close_dm_recorder()
         rec = rec_state.get("rec")
         rec_state["rec"] = None
         try:
@@ -567,6 +600,18 @@ def run_gui(force_new=False):
                     root.after(0, lambda: rec_btn.config(text="● 录制直播"))
                 else:
                     rec_state["rec"] = r
+                    # 若同时开启了弹幕浮窗，自动生成同名 PotPlayer 滚动 .ass 弹幕字幕
+                    if (
+                        danmaku_state.get("win") is not None
+                        and config.danmaku_mod is not None
+                        and hasattr(config.danmaku_mod, "DanmakuRecorder")
+                    ):
+                        try:
+                            ass_p = Path(r.out_path).with_suffix(".ass")
+                            danmaku_state["rec"] = config.danmaku_mod.DanmakuRecorder(ass_p)
+                            config.log(f"同步录制 PotPlayer 原生滚动弹幕：{ass_p}")
+                        except Exception as exc_dm:
+                            config.log(f"创建同名 .ass 弹幕文件失败（不影响录像）：{exc_dm}")
             except Exception as exc:
                 config.log(f"启动录制失败：{exc}")
                 root.after(0, lambda: (rec_btn.config(text="● 录制直播"), messagebox.showerror("录制失败", str(exc))))
@@ -719,9 +764,18 @@ def run_gui(force_new=False):
             dm_filter=dm_flt,
         )
         danmaku_state["win"] = win
+        def _on_gui_dm(user, text, _m):
+            if win.push(user, text):
+                drec = danmaku_state.get("rec")
+                if drec is not None:
+                    try:
+                        drec.add(user, text)
+                    except Exception:
+                        pass
+
         ctrl = config.danmaku_mod.start_danmaku(
             norm_u,
-            on_danmaku=lambda user, text, _m: win.push(user, text),
+            on_danmaku=_on_gui_dm,
             on_status=win.set_status,
             log_fn=config.log,
         )
@@ -1996,6 +2050,7 @@ def run_gui(force_new=False):
     open_rec_btn.config(command=_open_recordings_dir)
     clean_cache_btn.config(command=_do_clean_cache)
     doctor_btn.config(command=_do_doctor)
+    bench_btn.config(command=_do_bench)
     stats_btn.config(command=_show_watch_stats)
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
