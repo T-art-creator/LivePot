@@ -1,5 +1,5 @@
 {
-    "version": "3.4.0",
+    "version": "3.4.1",
     "description": "One-click Windows companion to send live streams (Huya/Bilibili/Douyu/Douyin/Twitch/YouTube) & any 3rd-party web video to PotPlayer or mpv, with fullscreen HUD, offline bilingual Whisper captions, 4-platform danmaku, lossless recording & Chrome/Edge extension.",
     "homepage": "https://github.com/T-art-creator/LivePot",
     "license": "MIT",
@@ -9,7 +9,7 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/T-art-creator/LivePot/releases/download/v3.4.0/LivePot-portable-win64.zip",
+            "url": "https://github.com/T-art-creator/LivePot/releases/download/v3.4.1/LivePot-portable-win64.zip",
             "hash": "REPLACE_BY_RELEASE_SHA256"
         }
     },

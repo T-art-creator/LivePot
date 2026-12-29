@@ -288,11 +288,48 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             if not head_only:
+                cl_h = resp.headers.get("Content-Length") or ""
+                expected_len = int(cl_h) if cl_h.isdigit() else 0
+                # 解析起始偏移以便上游意外提前 EOF 时自动 Range 无感续传
+                start_offset = 0
+                cr_h = resp.headers.get("Content-Range") or ""
+                m_cr = re.search(r"bytes\s+(\d+)-(\d+)/", cr_h)
+                if m_cr:
+                    start_offset = int(m_cr.group(1))
+                elif rng and rng.startswith("bytes="):
+                    s_part = rng[len("bytes="):].split("-", 1)[0].strip()
+                    if s_part.isdigit():
+                        start_offset = int(s_part)
+                sent = 0
+                cur_resp = resp
+                retries_left = 3
                 while True:
-                    chunk = resp.read(131072)
-                    if not chunk:
+                    try:
+                        chunk = cur_resp.read(131072)
+                    except Exception:
+                        chunk = b""
+                    if chunk:
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
+                        continue
+                    # 上游 EOF：若已发满预期长度或未声明总长，则正常结束；否则自动无感 Range 续传防卡死
+                    if not expected_len or sent >= expected_len or retries_left <= 0:
                         break
-                    self.wfile.write(chunk)
+                    retries_left -= 1
+                    try:
+                        cur_resp.close()
+                    except Exception:
+                        pass
+                    resume_start = start_offset + sent
+                    resume_end = start_offset + expected_len - 1
+                    r_hdrs = dict(headers)
+                    r_hdrs["Range"] = f"bytes={resume_start}-{resume_end}"
+                    try:
+                        r_req = urllib.request.Request(target, headers=r_hdrs, method="GET")
+                        cur_resp = _opener_for_proxy(proxy_url).open(r_req, timeout=20)
+                    except Exception:
+                        break
+                resp = cur_resp
         except Exception:
             pass
         finally:

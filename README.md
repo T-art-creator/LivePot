@@ -6,12 +6,12 @@
 
 *虎牙 · B站 · 斗鱼 · 抖音 · YouTube · Twitch · 万能第三方网页嗅探 · PotPlayer / mpv 双引擎 · 全屏悬浮控制条 · Chrome/Edge 扩展 2.0 · 一键装 ffmpeg & SHA-256 自更新 · 零转码无损录制 · 四平台弹幕 · 双语翻译*
 
-[![Version](https://img.shields.io/badge/version-v3.4.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.4.1-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
 [![Release](https://github.com/T-art-creator/LivePot/actions/workflows/release.yml/badge.svg)](https://github.com/T-art-creator/LivePot/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-65%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-67%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**使用手册**](使用说明.md) · [**更新日志**](CHANGELOG.md) · [**参与贡献**](CONTRIBUTING.md)
@@ -25,7 +25,7 @@
 网页看直播和视频往往伴随着**浏览器高 CPU/内存占用、广告与弹窗干扰、强制降码率、切全屏掉帧、没有硬件超分（RTX VSR / madVR）**。
 **LivePot** 把各平台的「取流、画质选择、Cookie 登录、弹幕、实时字幕翻译、无损录制、PotPlayer 硬件加速调优」融进一个纯本地 Windows 桌面工具——无云服务、无账号体系、数据与 Cookie 100% 留在你本机。
 
-| 对比维度 | 浏览器网页观看 | 纯命令行 `streamlink`/`yt-dlp` | **LivePot v3.4.0** |
+| 对比维度 | 浏览器网页观看 | 纯命令行 `streamlink`/`yt-dlp` | **LivePot v3.4.1** |
 |---|---|---|---|
 | **粘贴到出画速度** | 加载整页脚本/广告 3~8s | 每次手敲命令与参数 | **⚡ 扩展 `Alt+Shift+P` /「粘贴并秒播」**（B站 `0.2s`、抖音纯 HTTP `1.1s`、复用窗口 `1.5s` 秒切） |
 | **画质与硬件渲染** | 受限于浏览器软解/降码率 | 需自行配 PotPlayer/LAV/madVR | **一键开启 LAV D3D11 硬解 + 800ms 探流**，原生支持 4K/60帧/HDR/madVR/RTX VSR |
@@ -239,7 +239,7 @@ powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip   # 轻�
 
 ## 本地测试与隐私承诺
 
-- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（65 项零网络依赖离线单测 + GitHub Actions Windows CI & 自动 Release 打包）。
+- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（67 项零网络依赖离线单测 + GitHub Actions Windows CI & 自动 Release 打包）。
 - **隐私与安全**：`cookies.txt` / `config.json` / `favorites.json` / `history.json` / `run.log` 全部被 `.gitignore` 屏蔽，日志自动脱敏签名与 Cookie；软件无任何遥测、无云端上报。
 - **许可证**：MIT（见 [LICENSE](LICENSE)）。`huya.py` 签名算法移植自 [streamlink](https://github.com/streamlink/streamlink)（BSD-2-Clause）。ffmpeg 与 PotPlayer 不由本项目分发。
 - **免责声明**：本工具仅用于个人本地观影体验优化，不提供任何内容源，也不绕过平台付费或版权限制，请遵守各平台服务条款与当地法律法规。

@@ -1,7 +1,7 @@
 # Winget Portable Manifest v1.6 template for LivePot (ready for winget-pkgs PR)
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: T-art-creator.LivePot
-PackageVersion: 3.4.0
+PackageVersion: 3.4.1
 PackageLocale: zh-CN
 Publisher: T-art-creator
 PublisherUrl: https://github.com/T-art-creator/LivePot
@@ -30,7 +30,7 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: LivePot.exe
         PortableCommandAlias: livepot
-    InstallerUrl: https://github.com/T-art-creator/LivePot/releases/download/v3.4.0/LivePot-portable-win64.zip
+    InstallerUrl: https://github.com/T-art-creator/LivePot/releases/download/v3.4.1/LivePot-portable-win64.zip
     InstallerSha256: REPLACE_BY_RELEASE_SHA256
 ManifestType: singleton
 ManifestVersion: 1.6.0

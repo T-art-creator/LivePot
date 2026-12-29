@@ -2,6 +2,17 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.4.1] — 2026-12-29
+
+### 专项治理：根治抖音点播命中的家宽 PCDN 慢节点卡顿（实测提速 65~128 倍）+ 本地代理断流无感续传
+- **抖音避开家宽 PCDN 慢节点 + 官方高速 CDN 优选（`douyin.py`）**：
+  - 根因定位：此前纯 HTTP 极速解析默认沿用 `aweme.snssdk.com` 的 `line=0`，容易被抖音分配到高端口家宽 PCDN 限速节点（如 `n98-v-ncdncold` → `*.qtaeixd.com:18043`，实测仅 **`0.37~0.49 Mbps`** 且不到 2MB 即中途断流，远低于 1080P 3.0Mbps 码率导致严重卡顿）；
+  - 修复方案：新增 `_is_pcdn_host()` 与 `_pick_best_cdn_url()`；`_fetch_http_fast()` 优先选用 **`line=1` 官方直连 CDN** 并对前 `256 KB` 做真实测速守卫（PCDN 节点低于 `8 Mbps`、普通节点低于 `5 Mbps` 立即淘汰，全慢时自动切常驻 Edge 抓官方 Web 高速 CDN `v26-web.douyinvod.com`）；
+  - 同条 1080P 视频实测：首 4MB 速度由 `0.49 Mbps`（27.8s 断流）提升至 **`63.07 Mbps`（0.53s，提速 128 倍）**，中段拖动由 `0.41 Mbps` 提升至 **`26.53 Mbps`（提速 65 倍）**，TTFB 降至 `15ms`。
+- **本地流代理断流无感 Range 续传 + 2MB 头部预缓冲（`livepot/netproxy.py` + `livepot/players.py`）**：
+  - 上游 CDN 尚未发完 `Content-Length` 就意外 EOF/重置时，`_StreamProxyHandler` 自动带上 `Range: bytes=<offset>-` 静默重连续传（最多 3 次），杜绝播放中途闪断卡死；抖音首包内存预缓冲提升至 `2 MB`。
+- **测试补齐**：离线单测扩充至 **67 项**（含 PCDN 识别排序与上游断流无感续传测试）。
+
 ## [3.4.0] — 2026-12-29
 
 ### 零门槛与极客双引擎：自动装 ffmpeg + SHA-256 在线自更新 + PotPlayer / mpv 双后端 + 章节直跳与带字幕截屏

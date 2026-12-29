@@ -6,12 +6,12 @@
 
 *Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Generic 3rd-Party Web Sniffer · PotPlayer / mpv Dual Engine · Auto-Hide Fullscreen HUD · Chrome/Edge Extension 2.0 · 1-Click Auto-FFmpeg & SHA-256 Self-Updater · Lossless Recording · 4-Platform Danmaku · Offline/LLM Bilingual Captions*
 
-[![Version](https://img.shields.io/badge/version-v3.4.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.4.1-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
 [![Release](https://github.com/T-art-creator/LivePot/actions/workflows/release.yml/badge.svg)](https://github.com/T-art-creator/LivePot/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.en.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-65%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-67%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
@@ -26,7 +26,7 @@ Watching streams and long videos in a web browser wastes CPU/RAM on bloated web 
 
 **LivePot** combines multi-platform extraction, instant seekable streaming, PotPlayer hardware-acceleration tuning, real-time bilingual AI captions, 4-platform live danmaku overlays, and zero-transcode recording in a 100% local Windows desktop app — no cloud, no accounts, no telemetry.
 
-| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.4.0** |
+| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.4.1** |
 |---|---|---|---|
 | **Paste-to-Play Speed** | Heavy web page load & ads (3–8s) | Manual commands every time | **⚡ `Alt+Shift+P` Extension / 1-Click Paste & Play** (Bilibili `0.2s`, cookie-free Douyin `1.1s`, `1.5s` PotPlayer reuse) |
 | **Player & HW Decode** | Software decode / browser throttling | Manual PotPlayer/LAV/mpv setup | **PotPlayer / `mpv` Dual-Engine** + 1-Click LAV D3D11 HW decode, 800ms probe, 4K/HDR, madVR & RTX VSR |
@@ -172,7 +172,7 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 ## Build Portable Bundles & Run Tests
 
 ```powershell
-# Run 65 zero-network offline unit tests
+# Run 67 zero-network offline unit tests
 python -X utf8 -m unittest discover -s tests -v
 
 # Build Windows portable zip bundles

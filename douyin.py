@@ -119,16 +119,55 @@ def video_id(url: str) -> str:
     return ""
 
 
+def _is_pcdn_host(url: str) -> bool:
+    """判断直链是否落到了典型家宽/PCDN 限速节点（非 80/443 高端口或 ncdn/pcdn 特征域）。"""
+    try:
+        p = urllib.parse.urlparse(url or "")
+        host = (p.hostname or "").lower()
+        port = p.port
+        if port and port not in (80, 443):
+            return True
+        if any(tag in host for tag in ("ncdn", "pcdn", "qtaeixd", "mcdn")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _pick_best_cdn_url(urls) -> str:
+    """在抖音 url_list 多镜像中优先挑选官方高速 Web CDN（v*-web*.douyinvod.com），避开 PCDN 与中转链。"""
+    clean = [str(u).strip() for u in (urls or []) if u and str(u).strip().startswith("http")]
+    if not clean:
+        return ""
+
+    def _score(u: str) -> int:
+        low = u.lower()
+        host = (urllib.parse.urlparse(low).hostname or "")
+        s = 0
+        if "douyinvod.com" in host:
+            s += 40
+        if "-web" in host or "v26-" in host or "v11-" in host or "v3-" in host:
+            s += 25
+        if _is_pcdn_host(u):
+            s -= 60
+        if host.endswith("douyin.com") or "snssdk.com" in host:
+            s -= 10
+        return s
+
+    return max(clean, key=_score)
+
+
 def _pick_gear(detail: dict) -> list:
     """把 aweme_detail.video 里的档位整理成按清晰度去重后的 [{label,url,bitrate,w,h}]。
 
     抖音同一清晰度会返回多条（不同 CDN 域名、不同码率微调），这里按「短边像素」
-    归组，每组取码率最高的一条，标签用 1080P / 720P / 540P 这类人类看得懂的名字。
+    归组，每组取码率最高的一条，并优先挑官方高速 CDN（避开限速 PCDN 节点）。
     """
     video = (detail or {}).get("video") or {}
     groups = {}
 
-    def consider(url, bitrate, w, h):
+    def consider(urls, bitrate, w, h):
+        url = _pick_best_cdn_url(urls) if isinstance(urls, (list, tuple)) else str(urls or "")
         if not url:
             return
         w, h = int(w or 0), int(h or 0)
@@ -142,7 +181,7 @@ def _pick_gear(detail: dict) -> list:
         urls = pa.get("url_list") or []
         if not urls:
             continue
-        consider(urls[0], br.get("bit_rate"),
+        consider(urls, br.get("bit_rate"),
                  pa.get("width") or video.get("width"),
                  pa.get("height") or video.get("height"))
 
@@ -151,7 +190,7 @@ def _pick_gear(detail: dict) -> list:
         pa = video.get(key) or {}
         urls = pa.get("url_list") or []
         if urls:
-            consider(urls[0], 0,
+            consider(urls, 0,
                      pa.get("width") or video.get("width"),
                      pa.get("height") or video.get("height"))
 
@@ -452,57 +491,75 @@ def _fetch_http_fast(vid: str, timeout: float = 8.0) -> dict | None:
 
         items = []
         seen_sizes = set()
+        # 关键防卡顿策略：aweme.snssdk.com 的 line=0 极易分配到家宽 PCDN 慢节点（实测 0.37Mbps 卡死），
+        # 优先试 line=1 官方直连 CDN（实测 30+ Mbps），并实测 256KB 吞吐速度；若均低于流畅阈值则
+        # 返回 None 透明回退常驻 Edge 获取官方 Web 高速 CDN（v26-web.douyinvod.com，400+ Mbps）。
+        probe_bytes = 262144
         for ratio in ratios:
-            cand = re.sub(r"ratio=[^&]+", f"ratio={ratio}", raw_nowm) if "ratio=" in raw_nowm else f"{raw_nowm}&ratio={ratio}"
-            loc = None
-            try:
-                _NO_REDIR_OPENER.open(
-                    urllib.request.Request(cand, headers={"User-Agent": _MOBILE_UA}),
-                    timeout=min(timeout, 4.5),
-                )
-            except urllib.error.HTTPError as he:
-                if he.code in (301, 302, 303, 307, 308):
-                    loc = he.headers.get("Location")
-            except Exception:
-                continue
-            if not loc:
-                continue
-            try:
-                req_cdn = urllib.request.Request(
-                    loc,
-                    headers={"User-Agent": _MOBILE_UA, "Range": "bytes=0-1023"},
-                )
-                with _NO_PROXY_OPENER.open(req_cdn, timeout=min(timeout, 4.5)) as r_cdn:
-                    status = getattr(r_cdn, "status", 200)
-                    ct = (r_cdn.headers.get("Content-Type") or "").lower()
-                    cr = r_cdn.headers.get("Content-Range") or ""
-                    head = r_cdn.read(64)
-                if status not in (200, 206):
+            base_r = re.sub(r"ratio=[^&]+", f"ratio={ratio}", raw_nowm) if "ratio=" in raw_nowm else f"{raw_nowm}&ratio={ratio}"
+            best_cand = None
+            for line_id in ("1", "0"):
+                cand = re.sub(r"line=\d+", f"line={line_id}", base_r) if "line=" in base_r else f"{base_r}&line={line_id}"
+                try:
+                    req_cdn = urllib.request.Request(
+                        cand,
+                        headers={"User-Agent": _MOBILE_UA, "Range": f"bytes=0-{probe_bytes - 1}"},
+                    )
+                    t_open = time.monotonic()
+                    with _NO_PROXY_OPENER.open(req_cdn, timeout=min(timeout, 4.5)) as r_cdn:
+                        final_url = r_cdn.geturl() or cand
+                        status = getattr(r_cdn, "status", 200)
+                        ct = (r_cdn.headers.get("Content-Type") or "").lower()
+                        cr = r_cdn.headers.get("Content-Range") or ""
+                        t_read0 = time.monotonic()
+                        head_chunks = []
+                        got = 0
+                        while got < probe_bytes and (time.monotonic() - t_read0) < 1.5:
+                            b = r_cdn.read(min(65536, probe_bytes - got))
+                            if not b:
+                                break
+                            head_chunks.append(b)
+                            got += len(b)
+                        dt_read = max(0.001, time.monotonic() - t_read0)
+                    head = b"".join(head_chunks)
+                    if status not in (200, 206) or got < 64:
+                        continue
+                    if b"ftyp" not in head[:64] and "video" not in ct and "octet-stream" not in ct:
+                        continue
+                    mbps = (got * 8.0) / dt_read / 1_000_000.0
+                    is_pcdn = _is_pcdn_host(final_url)
+                    # PCDN 节点要求实测 >= 8 Mbps，普通 CDN 要求 >= 5 Mbps，否则视为限速慢节点直接抛弃
+                    min_ok = 8.0 if is_pcdn else 5.0
+                    if mbps < min_ok:
+                        continue
+                    total_bytes = 0
+                    m_sz = re.search(r"/(\d+)$", cr)
+                    if m_sz:
+                        total_bytes = int(m_sz.group(1))
+                    best_cand = (final_url, total_bytes, mbps)
+                    break  # 首选高速线路已达标，立刻采纳
+                except Exception:
                     continue
-                if b"ftyp" not in head and "video" not in ct and "octet-stream" not in ct:
-                    continue
-                total_bytes = 0
-                m_sz = re.search(r"/(\d+)$", cr)
-                if m_sz:
-                    total_bytes = int(m_sz.group(1))
-                if total_bytes and total_bytes in seen_sizes:
-                    continue
-                if total_bytes:
-                    seen_sizes.add(total_bytes)
-                tier_h = 1080 if ratio == "1080p" else 720
-                est_bps = int((total_bytes * 8) / max(1.0, dur_ms / 1000.0)) if (total_bytes and dur_ms > 0) else (tier_h * 2200)
-                lbl = f"{tier_h}P"
-                if est_bps and dur_ms > 0:
-                    lbl += f" · {est_bps / 1_000_000:.1f}Mbps" if est_bps >= 1_000_000 else f" · {est_bps // 1000}kbps"
-                items.append({
-                    "label": lbl,
-                    "url": loc,
-                    "bitrate": est_bps,
-                    "width": w or (1920 if tier_h == 1080 else 1280),
-                    "height": h or tier_h,
-                })
-            except Exception:
+
+            if best_cand is None:
                 continue
+            loc, total_bytes, _mbps = best_cand
+            if total_bytes and total_bytes in seen_sizes:
+                continue
+            if total_bytes:
+                seen_sizes.add(total_bytes)
+            tier_h = 1080 if ratio == "1080p" else 720
+            est_bps = int((total_bytes * 8) / max(1.0, dur_ms / 1000.0)) if (total_bytes and dur_ms > 0) else (tier_h * 2200)
+            lbl = f"{tier_h}P"
+            if est_bps and dur_ms > 0:
+                lbl += f" · {est_bps / 1_000_000:.1f}Mbps" if est_bps >= 1_000_000 else f" · {est_bps // 1000}kbps"
+            items.append({
+                "label": lbl,
+                "url": loc,
+                "bitrate": est_bps,
+                "width": w or (1920 if tier_h == 1080 else 1280),
+                "height": h or tier_h,
+            })
 
         if not items:
             return None

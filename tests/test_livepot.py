@@ -383,7 +383,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "3.4.0")
+        self.assertEqual(LP.VERSION, "3.4.1")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -637,7 +637,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "3.4.0")
+        self.assertEqual(LP.VERSION, "3.4.1")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -1560,6 +1560,62 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         wy = (ROOT / "packaging/winget/LivePot.yaml").read_text(encoding="utf-8")
         self.assertIn(f"PackageVersion: {LP.VERSION}", wy)
         self.assertIn("PortableCommandAlias: livepot", wy)
+
+    def test_v341_douyin_pcdn_detection_and_cdn_ranking(self):
+        self.assertTrue(douyin._is_pcdn_host("https://24d57791.qtaeixd.com:18043/v.mp4"))
+        self.assertTrue(douyin._is_pcdn_host("https://n98-v-ncdncold.douyinvod.com/v.mp4"))
+        self.assertTrue(douyin._is_pcdn_host("https://abc.jspcdn.cn:20443/v.mp4"))
+        self.assertFalse(douyin._is_pcdn_host("https://v26-web.douyinvod.com/v.mp4"))
+        self.assertFalse(douyin._is_pcdn_host("https://v81-cold.douyinvod.com/v.mp4"))
+
+        picked = douyin._pick_best_cdn_url([
+            "https://n98-v-ncdncold.douyinvod.com/a.mp4",
+            "https://www.douyin.com/aweme/v1/play/?video_id=1",
+            "https://v26-web.douyinvod.com/fast.mp4",
+        ])
+        self.assertEqual(picked, "https://v26-web.douyinvod.com/fast.mp4")
+
+    def test_v341_netproxy_midstream_eof_transparent_resume(self):
+        import http.server as _hs
+        import threading as _th
+        import urllib.request as _ur
+
+        full_blob = bytes(range(256)) * 200  # 51,200 字节
+        hits = {"count": 0}
+
+        class _FlakyCDN(_hs.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits["count"] += 1
+                rng = self.headers.get("Range") or ""
+                start = 0
+                if rng.startswith("bytes="):
+                    start = int(rng[6:].split("-", 1)[0])
+                rem = full_blob[start:]
+                # 首次故意只发前一半就断开，验证 netproxy 自动 Range 无感续传！
+                send_now = rem[: len(rem) // 2] if hits["count"] == 1 else rem
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(rem)))
+                if rng:
+                    self.send_header("Content-Range", f"bytes {start}-{len(full_blob)-1}/{len(full_blob)}")
+                self.end_headers()
+                self.wfile.write(send_now)
+                self.wfile.flush()
+            def log_message(self, *a): pass
+
+        srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyCDN)
+        port = srv.server_address[1]
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            upstream = f"http://127.0.0.1:{port}/video.mp4"
+            proxied = LP.netproxy._proxied(upstream, referer="https://www.douyin.com/")
+            with LP.netproxy._NO_PROXY_OPENER.open(proxied, timeout=10) as r:
+                got = r.read()
+            self.assertEqual(got, full_blob)
+            self.assertGreaterEqual(hits["count"], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

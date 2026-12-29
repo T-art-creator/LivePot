@@ -1047,7 +1047,7 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None,
 
         try:
             local = netproxy._proxied(play_url)
-            netproxy.prefetch_stream_head(play_url, referer="https://www.douyin.com/", max_bytes=1048576)
+            netproxy.prefetch_stream_head(play_url, referer="https://www.douyin.com/", max_bytes=2097152)
         except Exception as exc:
             config.log(f"本地流代理启动失败：{exc}，改为直接播放直链。")
             local = play_url
