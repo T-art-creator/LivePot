@@ -2,6 +2,22 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.4.0] — 2026-12-29
+
+### 零门槛与极客双引擎：自动装 ffmpeg + SHA-256 在线自更新 + PotPlayer / mpv 双后端 + 章节直跳与带字幕截屏
+- **一键自动安装 `ffmpeg` + SHA-256 严格校验在线自更新（`updater.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 首次启动或运行 `--install-ffmpeg` 缺 `ffmpeg` 时，支持一键从官方静态源（`gyan.dev` / `BtbN`）自动流式下载（带进度条）、防 Zip-Slip 安全提取 `ffmpeg.exe` 与 `ffprobe.exe` 至 `tools\` 并通过 `ffmpeg -version` 自检即时生效，彻底消除新手“手找 ffmpeg”的最大门槛；
+  - 点击「检查更新」发现新版本或运行 `--self-update` 时，便携版自动匹配 Full/Lite 包并拉取官方 `SHA256SUMS.txt` 做 **单字节级 SHA-256 完整性校验**，校验通过后通过延迟替换脚本原子升级并自动重启，**100% 保留** `config.json`、`cookies.txt`、`favorites.json`、`history.json`、`tools\`、`recordings\` 与 `cache\`；源码运行态提供安全 `git pull --ff-only`。
+- **原生双播放器引擎：`PotPlayer` + `mpv`（`livepot/config.py` + `livepot/players.py` + `livepot/env.py` + `livepot/gui.py`）**：
+  - 新增 `detect_mpv()`、`player_backend()` 与 `build_player_cmd()`：全面支持 `mpv` 极客开源后端（自动注入 `--hwdec=auto-safe`、`--force-window=immediate`、`--profile=low-latency`、原生 `--start=` 定位与双屏对齐），GUI 顶栏新增「引擎：PotPlayer / mpv」一键切换，CLI 新增 `--player {potplayer,mpv}`，`--doctor` 扩充至 17 项体检。
+- **视频章节（Chapters）直跳 + 带双语字幕一键截屏 + 弹幕窗右边界防裁切**：
+  - `livepot/quality.py` 新增 `extract_chapters()` 自动解析 B站/YouTube 视频章节；GUI 复用「选集/章节」下拉框选择任意章节直接跳转起播，CLI 新增 `--seek TIME` 与 `--chapter N`；
+  - `hud_bar.py` 新增 `capture_annotated_screenshot()` 与全屏悬浮条 **「📸 截图」** 按钮（主界面支持 `Ctrl+Shift+S` 与托盘菜单），保存高清 PNG 与同名双语笔记至 `recordings\screenshots\` 并自动复制位图进 Windows 剪贴板（微信/QQ 直接 `Ctrl+V` 贴图）；
+  - 根据实机反馈修复 `danmaku.py` `_dock_right_middle()` 宽标题栏自动扩展与右边界安全钳制，杜绝高 DPI 或旧配置下弹幕窗右侧按钮伸出屏幕外。
+- **Scoop & Winget 包管理器清单 + 全量测试**：
+  - 新增 `packaging/scoop/livepot.json`、`packaging/scoop/livepot-lite.json`（含 GitHub Releases + `SHA256SUMS.txt` 自动更新规则）与 `packaging/winget/LivePot.yaml`；
+  - 离线单元测试扩充至 **65 项全部通过**，同步更新双语文档、三件套便携构建并推送 GitHub & Gitee。
+
 ## [3.3.0] — 2026-12-29
 
 ### 旗舰精修：全屏自动隐藏悬浮控制条 + 浏览器扩展 2.0 + 高 DPI 排布精修 + 自动化 Release 全绿灯

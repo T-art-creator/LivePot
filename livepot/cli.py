@@ -82,6 +82,16 @@ def cli_main():
                         help="检查 GitHub / Gitee 是否有 LivePot 新版本发布")
     parser.add_argument("--sniff", metavar="URL",
                         help="对任意第三方网页执行三层视频流嗅探并输出发现的媒体直链（不拉起播放器）")
+    parser.add_argument("--player", choices=["potplayer", "mpv"],
+                        help="指定播放器后端：potplayer（默认）或 mpv（支持开源极客硬解后端）")
+    parser.add_argument("--seek", metavar="TIME",
+                        help="指定起播定位时间点（支持 HH:MM:SS / MM:SS / 秒数，如 03:25 或 205）")
+    parser.add_argument("--chapter", type=int,
+                        help="点播视频章节直跳编号（从 1 开始，自动解析 B站 / YouTube 章节时间戳）")
+    parser.add_argument("--install-ffmpeg", action="store_true",
+                        help="一键从官方源自动下载并校验安装 ffmpeg.exe 与 ffprobe.exe 到 tools\\ 目录")
+    parser.add_argument("--self-update", action="store_true",
+                        help="检查新版本并通过 SHA-256 严格校验执行自动升级（便携版原地替换 / 源码版 git pull）")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -95,6 +105,54 @@ def cli_main():
             print(f"点播模式已设为 {args.vod_mode}（写入 config.json）", flush=True)
         except OSError as exc:
             print(f"写 config.json 失败：{exc}", flush=True)
+
+    if getattr(args, "install_ffmpeg", False):
+        if config.updater is None:
+            print("未加载 updater 模块。", flush=True)
+            sys.exit(2)
+        px = config.DEFAULT_PROXY if args.proxy else None
+        try:
+            def _ff_prog(_got, _tot, msg):
+                print(f"\r{msg}    ", end="", flush=True)
+            res = config.updater.install_ffmpeg_auto(config.TOOLS_DIR, progress_cb=_ff_prog, proxy=px)
+            print("", flush=True)
+            config.refresh_paths()
+            print(f"ffmpeg 自动安装成功：{res['ffmpeg']}（{res['version']}）", flush=True)
+        except Exception as exc:
+            print(f"\n自动安装 ffmpeg 失败：{exc}", flush=True)
+            sys.exit(1)
+        if not args.url:
+            return
+
+    if getattr(args, "self_update", False):
+        if config.updater is None:
+            print("未加载 updater 模块。", flush=True)
+            sys.exit(2)
+        chk = env.check_for_updates(timeout=6.0)
+        print(chk["msg"], flush=True)
+        if not chk.get("has_update"):
+            return
+        if not getattr(sys, "frozen", False):
+            res = config.updater.git_pull_update(config.BASE)
+            print(res["msg"], flush=True)
+            sys.exit(0 if res.get("ok") else 1)
+        px = config.DEFAULT_PROXY if args.proxy else None
+        try:
+            rel = config.updater.fetch_latest_release(proxy=px)
+            is_lite = (config.asr_engine is None)
+            st = config.updater.download_and_stage_update(
+                rel,
+                config.CACHE_DIR / "_update_stage",
+                is_lite=is_lite,
+                progress_cb=lambda _g, _t, m: print(f"\r{m}    ", end="", flush=True),
+                proxy=px,
+            )
+            print(f"\nSHA-256 校验通过（{st['sha256'][:16]}…），正在启动延迟替换并重启…", flush=True)
+            config.updater.launch_staged_update(st["payload_dir"], config.BASE)
+        except Exception as exc:
+            print(f"\n自动升级失败：{exc}", flush=True)
+            sys.exit(1)
+        return
 
     if getattr(args, "check_login", False):
         r = quality.bili_login_check()
@@ -309,13 +367,29 @@ def cli_main():
             sys.exit(1)
 
     platform = router.detect_platform(args.url)
+    seek_sec = players.parse_seek_seconds(getattr(args, "seek", None))
+    if getattr(args, "chapter", None) and args.chapter >= 1 and seek_sec <= 0:
+        try:
+            _items, _cmeta = quality.list_qualities_with_timeout(args.url, proxy, timeout=30.0)
+            chs = _cmeta.get("chapters") or []
+            if 1 <= args.chapter <= len(chs):
+                chosen_ch = chs[args.chapter - 1]
+                seek_sec = float(chosen_ch["start_time"])
+                config.log(f"章节直跳：{chosen_ch['label']}（{seek_sec:.0f}s）")
+            else:
+                config.log(f"提示：视频仅检测到 {len(chs)} 个章节，忽略 --chapter {args.chapter}。")
+        except Exception as exc:
+            config.log(f"解析视频章节失败（继续正常播放）：{exc}")
+
+    chosen_backend = getattr(args, "player", None) or config.player_backend()
     config.log(f"命令行播放：平台={router.platform_name(platform)}，画质={args.quality}，"
-               f"代理={'开' if proxy else '关'}")
+               f"播放器={chosen_backend}，代理={'开' if proxy else '关'}"
+               + (f"，定位={quality.format_seek_hms(seek_sec)}" if seek_sec > 0.5 else ""))
     if router.needs_proxy(args.url) and not args.proxy:
         config.log("提示：该平台为海外平台，建议加 --proxy 走代理。")
 
     try:
-        route = players.play(args.url, args.quality, proxy)
+        route = players.play(args.url, args.quality, proxy, seek_sec=seek_sec, backend=chosen_backend)
         config.log(f"已用路线：{route}。播放结束后进程自动退出。")
     except config.huya.OfflineError as exc:
         config.log(f"未开播：{exc}")

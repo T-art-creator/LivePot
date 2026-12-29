@@ -12,11 +12,14 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 
 GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
@@ -200,6 +203,100 @@ def format_hud_status(platform="", quality="", title="", recording=False, rec_te
     return f"⚡ {label}"
 
 
+def _copy_image_to_win32_clipboard(pil_img):
+    """把 PIL Image 写入 Windows 剪贴板（CF_DIB），可在微信/QQ 直接 Ctrl+V 粘贴发图。"""
+    if os.name != "nt":
+        return False
+    try:
+        buf = io.BytesIO()
+        pil_img.convert("RGB").save(buf, "BMP")
+        dib = buf.getvalue()[14:]  # 去掉 14 字节 BMP 文件头即标准 CF_DIB
+        CF_DIB = 8
+        GMEM_MOVEABLE = 0x0002
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+
+        if not user32.OpenClipboard(None):
+            return False
+        try:
+            user32.EmptyClipboard()
+            h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+            if not h_mem:
+                return False
+            ptr = kernel32.GlobalLock(h_mem)
+            if not ptr:
+                return False
+            try:
+                ctypes.memmove(ptr, dib, len(dib))
+            finally:
+                kernel32.GlobalUnlock(h_mem)
+            user32.SetClipboardData(CF_DIB, h_mem)
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def capture_annotated_screenshot(out_dir, caption_en="", caption_zh="", title="", copy_clipboard=True, img_override=None):
+    """一键抓屏（含置顶双语字幕/弹幕）保存无损 PNG，并在有译文时同步写同名双语笔记且复制位图到剪贴板。"""
+    from PIL import ImageDraw, ImageFont, ImageGrab
+
+    save_dir = Path(out_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    img = img_override.copy() if img_override is not None else ImageGrab.grab()
+    en_s = (caption_en or "").strip()
+    zh_s = (caption_zh or "").strip()
+
+    # 若外部传入了独立字幕文本且图像由测试/离线提供，叠加半透明底部双语字幕条（实屏抓图若已显示字幕窗仍保留原样）
+    if (en_s or zh_s) and img_override is not None:
+        w, h = img.size
+        overlay = img.convert("RGBA")
+        band_h = 92 if (en_s and zh_s) else 56
+        draw = ImageDraw.Draw(overlay)
+        draw.rectangle([0, h - band_h, w, h], fill=(12, 16, 24, 210))
+        try:
+            font_zh = ImageFont.truetype(r"C:\Windows\Fonts\msyhbd.ttc", 22)
+            font_en = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 15)
+        except Exception:
+            font_zh = ImageFont.load_default()
+            font_en = font_zh
+        y_cur = h - band_h + 10
+        if en_s:
+            draw.text((20, y_cur), en_s[:110], fill=(186, 198, 214, 255), font=font_en)
+            y_cur += 28
+        if zh_s:
+            draw.text((20, y_cur), zh_s[:90], fill=(255, 255, 255, 255), font=font_zh)
+        img = overlay.convert("RGB")
+
+    safe_t = re.sub(r'[\\/:*?"<>|\s]+', "_", (title or "").strip())[:24].strip("_")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    fname = f"LivePot_{stamp}_{safe_t}.png" if safe_t else f"LivePot_{stamp}.png"
+    out_path = save_dir / fname
+    img.save(out_path, "PNG", optimize=True)
+
+    txt_path = ""
+    if en_s or zh_s:
+        tp = out_path.with_suffix(".txt")
+        lines = []
+        if zh_s:
+            lines.append(zh_s)
+        if en_s:
+            lines.append(en_s)
+        tp.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        txt_path = str(tp)
+
+    copied = _copy_image_to_win32_clipboard(img) if copy_clipboard else False
+    return {"ok": True, "path": str(out_path), "txt_path": txt_path, "copied": copied, "size": img.size}
+
+
 # ---------------------------------------------------------------------------
 # 全屏智能悬浮控制条窗口
 # ---------------------------------------------------------------------------
@@ -213,6 +310,7 @@ class FullscreenHudBar:
         on_toggle_translate=None,
         on_toggle_danmaku=None,
         on_toggle_record=None,
+        on_screenshot=None,
         on_switch_channel=None,
         get_channels=None,
         on_show_main=None,
@@ -223,6 +321,7 @@ class FullscreenHudBar:
         self._on_toggle_translate = on_toggle_translate
         self._on_toggle_danmaku = on_toggle_danmaku
         self._on_toggle_record = on_toggle_record
+        self._on_screenshot = on_screenshot
         self._on_switch_channel = on_switch_channel
         self._get_channels = get_channels
         self._on_show_main = on_show_main
@@ -318,6 +417,7 @@ class FullscreenHudBar:
         self._btn_trans = _mk_btn("🌐 翻译", self._handle_toggle_translate)
         self._btn_dm = _mk_btn("💬 弹幕", self._handle_toggle_danmaku)
         self._btn_rec = _mk_btn("● 录制", self._handle_toggle_record)
+        self._btn_shot = _mk_btn("📸 截图", self._handle_screenshot)
         self._btn_chan = _mk_btn("📺 换台 ▾", self._toggle_channel_menu)
 
         sep = tk.Frame(self._bar_inner, bg="#334155", width=1, height=18)
@@ -352,6 +452,10 @@ class FullscreenHudBar:
 
     def _handle_toggle_record(self):
         self._safe_call(self._on_toggle_record)
+
+    def _handle_screenshot(self):
+        self._close_channel_menu()
+        self._safe_call(self._on_screenshot)
 
     def _handle_show_main(self):
         self._close_channel_menu()

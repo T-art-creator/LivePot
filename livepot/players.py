@@ -71,8 +71,81 @@ def _pid_is_alive(pid):
         return False
 
 
-def _launch_and_wait_potplayer(play_target, allow_reuse=True):
-    """拉起 PotPlayer 并等待播放结束；已有 PotPlayer 运行且非管道时复用窗口秒切（~1.6s vs 冷启 ~3.6s）。
+def active_player_backend(backend=None):
+    """解析当前播放器后端：'potplayer' 或 'mpv'。"""
+    b = str(backend or "").strip().lower()
+    if b in ("potplayer", "mpv"):
+        return b
+    return config.player_backend()
+
+
+def active_player_exe(backend=None):
+    """返回当前生效播放器的可执行文件路径。"""
+    b = active_player_backend(backend)
+    if b == "mpv":
+        return config.MPV
+    return config.POTPLAYER
+
+
+def parse_seek_seconds(val):
+    """解析秒数或 HH:MM:SS / MM:SS 时间戳为浮点秒数。"""
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)):
+        return max(0.0, float(val))
+    s = str(val).strip()
+    if not s:
+        return 0.0
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            nums = [float(x) for x in parts]
+            if len(nums) == 3:
+                return max(0.0, nums[0] * 3600 + nums[1] * 60 + nums[2])
+            if len(nums) == 2:
+                return max(0.0, nums[0] * 60 + nums[1])
+        except ValueError:
+            return 0.0
+    try:
+        return max(0.0, float(s))
+    except ValueError:
+        return 0.0
+
+
+def build_player_cmd(play_target, is_pipe=False, allow_reuse=True, seek_sec=0.0,
+                     low_latency=True, title=None, backend=None, geometry=None):
+    """构造 PotPlayer 或 mpv 播放命令行（严守不变量：PotPlayer 管道强制 /new，mpv 原生硬解与定位）。"""
+    b = active_player_backend(backend)
+    exe = active_player_exe(b)
+    if not exe:
+        label = "mpv" if b == "mpv" else "PotPlayer"
+        raise RuntimeError(f"未找到 {label}，请确认安装路径或写入 config.json。")
+    sk = parse_seek_seconds(seek_sec)
+    if b == "mpv":
+        cmd = [exe, "--hwdec=auto-safe", "--force-window=immediate"]
+        if low_latency and is_pipe:
+            cmd += ["--profile=low-latency", "--cache=yes"]
+        if sk > 0.5:
+            cmd.append(f"--start={sk:.2f}")
+        if title:
+            cmd.append(f"--force-media-title={str(title)[:80]}")
+        if geometry:
+            cmd.append(f"--geometry={geometry}")
+        cmd.append("-" if is_pipe else play_target)
+        return cmd
+
+    # PotPlayer 路线
+    cmd = [exe]
+    if is_pipe or not allow_reuse:
+        cmd.append("/new")
+    if sk > 0.5:
+        cmd.append(f"/seek={quality.format_seek_hms(sk)}")
+    cmd.append("-" if is_pipe else play_target)
+    return cmd
+
+
+def _launch_and_wait_potplayer(play_target, allow_reuse=True, seek_sec=0.0, backend=None, title=None):
+    """拉起当前选定播放器（PotPlayer / mpv）并等待播放结束；PotPlayer 已有窗口时复用秒切（~1.6s）。
 
     返回 superseded(bool)：若等待期间用户切播了新视频，返回 True 以免旧线程误触发 on_done。
     """
@@ -81,10 +154,21 @@ def _launch_and_wait_potplayer(play_target, allow_reuse=True):
         _POT_PLAY_GEN += 1
         my_gen = _POT_PLAY_GEN
 
-    cwd = str(Path(config.POTPLAYER).parent)
+    b = active_player_backend(backend)
+    exe = active_player_exe(b)
+    if not exe:
+        raise RuntimeError(f"未找到 {'mpv' if b == 'mpv' else 'PotPlayer'}。")
+    cwd = str(Path(exe).parent)
+
+    if b == "mpv":
+        cmd = build_player_cmd(play_target, is_pipe=False, allow_reuse=False, seek_sec=seek_sec, title=title, backend="mpv")
+        proc = subprocess.Popen(cmd, cwd=cwd, creationflags=config.NO_WINDOW)
+        proc.wait()
+        return _POT_PLAY_GEN != my_gen
+
     existing_pid = _find_running_potplayer_pid() if allow_reuse else 0
     if existing_pid:
-        cmd = [config.POTPLAYER, play_target]
+        cmd = build_player_cmd(play_target, is_pipe=False, allow_reuse=True, seek_sec=seek_sec, backend="potplayer")
         t0 = time.monotonic()
         proc = subprocess.Popen(cmd, cwd=cwd, creationflags=config.NO_WINDOW)
         proc.wait()
@@ -97,8 +181,8 @@ def _launch_and_wait_potplayer(play_target, allow_reuse=True):
             return _POT_PLAY_GEN != my_gen
         return _POT_PLAY_GEN != my_gen
 
-    proc = subprocess.Popen([config.POTPLAYER, "/new", play_target], cwd=cwd,
-                            creationflags=config.NO_WINDOW)
+    cmd = build_player_cmd(play_target, is_pipe=False, allow_reuse=False, seek_sec=seek_sec, backend="potplayer")
+    proc = subprocess.Popen(cmd, cwd=cwd, creationflags=config.NO_WINDOW)
     proc.wait()
     return _POT_PLAY_GEN != my_gen
 
@@ -157,8 +241,8 @@ def _ytdlp_format(height):
             f"b[vcodec!^=av01]{hv}")
 
 
-def _play_huya(url, quality_name, proxy, on_done=None):
-    """旧方案验证过的调用方式：签名取流 + ffmpeg 换封装喂 PotPlayer stdin。"""
+def _play_huya(url, quality_name, proxy, on_done=None, backend=None):
+    """旧方案验证过的调用方式：签名取流 + ffmpeg 换封装喂播放器 stdin（支持 PotPlayer / mpv）。"""
     if proxy:
         config.log("提示：虎牙为国内平台，已忽略代理，走直连。")
     try:
@@ -221,11 +305,13 @@ def _play_huya(url, quality_name, proxy, on_done=None):
         transport = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL,
                                      creationflags=config.NO_WINDOW)
-        player = subprocess.Popen([config.POTPLAYER, "/new", "-"], stdin=transport.stdout,
-                                  cwd=str(Path(config.POTPLAYER).parent),
+        p_cmd = build_player_cmd("-", is_pipe=True, low_latency=low_lat, backend=backend, title=info.get("nick") or "虎牙直播")
+        player = subprocess.Popen(p_cmd, stdin=transport.stdout,
+                                  cwd=str(Path(p_cmd[0]).parent),
                                   creationflags=config.NO_WINDOW)
         transport.stdout.close()
-        config.log(f"已拉起 PotPlayer（pid={player.pid}），经标准输入播放（只换封装不转码）。")
+        p_name = "mpv" if active_player_backend(backend) == "mpv" else "PotPlayer"
+        config.log(f"已拉起 {p_name}（pid={player.pid}），经标准输入播放（只换封装不转码）。")
         player.wait()
         if transport.poll() is None:
             transport.terminate()
@@ -242,13 +328,18 @@ def _play_huya(url, quality_name, proxy, on_done=None):
     return "huya-ffmpeg-pipe"
 
 
-def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None):
-    # 传入 --player-args "/new {playerinput}"：防止 PotPlayer 单实例模式(AllowMultiple=0)
-    # 把标准输入占位符 "-" 转发给已有实例导致弹窗「无法找到该文件 [-]」
+def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None, backend=None):
+    # PotPlayer 传 "/new {playerinput}" 防单实例 [-] 报错；mpv 传硬件解码与低延迟参数
     low_lat = bool(config._ui_cfg().get("live_low_latency", True))
+    b = active_player_backend(backend)
+    p_exe = active_player_exe(b)
+    p_args = (
+        "--hwdec=auto-safe --force-window=immediate --profile=low-latency {playerinput}"
+        if b == "mpv" else "/new {playerinput}"
+    )
     cmd = [sys.executable, "-m", "streamlink", url, quality_name,
-           "--player", config.POTPLAYER,
-           "--player-args", "/new {playerinput}",
+           "--player", p_exe,
+           "--player-args", p_args,
            "--stream-segment-threads", "4", "--ringbuffer-size", "32M",
            "--retry-open", "3", "--retry-streams", "2"]
     if low_lat:
@@ -616,7 +707,7 @@ def compute_split_rects(work_area):
 
 
 def _list_potplayer_hwnds():
-    """枚举当前所有可见 PotPlayer 顶层窗口句柄集合。"""
+    """枚举当前所有可见 PotPlayer / mpv 顶层窗口句柄集合（供双屏贴边对齐）。"""
     if os.name != "nt":
         return []
     out = []
@@ -628,7 +719,7 @@ def _list_potplayer_hwnds():
             if user32.IsWindowVisible(hwnd):
                 cls = ctypes.create_unicode_buffer(64)
                 user32.GetClassNameW(hwnd, cls, 64)
-                if "PotPlayer" in cls.value:
+                if "PotPlayer" in cls.value or cls.value.lower() == "mpv":
                     out.append(int(hwnd))
             return True
 
@@ -650,13 +741,15 @@ def _snap_window_rect(hwnd, x, y, w, h):
         return False
 
 
-def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
+def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None,
+                     allow_reuse=True, seek_sec=0.0, backend=None):
     """点播极速秒开模式：已缓存优先零等待本地续播，未缓存走本地 MPEG-DASH .mpd / HTTP Range 代理（~2~3s 秒开且可拖动）。"""
     dest = positions._cache_file(url, quality_name or "best")
     has_part = any(dest.parent.glob(f"{dest.stem}*.part")) if dest.parent.exists() else False
     if dest.exists() and dest.stat().st_size >= 1024 and not has_part:
-        config.log(f"命中本地完整缓存：{dest.name}，秒开本地文件并启用 PotPlayer 续播。")
-        return _play_vod_cache(url, quality_name, proxy, on_done, force=True, on_error=on_error, allow_reuse=allow_reuse)
+        config.log(f"命中本地完整缓存：{dest.name}，秒开本地文件并启用续播。")
+        return _play_vod_cache(url, quality_name, proxy, on_done, force=True, on_error=on_error,
+                               allow_reuse=allow_reuse, seek_sec=seek_sec, backend=backend)
 
     def _run():
         try:
@@ -697,6 +790,7 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None,
                 config._play_done.set()
             return
 
+        sk = parse_seek_seconds(seek_sec)
         _set_last_media(
             stream_url=audio_url,
             proxy=None,
@@ -706,11 +800,13 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None,
             is_vod_flag=True,
             source_url=url,
             headers={},
-            start_sec=0.0,
+            start_sec=sk,
         )
         v_desc = f"{v_fmt.get('height') or '?'}P {v_fmt.get('vcodec') or ''}".strip()
-        config.log(f"极速秒开就绪（{time.monotonic() - t0:.2f}s，{v_desc}），交给 PotPlayer 播放（进度条可拖动）")
-        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse)
+        p_name = "mpv" if active_player_backend(backend) == "mpv" else "PotPlayer"
+        seek_tip = f"，跳至 {quality.format_seek_hms(sk)}" if sk > 0.5 else ""
+        config.log(f"极速秒开就绪（{time.monotonic() - t0:.2f}s，{v_desc}{seek_tip}），交给 {p_name} 播放（进度条可拖动）")
+        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse, seek_sec=sk, backend=backend, title=info.get("title") or "")
         if not superseded:
             config.log("播放结束。")
             if on_done:
@@ -721,8 +817,9 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None,
     return "vod-dash-stream"
 
 
-def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None, allow_reuse=True):
-    """点播缓存模式：先落盘，再用 PotPlayer 打开文件（可拖可续播）。"""
+def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None,
+                    allow_reuse=True, seek_sec=0.0, backend=None):
+    """点播缓存模式：先落盘，再用播放器打开文件（可拖可续播）。"""
 
     def _run():
         try:
@@ -771,6 +868,8 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
                     config.log(f"复用已有同名双语字幕：{srt_target.name}")
         except Exception as exc:
             config.log(f"自动导出双语字幕失败（不影响播放）：{exc}")
+        sk = parse_seek_seconds(seek_sec)
+        start_s = sk if sk > 0.5 else ((saved / 1000.0) if saved > 5000 else 0.0)
         _set_last_media(
             stream_url=str(dest),
             proxy=None,
@@ -779,10 +878,10 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
             route="vod-cache-file",
             is_vod_flag=True,
             source_url=url,
-            start_sec=(saved / 1000.0) if saved > 5000 else 0.0,
+            start_sec=start_s,
         )
         config.log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
-        superseded = _launch_and_wait_potplayer(str(dest), allow_reuse=allow_reuse)
+        superseded = _launch_and_wait_potplayer(str(dest), allow_reuse=allow_reuse, seek_sec=sk, backend=backend)
         pos = positions._pot_saved_ms(dest)
         if pos > 5000:
             config.log(f"看到 {positions._fmt_ms(pos)}，已记录，下次同档重播会继续。")
@@ -860,8 +959,9 @@ def _download_douyin(play_url, dest, duration_ms=0):
     return dest
 
 
-def _play_web_sniff(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
-    """万能第三方网页视频 / 直链流播放：三层嗅探 → 本地防盗链代理（/hls 或 /p+首包预缓冲）→ PotPlayer。"""
+def _play_web_sniff(url, quality_name, proxy=None, on_done=None, on_error=None,
+                    allow_reuse=True, seek_sec=0.0, backend=None):
+    """万能第三方网页视频 / 直链流播放：三层嗅探 → 本地防盗链代理（/hls 或 /p+首包预缓冲）→ PotPlayer / mpv。"""
     if config.web_sniffer is None:
         raise RuntimeError("未加载 web_sniffer 模块，无法嗅探第三方网页视频。")
 
@@ -912,7 +1012,7 @@ def _play_web_sniff(url, quality_name, proxy=None, on_done=None, on_error=None, 
             source_url=url,
             headers=chosen.get("headers") or {},
         )
-        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse)
+        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse, seek_sec=seek_sec, backend=backend)
         if not superseded:
             config.log("播放结束。")
             if on_done:
@@ -923,8 +1023,9 @@ def _play_web_sniff(url, quality_name, proxy=None, on_done=None, on_error=None, 
     return "web-sniff-proxy"
 
 
-def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
-    """抖音视频：浏览器抓直链 → 本地流代理 → PotPlayer（可拖进度条、不用等下载）。"""
+def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None,
+                 allow_reuse=True, seek_sec=0.0, backend=None):
+    """抖音视频：纯 HTTP / 浏览器抓直链 → 本地流代理 → PotPlayer / mpv（可拖进度条、不用等下载）。"""
 
     def _run():
         try:
@@ -961,7 +1062,7 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None, all
         )
         config.log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
         started = time.time()
-        superseded = _launch_and_wait_potplayer(local, allow_reuse=allow_reuse)
+        superseded = _launch_and_wait_potplayer(local, allow_reuse=allow_reuse, seek_sec=seek_sec, backend=backend, title=meta.get("title") or "")
         if not superseded:
             if time.time() - started < 5:
                 config.log("PotPlayer 很快就退出了：直链可能已过期，重新点一次播放即可（每次都会重新取链）。")
@@ -974,8 +1075,8 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None, all
     return "douyin-proxy"
 
 
-def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
-    """yt-dlp 取直链。DASH（音视频分离）时用 ffmpeg 合成 mpegts 管道喂 PotPlayer。"""
+def _play_ytdlp(url, proxy, on_done=None, quality_name=None, backend=None):
+    """yt-dlp 取直链。DASH（音视频分离）时用 ffmpeg 合成 mpegts 管道喂播放器。"""
     height = None
     m = re.match(r"(\d+)[pP]", quality_name or "")
     if m:
@@ -1031,11 +1132,13 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
                                          stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL,
                                          creationflags=config.NO_WINDOW)
-            player = subprocess.Popen([config.POTPLAYER, "/new", "-"], stdin=transport.stdout,
-                                      cwd=str(Path(config.POTPLAYER).parent),
+            p_cmd = build_player_cmd("-", is_pipe=True, low_latency=False, backend=backend)
+            player = subprocess.Popen(p_cmd, stdin=transport.stdout,
+                                      cwd=str(Path(p_cmd[0]).parent),
                                       creationflags=config.NO_WINDOW)
             transport.stdout.close()
-            config.log(f"已拉起 PotPlayer（pid={player.pid}），经标准输入播放。")
+            p_name = "mpv" if active_player_backend(backend) == "mpv" else "PotPlayer"
+            config.log(f"已拉起 {p_name}（pid={player.pid}），经标准输入播放。")
             player.wait()
             if transport.poll() is None:
                 transport.terminate()
@@ -1062,7 +1165,8 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
         source_url=url,
     )
     config.log("取到直链，交给 PotPlayer 播放。")
-    player = subprocess.Popen([config.POTPLAYER, "/new", direct], cwd=str(Path(config.POTPLAYER).parent),
+    p_cmd = build_player_cmd(direct, is_pipe=False, allow_reuse=False, backend=backend)
+    player = subprocess.Popen(p_cmd, cwd=str(Path(p_cmd[0]).parent),
                               creationflags=config.NO_WINDOW)
 
     def _watch():
@@ -1073,10 +1177,14 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     return "ytdlp-direct"
 
 
-def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
-    """按优先级尝试播放，返回最终使用的路线字符串。失败抛异常。"""
-    if not config.POTPLAYER:
-        raise RuntimeError("未找到 PotPlayer，请确认安装路径或写入 config.json。")
+def play(url, quality_name, proxy=None, on_done=None, on_error=None,
+         allow_reuse=True, seek_sec=0.0, backend=None):
+    """按优先级尝试播放（支持 PotPlayer / mpv 双引擎与章节起播定位），返回最终路线字符串。"""
+    b = active_player_backend(backend)
+    if not active_player_exe(b):
+        raise RuntimeError(
+            "未找到可用的播放器（PotPlayer / mpv），请确认安装路径或写入 config.json。"
+        )
     url = router.normalize_url(url)
     if router.is_douyin_non_playable_page(url):
         raise RuntimeError(
@@ -1109,37 +1217,41 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse
         return route
 
     if router.is_direct_media(url) or str(quality_name or "").startswith("sniff:"):
-        return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+        return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error,
+                                            allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
 
     if router.is_vod(url):
         if platform == "douyin" and config.douyin_mod is not None:
             try:
-                return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+                return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error,
+                                                 allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
             except Exception as exc:
                 config.log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         mode = str(config._load_config().get("vod_mode") or "stream").lower()
         if mode == "stream":
-            return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+            return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error,
+                                                 allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
         if mode == "cache":
-            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error,
+                                                allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
         try:
-            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name, backend=b))
         except Exception as exc:
             config.log(f"yt-dlp 直链失败：{exc}，改用 streamlink 重试。")
-            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
+            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error, backend=b))
 
     if platform == "huya":
         try:
-            return _finish_play(_play_huya(url, quality_name, proxy, on_done))
+            return _finish_play(_play_huya(url, quality_name, proxy, on_done, backend=b))
         except config.huya.OfflineError:
             raise
         except Exception as exc:
             config.log(f"虎牙旧方案失败：{exc}，改用 streamlink 重试。")
             try:
-                return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
+                return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error, backend=b))
             except Exception as exc2:
                 config.log(f"streamlink 失败：{exc2}，改用 yt-dlp 兜底。")
-                return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+                return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name, backend=b))
     elif platform == "other":
         # 不知名第三方网页：先尝试 yt-dlp（支持上千知名网站），不支持时自动接力万能网页视频嗅探！
         try:
@@ -1147,19 +1259,22 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse
             info = quality._ytdlp_info(url, proxy)
             if info and (info.get("formats") or info.get("url")):
                 if mode == "cache":
-                    return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
-                return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+                    return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error,
+                                                        allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
+                return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error,
+                                                     allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
         except Exception as exc_y:
             config.log(f"第三方网页 yt-dlp 未命中（{str(exc_y)[:80]}），切换万能网页视频嗅探…")
         if config.web_sniffer is not None:
-            return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
-        return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+            return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error,
+                                                allow_reuse=allow_reuse, seek_sec=seek_sec, backend=b))
+        return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name, backend=b))
     else:
         try:
-            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))
+            return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error, backend=b))
         except Exception as exc:
             config.log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
-            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+            return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name, backend=b))
 
 
 def play_split_screen(url_left, url_right, quality_name="smart",

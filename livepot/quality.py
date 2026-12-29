@@ -584,6 +584,48 @@ def _streamlink_fetch_inprocess(url, proxy=None):
         return None
 
 
+def format_seek_hms(seconds):
+    """将秒数格式化为 PotPlayer / 章节标准 HH:MM:SS 字符串。"""
+    try:
+        sec = max(0, int(round(float(seconds or 0.0))))
+    except (TypeError, ValueError):
+        sec = 0
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def extract_chapters(info):
+    """从 yt-dlp / 视频元数据提取标准章节列表 [{"index","title","start_time","end_time","label"}]。"""
+    raw = (info or {}).get("chapters")
+    if not isinstance(raw, list) or not raw:
+        return []
+    out = []
+    for idx, ch in enumerate(raw, 1):
+        if not isinstance(ch, dict):
+            continue
+        try:
+            st = max(0.0, float(ch.get("start_time") or 0.0))
+        except (TypeError, ValueError):
+            st = 0.0
+        try:
+            et = max(st, float(ch.get("end_time") or st))
+        except (TypeError, ValueError):
+            et = st
+        title = str(ch.get("title") or f"章节 {idx}").strip() or f"章节 {idx}"
+        hms = format_seek_hms(st)
+        out.append({
+            "index": idx,
+            "title": title,
+            "start_time": st,
+            "end_time": et,
+            "hms": hms,
+            "label": f"{idx:02d} · {hms}  {title}",
+        })
+    return out
+
+
 def list_qualities(url, proxy=None):
     """返回 (qualities, meta)。
 
@@ -640,6 +682,9 @@ def list_qualities(url, proxy=None):
                 "title": info.get("title") or ""}
         if info.get("_bili_parts"):
             meta["parts"] = info["_bili_parts"]
+        chapters = extract_chapters(info)
+        if chapters:
+            meta["chapters"] = chapters
         return items, meta
 
     if platform == "huya":
@@ -674,6 +719,9 @@ def list_qualities(url, proxy=None):
                 meta = {"platform": "other", "plugin": "yt-dlp",
                         "author": info.get("uploader") or urllib.parse.urlparse(url).netloc,
                         "title": info.get("title") or ""}
+                chapters = extract_chapters(info)
+                if chapters:
+                    meta["chapters"] = chapters
                 return items, meta
         except Exception:
             pass

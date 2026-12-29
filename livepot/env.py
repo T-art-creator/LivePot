@@ -272,8 +272,9 @@ def run_doctor():
         mark = "✅" if ok is True else ("⚠️" if ok is None else "❌")
         rows.append({"name": name, "ok": ok, "mark": mark, "detail": detail})
 
-    _add("PotPlayer", bool(config.POTPLAYER), config.POTPLAYER or "未找到（请在 config.json 指定）")
-    _add("ffmpeg", bool(config.FFMPEG), config.FFMPEG or "未找到")
+    _add("PotPlayer", bool(config.POTPLAYER), config.POTPLAYER or "未找到（请在 config.json 指定或切换 mpv）")
+    _add("mpv（可选播放器）", True if config.MPV else None, config.MPV or "未安装（可选极客后端：scoop install mpv）")
+    _add("ffmpeg", bool(config.FFMPEG), config.FFMPEG or "未找到（可在界面一键自动安装或运行 --install-ffmpeg）")
     _add("ffprobe", bool(config.FFPROBE), config.FFPROBE or "未找到")
 
     for dist, mod, label, required in (

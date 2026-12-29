@@ -13,36 +13,124 @@ from pathlib import Path
 from . import asr, bridge, config, env, players, positions, quality, router, theme
 
 
+def _run_ffmpeg_auto_install_dialog(parent=None):
+    """弹窗带进度条一键下载官方 ffmpeg + ffprobe 到 tools\\ 并自检生效。"""
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    if config.updater is None:
+        messagebox.showwarning("无法自动安装", "未加载 updater 模块，请手动下载 ffmpeg.exe 放进 tools\\ 目录。", parent=parent)
+        return False
+
+    cancel_ev = threading.Event()
+    result = {"ok": False}
+
+    dlg = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    dlg.title("自动安装 ffmpeg 到 tools\\")
+    dlg.geometry("460x165")
+    dlg.resizable(False, False)
+    if parent is not None:
+        dlg.transient(parent)
+        dlg.grab_set()
+
+    frm = ttk.Frame(dlg, padding=14)
+    frm.pack(fill="both", expand=True)
+    msg_var = tk.StringVar(value="正在准备从官方源下载 ffmpeg essentials（约 80 MB）…")
+    ttk.Label(frm, textvariable=msg_var, wraplength=420).pack(anchor="w", pady=(0, 10))
+    pb = ttk.Progressbar(frm, mode="indeterminate", length=420)
+    pb.pack(fill="x", pady=(0, 12))
+    pb.start(12)
+
+    def _cancel():
+        cancel_ev.set()
+        msg_var.set("正在取消下载…")
+
+    cancel_btn = ttk.Button(frm, text="取消", command=_cancel)
+    cancel_btn.pack(side="right")
+
+    def _worker():
+        try:
+            def _cb(got, total, stage):
+                def _ui(g=got, t=total, s=stage):
+                    msg_var.set(s)
+                    if t > 0 and g <= t:
+                        pb.stop()
+                        pb.config(mode="determinate", maximum=t, value=g)
+                dlg.after(0, _ui)
+
+            res = config.updater.install_ffmpeg_auto(
+                config.TOOLS_DIR,
+                progress_cb=_cb,
+                proxy=config.DEFAULT_PROXY,
+                cancel_ev=cancel_ev,
+            )
+            config.refresh_paths()
+            result["ok"] = True
+            ver = res.get("version", "ffmpeg ok")
+
+            def _ok(v=ver):
+                pb.stop()
+                dlg.destroy()
+                messagebox.showinfo("ffmpeg 安装完成", f"已自动安装到 tools\\ 并自检通过：\n{v}", parent=parent)
+
+            dlg.after(0, _ok)
+        except Exception as exc:
+            err_msg = str(exc)
+
+            def _fail(m=err_msg):
+                pb.stop()
+                dlg.destroy()
+                if "取消" not in m:
+                    messagebox.showerror("自动安装失败", f"{m}\n\n也可手动把 ffmpeg.exe 放到 tools\\ 目录。", parent=parent)
+
+            dlg.after(0, _fail)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    if parent is not None:
+        parent.wait_window(dlg)
+    else:
+        dlg.mainloop()
+    return result["ok"]
+
+
 def first_run_setup():
-    """首次运行：缺 PotPlayer / ffmpeg 时引导用户选路径，写进 config.json。"""
+    """首次运行：缺播放器或 ffmpeg 时引导配置（ffmpeg 支持一键自动下载到 tools\\）。"""
     from tkinter import filedialog, messagebox
 
     cfg = config._load_config()
     changed = False
-    if not config.POTPLAYER:
+    if not config.POTPLAYER and not config.MPV:
         messagebox.showinfo(
             "首次运行 · 1/2",
-            "没有找到 PotPlayer。\n\n点确定后选择 PotPlayerMini64.exe\n"
+            "没有找到 PotPlayer（也未检测到 mpv）。\n\n点确定后选择 PotPlayerMini64.exe\n"
             "（一般在 C:\\Program Files\\DAUM\\PotPlayer\\ 下）。\n"
-            "不确定就先跳过，装好后再点「检测本机配置」。")
+            "不确定就先跳过，装好后再点「检测配置」或切换 mpv。")
         p = filedialog.askopenfilename(
-            title="选择 PotPlayerMini64.exe",
-            filetypes=[("PotPlayer", "PotPlayer*.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+            title="选择 PotPlayerMini64.exe 或 mpv.exe",
+            filetypes=[("播放器", "PotPlayer*.exe;mpv.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
         if p:
-            cfg["potplayer"] = p
+            if Path(p).name.lower().startswith("mpv"):
+                cfg["mpv"] = p
+                cfg["player"] = "mpv"
+            else:
+                cfg["potplayer"] = p
             changed = True
     if not config.FFMPEG:
-        messagebox.showinfo(
-            "首次运行 · 2/2",
-            "没有找到 ffmpeg。\n\n点确定后选择 ffmpeg.exe；\n"
-            "也可以把 ffmpeg.exe 放进本程序的 tools\\ 目录。\n"
-            "（ffmpeg 用于直播换封装，缺了虎牙直播无法播放。）")
-        p = filedialog.askopenfilename(
-            title="选择 ffmpeg.exe",
-            filetypes=[("ffmpeg", "ffmpeg.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
-        if p:
-            cfg["ffmpeg"] = p
-            changed = True
+        choice = messagebox.askyesnocancel(
+            "首次运行 · 2/2（缺少 ffmpeg）",
+            "没有找到 ffmpeg（用于虎牙直播换封装、点播缓存与无损录制）。\n\n"
+            "• 点「是」：一键从官方源自动下载并安装到本目录 tools\\（推荐，零配置）\n"
+            "• 点「否」：手动选择电脑里已有的 ffmpeg.exe\n"
+            "• 点「取消」：暂时跳过")
+        if choice is True:
+            _run_ffmpeg_auto_install_dialog(parent=None)
+        elif choice is False:
+            p = filedialog.askopenfilename(
+                title="选择 ffmpeg.exe",
+                filetypes=[("ffmpeg", "ffmpeg.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+            if p:
+                cfg["ffmpeg"] = p
+                changed = True
     if changed:
         try:
             config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -289,20 +377,27 @@ def run_gui(force_new=False):
         "pipe": "边下边播（管道兜底）",
     }
     vod_var = tk.StringVar(value=_vod_mode_labels.get(_vm, _vod_mode_labels["stream"]))
-    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=19, state="readonly",
+    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=16, state="readonly",
                            values=list(_vod_mode_labels.values()))
     vod_box.pack(side="left", padx=(0, 6))
+    ttk.Label(opt, text="引擎：").pack(side="left")
+    _pb_init = "mpv" if config.player_backend() == "mpv" else "PotPlayer"
+    player_var = tk.StringVar(value=_pb_init)
+    player_box = ttk.Combobox(opt, textvariable=player_var, width=9, state="readonly",
+                              values=["PotPlayer", "mpv"])
+    player_box.pack(side="left", padx=(0, 6))
     diag_btn = ttk.Button(opt, text="检测配置")
     diag_btn.pack(side="right")
-    tune_pot_btn = ttk.Button(opt, text="🎛 播放器调优")
+    tune_pot_btn = ttk.Button(opt, text="🎛 调优")
     tune_pot_btn.pack(side="right", padx=(0, 5))
 
-    # --- 画质列表（含 B站多P/番剧选集行）---
+    # --- 画质列表（含 B站多P/番剧选集 与 视频章节直跳行）---
     qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=6)
     qual_frame.pack(fill="x", padx=12, pady=(0, 6))
     part_row = ttk.Frame(qual_frame)
     part_row.pack(fill="x", pady=(0, 4))
-    ttk.Label(part_row, text="选集/分P（B站多P或番剧自动启用）：").pack(side="left")
+    part_label_var = tk.StringVar(value="选集/章节（多P、番剧或章节视频自动启用）：")
+    ttk.Label(part_row, textvariable=part_label_var).pack(side="left")
     part_var = tk.StringVar(value="（单集视频）")
     part_box = ttk.Combobox(part_row, textvariable=part_var, state="disabled")
     part_box.pack(side="left", fill="x", expand=True, padx=(6, 6))
@@ -310,6 +405,8 @@ def run_gui(force_new=False):
     auto_next_chk = ttk.Checkbutton(part_row, text="自动连播", variable=auto_next_var, state="disabled")
     auto_next_chk.pack(side="left")
     bili_parts_items = []  # [{"page","part","label","url"}]
+    chapters_items = []    # [{"index","title","start_time","end_time","hms","label"}]
+    selected_seek = {"sec": 0.0}
     play_session = {"id": 0}
     qual_list = tk.Listbox(qual_frame, height=4, selectmode="single",
                            font=("Microsoft YaHei UI", 10))
@@ -321,7 +418,7 @@ def run_gui(force_new=False):
     play_frame.pack(fill="x")
     play_row1 = ttk.Frame(play_frame)
     play_row1.pack(fill="x", pady=(0, 4))
-    play_btn = ttk.Button(play_row1, text="▶ 用 PotPlayer 播放", width=20)
+    play_btn = ttk.Button(play_row1, text=f"▶ 用 {_pb_init} 播放", width=20)
     play_btn.pack(side="left")
     _tcfg_init = config._translate_cfg()
     translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
@@ -602,6 +699,88 @@ def run_gui(force_new=False):
         config.log("观看统计：" + st["report"].replace("\n", " | "))
         messagebox.showinfo("观看与存储统计", st["report"], parent=root)
 
+    def _start_self_update_dialog(rel_url):
+        if config.updater is None:
+            import webbrowser
+            webbrowser.open(rel_url)
+            return
+        if not getattr(sys, "frozen", False):
+            if messagebox.askyesno(
+                "源码版一键更新",
+                "当前为源码运行模式。\n\n点「是」执行安全快进拉取（git pull --ff-only）；\n点「否」打开 GitHub Releases 页面。",
+                parent=root,
+            ):
+                def _pull_w():
+                    r = config.updater.git_pull_update(config.BASE)
+                    root.after(0, lambda res=r: messagebox.showinfo("源码更新结果", res["msg"], parent=root))
+                threading.Thread(target=_pull_w, daemon=True).start()
+            else:
+                import webbrowser
+                webbrowser.open(rel_url)
+            return
+
+        cancel_ev = threading.Event()
+        dlg = tk.Toplevel(root)
+        dlg.title("LivePot 一键安全升级（SHA-256 校验）")
+        dlg.geometry("480x170")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        u_msg = tk.StringVar(value="正在获取最新 Release 资产与官方 SHA256SUMS.txt…")
+        ttk.Label(frm, textvariable=u_msg, wraplength=440).pack(anchor="w", pady=(0, 10))
+        pb = ttk.Progressbar(frm, mode="indeterminate", length=440)
+        pb.pack(fill="x", pady=(0, 12))
+        pb.start(12)
+        ttk.Button(frm, text="取消", command=lambda: (cancel_ev.set(), u_msg.set("正在取消…"))).pack(side="right")
+
+        def _upd_worker():
+            try:
+                rel = config.updater.fetch_latest_release(proxy=config.DEFAULT_PROXY)
+                is_lite = (config.asr_engine is None)
+
+                def _cb(got, tot, stage):
+                    def _ui(g=got, t=tot, s=stage):
+                        u_msg.set(s)
+                        if t > 0 and g <= t:
+                            pb.stop()
+                            pb.config(mode="determinate", maximum=t, value=g)
+                    dlg.after(0, _ui)
+
+                st = config.updater.download_and_stage_update(
+                    rel,
+                    config.CACHE_DIR / "_update_stage",
+                    is_lite=is_lite,
+                    progress_cb=_cb,
+                    proxy=config.DEFAULT_PROXY,
+                    cancel_ev=cancel_ev,
+                )
+
+                def _apply_now(info=st):
+                    pb.stop()
+                    dlg.destroy()
+                    config.log(f"新版本 v{info['version']} SHA-256 校验通过（{info['sha256'][:16]}…），即将重启升级。")
+                    config.updater.launch_staged_update(info["payload_dir"], config.BASE)
+                    _on_main_close()
+
+                dlg.after(0, _apply_now)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _fail(m=err_msg):
+                    pb.stop()
+                    dlg.destroy()
+                    if "取消" not in m:
+                        if messagebox.askyesno("自动升级失败", f"{m}\n\n是否改用浏览器打开发布页手动下载？", parent=root):
+                            import webbrowser
+                            webbrowser.open(rel_url)
+
+                dlg.after(0, _fail)
+
+        threading.Thread(target=_upd_worker, daemon=True).start()
+        theme.apply_theme(root, cur_theme["name"], style=style)
+
     def _check_updates_gui():
         upd_btn.config(state="disabled")
         status_var.set("正在检查 GitHub / Gitee 新版本…")
@@ -614,7 +793,15 @@ def run_gui(force_new=False):
                 status_var.set(res["msg"].splitlines()[0])
                 config.log("检查更新：" + res["msg"].replace("\n", " | "))
                 if res.get("has_update"):
-                    if messagebox.askyesno("发现新版本", res["msg"] + "\n\n是否用浏览器打开发布页下载？", parent=root):
+                    ans = messagebox.askyesnocancel(
+                        "发现新版本",
+                        res["msg"] + "\n\n• 点「是」：⚡ 一键自动升级（SHA-256 严格校验，保留全部个人配置）\n"
+                        "• 点「否」：用浏览器打开发布页查看\n• 点「取消」：暂不升级",
+                        parent=root,
+                    )
+                    if ans is True:
+                        _start_self_update_dialog(res["release_url"])
+                    elif ans is False:
                         try:
                             import webbrowser
                             webbrowser.open(res["release_url"])
@@ -840,6 +1027,43 @@ def run_gui(force_new=False):
         proxy_var.set(bool(item.get("proxy")))
         _do_play(u, item.get("quality") or "smart")
 
+    def _take_bilingual_screenshot(_event=None):
+        if config.hud_bar is None or not hasattr(config.hud_bar, "capture_annotated_screenshot"):
+            config.log("未加载截图模块。")
+            return
+        cap_win = caption_state.get("win")
+        en_s, zh_s = "", ""
+        if cap_win is not None:
+            try:
+                en_s = getattr(cap_win, "_last_en", "") or ""
+                zh_s = getattr(cap_win, "_last_zh", "") or ""
+            except Exception:
+                pass
+        ttl = last_meta_cache.get("author") or last_meta_cache.get("title") or ""
+
+        def _cap_job():
+            try:
+                res = config.hud_bar.capture_annotated_screenshot(
+                    config.RECORDINGS_DIR / "screenshots",
+                    caption_en=en_s,
+                    caption_zh=zh_s,
+                    title=ttl,
+                    copy_clipboard=True,
+                )
+                clip_tip = "并已复制到剪贴板（可直接 Ctrl+V 发图）" if res.get("copied") else ""
+                msg = f"📸 截屏已保存：{Path(res['path']).name} {clip_tip}".strip()
+                config.log(msg + f"（路径：{res['path']}）")
+                root.after(0, lambda m=msg: status_var.set(m))
+                if tray_holder.get("ctrl"):
+                    tray_holder["ctrl"].notify("LivePot 截屏完成", msg)
+            except Exception as exc:
+                err_msg = str(exc)
+                config.log(f"截屏失败：{err_msg}")
+                root.after(0, lambda m=err_msg: status_var.set(f"截屏失败：{m}"))
+
+        # 稍微延后 120ms 让点击菜单收起，避免菜单残影入镜
+        root.after(120, lambda: threading.Thread(target=_cap_job, daemon=True).start())
+
     def _ensure_hud_bar(expand_now=False):
         if config.hud_bar is None:
             return None
@@ -850,6 +1074,7 @@ def run_gui(force_new=False):
                 on_toggle_translate=lambda: root.after(0, _hud_toggle_translate),
                 on_toggle_danmaku=lambda: root.after(0, _hud_toggle_danmaku),
                 on_toggle_record=lambda: root.after(0, _toggle_recording),
+                on_screenshot=lambda: root.after(0, _take_bilingual_screenshot),
                 on_switch_channel=lambda it: root.after(0, lambda x=it: _hud_switch_channel(x)),
                 get_channels=_hud_get_channels,
                 on_show_main=lambda: root.after(0, _show_main_window),
@@ -1841,6 +2066,42 @@ def run_gui(force_new=False):
 
     vod_box.bind("<<ComboboxSelected>>", _save_vod_mode)
 
+    def _save_player_backend(*_):
+        from tkinter import filedialog
+        val = player_var.get().strip().lower()
+        backend = "mpv" if val == "mpv" else "potplayer"
+        cfg = config._load_config()
+        if backend == "mpv" and not config.MPV:
+            pick = messagebox.askyesno(
+                "未检测到 mpv.exe",
+                "本机未自动找到 mpv.exe（可在终端运行 `scoop install mpv` 或从 mpv.io 下载）。\n\n"
+                "是否现在手动选择 mpv.exe 路径？点「否」切回 PotPlayer。",
+                parent=root,
+            )
+            if not pick:
+                player_var.set("PotPlayer")
+                return
+            p = filedialog.askopenfilename(
+                title="选择 mpv.exe",
+                filetypes=[("mpv", "mpv.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")],
+                parent=root,
+            )
+            if not p:
+                player_var.set("PotPlayer")
+                return
+            cfg["mpv"] = p
+        cfg["player"] = backend
+        try:
+            config.CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            config.refresh_paths()
+        except Exception as exc:
+            config.log(f"写 config.json 失败：{exc}")
+        disp = "mpv" if backend == "mpv" else "PotPlayer"
+        play_btn.config(text=f"▶ 用 {disp} 播放")
+        config.log(f"播放器后端已切换为：{disp}（硬件解码自动启用）。")
+
+    player_box.bind("<<ComboboxSelected>>", _save_player_backend)
+
     def _check_login():
         def worker():
             config.log("正在验证 B 站登录状态 …")
@@ -1972,22 +2233,40 @@ def run_gui(force_new=False):
             chosen = bili_parts_items[idx]
             if chosen.get("url"):
                 url_var.set(chosen["url"])
+                selected_seek["sec"] = 0.0
                 config.log(f"已切换 B站选集：{chosen['label']}")
+        elif 0 <= idx < len(chapters_items):
+            ch = chapters_items[idx]
+            selected_seek["sec"] = float(ch.get("start_time") or 0.0)
+            config.log(f"已选定章节定位：{ch['label']}（点击播放将从 {ch['hms']} 直接起播）")
 
     def _on_qualities(items, meta, parts=None):
         fetch_btn.config(state="normal")
         if meta.get("resolved_url"):
             url_var.set(meta["resolved_url"])
         bili_parts_items.clear()
+        chapters_items.clear()
+        selected_seek["sec"] = 0.0
+        chs = list(meta.get("chapters") or [])
         if parts and len(parts) > 1:
             bili_parts_items.extend(parts)
+            part_label_var.set("选集/分P（B站多P或番剧）：")
             part_box.config(state="readonly", values=[p["label"] for p in parts])
             auto_next_chk.config(state="normal")
             cur_u = url_var.get().strip()
             sel_i = next((i for i, p in enumerate(parts) if p["url"] == cur_u), 0)
             part_box.current(sel_i)
             config.log(f"检测到 B站多P/番剧合集：共 {len(parts)} 集，可在上方「选集/分P」切换或勾选「自动连播」。")
+        elif chs:
+            chapters_items.extend(chs)
+            part_label_var.set("视频章节直跳（选中后点播放直达）：")
+            part_box.config(state="readonly", values=[c["label"] for c in chs])
+            part_box.current(0)
+            auto_next_var.set(False)
+            auto_next_chk.config(state="disabled")
+            config.log(f"检测到 {len(chs)} 个视频章节，可在「视频章节直跳」下拉选择任意章节直接跳转起播。")
         else:
+            part_label_var.set("选集/章节（多P、番剧或章节视频自动启用）：")
             part_box.config(state="disabled", values=[])
             part_var.set("（单集视频）")
             auto_next_var.set(False)
@@ -2082,10 +2361,14 @@ def run_gui(force_new=False):
 
         def worker():
             try:
+                seek_s = float(selected_seek.get("sec") or 0.0) if (chapters_items and router.normalize_url(url) == last_meta_cache.get("url")) else 0.0
+                backend_pick = "mpv" if player_var.get().strip().lower() == "mpv" else "potplayer"
                 route = players.play(
                     url, qual, proxy,
                     on_done=lambda: root.after(0, _on_play_finished),
                     on_error=lambda msg: root.after(0, lambda m=msg: messagebox.showwarning("播放异常退出", m)),
+                    seek_sec=seek_s,
+                    backend=backend_pick,
                 )
                 config.log(f"已用播放路线：{route}")
                 # 若有刚获取的标题/作者元信息，顺手回填到最新历史
@@ -2646,6 +2929,7 @@ def run_gui(force_new=False):
                     ("播放刚开播主播", lambda: root.after(0, _play_last_went_live)),
                     ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
                     ("展开全屏悬浮条", lambda: root.after(0, lambda: _ensure_hud_bar(expand_now=True))),
+                    ("📸 带字幕截屏 (Ctrl+Shift+S)", lambda: root.after(0, _take_bilingual_screenshot)),
                     ("---", None),
                     ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
                     ("关闭直播弹幕", lambda: root.after(0, lambda: _stop_danmaku(silent=False))),
@@ -2722,6 +3006,8 @@ def run_gui(force_new=False):
     root.bind("<Control-Return>", lambda e: _do_play())
     root.bind("<Control-Shift-V>", lambda e: _paste_and_play())
     root.bind("<Control-Shift-v>", lambda e: _paste_and_play())
+    root.bind("<Control-Shift-S>", _take_bilingual_screenshot)
+    root.bind("<Control-Shift-s>", _take_bilingual_screenshot)
     root.bind("<Control-d>", lambda e: _toggle_theme())
     root.bind("<Control-r>", lambda e: _toggle_recording())
     root.bind("<FocusIn>", _on_focus_in)

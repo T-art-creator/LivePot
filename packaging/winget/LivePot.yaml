@@ -1,0 +1,36 @@
+# Winget Portable Manifest v1.6 template for LivePot (ready for winget-pkgs PR)
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: T-art-creator.LivePot
+PackageVersion: 3.4.0
+PackageLocale: zh-CN
+Publisher: T-art-creator
+PublisherUrl: https://github.com/T-art-creator/LivePot
+PublisherSupportUrl: https://github.com/T-art-creator/LivePot/issues
+PackageName: LivePot
+PackageUrl: https://github.com/T-art-creator/LivePot
+License: MIT
+LicenseUrl: https://github.com/T-art-creator/LivePot/blob/main/LICENSE
+ShortDescription: One-click Windows companion to play live streams & 3rd-party web videos in GPU-tuned PotPlayer or mpv.
+Tags:
+  - potplayer
+  - mpv
+  - livestream
+  - bilibili
+  - huya
+  - douyin
+  - youtube
+  - twitch
+  - danmaku
+  - whisper
+  - m3u8
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: LivePot.exe
+        PortableCommandAlias: livepot
+    InstallerUrl: https://github.com/T-art-creator/LivePot/releases/download/v3.4.0/LivePot-portable-win64.zip
+    InstallerSha256: REPLACE_BY_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

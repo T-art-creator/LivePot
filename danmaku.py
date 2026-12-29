@@ -2049,13 +2049,14 @@ class DanmakuOverlay:
             self.win.update_idletasks()
             sw = max(320, self.win.winfo_screenwidth())
             sh = max(240, self.win.winfo_screenheight())
-            w = min(self._width, max(220, sw - 20))
+            req_bar_w = int(self._bar.winfo_reqwidth() or 0) + 22
+            w = min(max(self._width, req_bar_w), max(220, sw - 20))
             h = min(self._height, max(180, sh - 160))
             if self._init_x is not None and self._init_y is not None:
-                px = max(0, min(int(self._init_x), max(0, sw - w)))
+                px = max(0, min(int(self._init_x), max(0, sw - w - 6)))
                 py = max(0, min(int(self._init_y), max(0, sh - h)))
             else:
-                px = max(0, sw - w - 24)
+                px = max(0, sw - w - 16)
                 py = max(24, (sh - h) // 2 - 36)
                 if sh >= h + 180:
                     py = min(py, sh - h - 160)

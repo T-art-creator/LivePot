@@ -383,7 +383,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "3.3.0")
+        self.assertEqual(LP.VERSION, "3.4.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -392,7 +392,8 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
              }):
             doc = LP.run_doctor()
             names = [r["name"] for r in doc["rows"]]
-            self.assertEqual(len(names), 16)
+            self.assertEqual(len(names), 17)
+            self.assertIn("mpv（可选播放器）", names)
             self.assertIn("GPU/CUDA 加速(ASR)", names)
             self.assertIn("本地 Ollama 服务", names)
 
@@ -636,7 +637,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "3.3.0")
+        self.assertEqual(LP.VERSION, "3.4.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -1380,6 +1381,185 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
             page_srv.shutdown()
             page_srv.server_close()
             web_sniffer.clear_sniff_cache()
+
+    def test_v340_updater_sha256_parse_verify_and_zipslip_guard(self):
+        import zipfile as _zf
+        import updater as _upd
+
+        sums = _upd.parse_sha256sums(
+            "a" * 64 + "  LivePot-portable-win64.zip\n"
+            + "b" * 64 + "  *LivePot-lite-win64.zip\n"
+        )
+        self.assertEqual(sums["LivePot-portable-win64.zip"], "a" * 64)
+        self.assertEqual(sums["LivePot-lite-win64.zip"], "b" * 64)
+
+        assets = [
+            {"name": "LivePot-portable-win64.zip", "browser_download_url": "https://ex/full.zip"},
+            {"name": "LivePot-lite-win64.zip", "browser_download_url": "https://ex/lite.zip"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://ex/sums.txt"},
+        ]
+        za, sa = _upd.select_release_asset(assets, is_lite=True)
+        self.assertEqual(za["name"], "LivePot-lite-win64.zip")
+        self.assertEqual(sa["name"], "SHA256SUMS.txt")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            bad_zip = td_p / "evil.zip"
+            with _zf.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "evil")
+            with self.assertRaises(ValueError):
+                _upd._safe_extract_zip(bad_zip, td_p / "out")
+
+            ff_zip = td_p / "ffmpeg.zip"
+            with _zf.ZipFile(ff_zip, "w") as zf:
+                zf.writestr("ffmpeg-8.0-essentials/bin/ffmpeg.exe", b"MZ_FAKE_FFMPEG")
+                zf.writestr("ffmpeg-8.0-essentials/bin/ffprobe.exe", b"MZ_FAKE_FFPROBE")
+                zf.writestr("ffmpeg-8.0-essentials/README.txt", b"readme")
+            bins = _upd.extract_ffmpeg_binaries_from_zip(ff_zip, td_p / "tools")
+            self.assertTrue((td_p / "tools" / "ffmpeg.exe").is_file())
+            self.assertTrue((td_p / "tools" / "ffprobe.exe").is_file())
+            self.assertEqual(len(bins), 2)
+
+            script = _upd.build_apply_update_script(td_p / "payload", td_p / "app", wait_pid=12345)
+            self.assertIn("WAIT_PID=12345", script)
+            self.assertIn('"config.json"', script)
+            self.assertIn('"cookies.txt"', script)
+            self.assertIn('"tools"', script)
+            self.assertIn('"recordings"', script)
+
+    def test_v340_updater_download_and_stage_e2e_mock_http(self):
+        import http.server as _hs
+        import threading as _th
+        import zipfile as _zf
+        import updater as _upd
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            pkg_zip = td_p / "LivePot-lite-win64.zip"
+            with _zf.ZipFile(pkg_zip, "w") as zf:
+                zf.writestr("LivePot.exe", b"MZ_DEMO_EXE_V340")
+                zf.writestr("README.md", b"# LivePot 3.4.0")
+            good_hash = _upd.compute_file_sha256(pkg_zip)
+            zip_bytes = pkg_zip.read_bytes()
+            state = {"sums": f"{good_hash}  LivePot-lite-win64.zip\n".encode("utf-8")}
+
+            class _RelSrv(_hs.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path == "/LivePot-lite-win64.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                    elif self.path == "/SHA256SUMS.txt":
+                        b = state["sums"]
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(b)))
+                        self.end_headers()
+                        self.wfile.write(b)
+                    else:
+                        self.send_error(404)
+                def log_message(self, *a): pass
+
+            srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _RelSrv)
+            port = srv.server_address[1]
+            _th.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                rel = {
+                    "version": "3.4.0",
+                    "assets": [
+                        {"name": "LivePot-lite-win64.zip", "browser_download_url": f"http://127.0.0.1:{port}/LivePot-lite-win64.zip"},
+                        {"name": "SHA256SUMS.txt", "browser_download_url": f"http://127.0.0.1:{port}/SHA256SUMS.txt"},
+                    ],
+                }
+                res = _upd.download_and_stage_update(rel, td_p / "stage_ok", is_lite=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["sha256"], good_hash)
+                self.assertTrue((pathlib.Path(res["payload_dir"]) / "LivePot.exe").is_file())
+
+                bad_hash = ("0" if good_hash[0] != "0" else "1") + good_hash[1:]
+                state["sums"] = f"{bad_hash}  LivePot-lite-win64.zip\n".encode("utf-8")
+                with self.assertRaises(RuntimeError) as ctx:
+                    _upd.download_and_stage_update(rel, td_p / "stage_bad", is_lite=True)
+                self.assertIn("SHA-256", str(ctx.exception))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v340_mpv_dual_engine_cmd_and_potplayer_invariants(self):
+        self.assertEqual(LP.parse_seek_seconds("01:02:03"), 3723.0)
+        self.assertEqual(LP.parse_seek_seconds("03:25"), 205.0)
+        self.assertEqual(LP.parse_seek_seconds(120), 120.0)
+
+        with mock.patch.object(LP.config, "POTPLAYER", r"C:\Pot\PotPlayerMini64.exe"), \
+             mock.patch.object(LP.config, "MPV", r"C:\mpv\mpv.exe"):
+            pot_pipe = LP.build_player_cmd("-", is_pipe=True, backend="potplayer")
+            self.assertEqual(pot_pipe, [r"C:\Pot\PotPlayerMini64.exe", "/new", "-"])
+
+            pot_seek = LP.build_player_cmd("http://127.0.0.1/a.mpd", allow_reuse=True, seek_sec=205, backend="potplayer")
+            self.assertIn("/seek=00:03:25", pot_seek)
+            self.assertNotIn("/new", pot_seek)
+
+            mpv_pipe = LP.build_player_cmd("-", is_pipe=True, low_latency=True, title="TestLive", backend="mpv")
+            self.assertEqual(mpv_pipe[0], r"C:\mpv\mpv.exe")
+            self.assertIn("--hwdec=auto-safe", mpv_pipe)
+            self.assertIn("--profile=low-latency", mpv_pipe)
+            self.assertEqual(mpv_pipe[-1], "-")
+
+            mpv_vod = LP.build_player_cmd("http://127.0.0.1/v.mp4", seek_sec=205, geometry="960x1040+0+0", backend="mpv")
+            self.assertIn("--start=205.00", mpv_vod)
+            self.assertIn("--geometry=960x1040+0+0", mpv_vod)
+
+    def test_v340_chapters_extraction_and_cli_flags(self):
+        import subprocess as _sp
+
+        chs = LP.extract_chapters({
+            "chapters": [
+                {"title": "开场导览", "start_time": 0, "end_time": 205},
+                {"title": "核心画质对比", "start_time": 205, "end_time": 540},
+            ]
+        })
+        self.assertEqual(len(chs), 2)
+        self.assertEqual(chs[0]["hms"], "00:00:00")
+        self.assertEqual(chs[1]["hms"], "00:03:25")
+        self.assertIn("核心画质对比", chs[1]["label"])
+
+        proc = _sp.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "LivePot.pyw"), "--help"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        for flag in ("--player", "--seek", "--chapter", "--install-ffmpeg", "--self-update"):
+            self.assertIn(flag, proc.stdout)
+
+    def test_v340_annotated_screenshot_and_packaging_manifests(self):
+        from PIL import Image
+        import hud_bar as _hb
+
+        with tempfile.TemporaryDirectory() as td:
+            demo_img = Image.new("RGB", (640, 360), (20, 30, 48))
+            res = _hb.capture_annotated_screenshot(
+                td,
+                caption_en="What a clutch play!",
+                caption_zh="不可思议的残局翻盘！",
+                title="VCT Finals",
+                copy_clipboard=False,
+                img_override=demo_img,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(pathlib.Path(res["path"]).is_file())
+            self.assertTrue(pathlib.Path(res["txt_path"]).is_file())
+            txt_c = pathlib.Path(res["txt_path"]).read_text(encoding="utf-8-sig")
+            self.assertIn("不可思议的残局翻盘", txt_c)
+            self.assertIn("What a clutch play!", txt_c)
+
+        for sp in ("packaging/scoop/livepot.json", "packaging/scoop/livepot-lite.json"):
+            d = json.loads((ROOT / sp).read_text(encoding="utf-8"))
+            self.assertEqual(d["version"], LP.VERSION)
+            self.assertIn("autoupdate", d)
+            self.assertIn("SHA256SUMS.txt", json.dumps(d))
+        wy = (ROOT / "packaging/winget/LivePot.yaml").read_text(encoding="utf-8")
+        self.assertIn(f"PackageVersion: {LP.VERSION}", wy)
+        self.assertIn("PortableCommandAlias: livepot", wy)
 
 
 if __name__ == "__main__":

@@ -75,6 +75,11 @@ try:
 except Exception:
     hud_bar = None
 
+try:
+    import updater
+except Exception:
+    updater = None
+
 FAV_FILE = BASE / "favorites.json"
 HISTORY_FILE = BASE / "history.json"
 HISTORY_LIMIT = 30
@@ -85,7 +90,7 @@ RECORDINGS_DIR = BASE / "recordings"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -192,6 +197,25 @@ def detect_ffprobe():
     return _find_tool(["ffprobe.exe", "ffprobe"], extra_dirs=[str(BASE), str(BASE / "bin")])
 
 
+def detect_mpv():
+    """探测可选第二播放器后端 mpv.exe（config.json -> tools/ -> PATH -> 常见目录/Scoop）。"""
+    cfg = _load_config()
+    v = cfg.get("mpv")
+    if v and Path(v).is_file():
+        return v
+    home = Path.home()
+    extra = [
+        str(home / "scoop" / "shims"),
+        str(home / "scoop" / "apps" / "mpv" / "current"),
+        r"C:\Program Files\mpv",
+        r"C:\Program Files (x86)\mpv",
+        r"C:\mpv",
+        r"D:\mpv",
+        str(BASE),
+    ]
+    return _find_tool(["mpv.exe", "mpv"], extra_dirs=extra)
+
+
 def detect_pythonw():
     """桌面快捷方式要用 pythonw（无控制台），找不到就用当前解释器。"""
     cfg = _load_config()
@@ -205,21 +229,35 @@ def detect_pythonw():
 
 
 POTPLAYER = detect_potplayer()
+MPV = detect_mpv()
 FFMPEG = detect_ffmpeg()
 FFPROBE = detect_ffprobe()
 PYTHONW = detect_pythonw()
 
 
+def player_backend():
+    """返回当前生效的播放器后端：'potplayer'（默认）或 'mpv'。"""
+    cfg = _load_config()
+    want = str(cfg.get("player") or "potplayer").strip().lower()
+    if want == "mpv":
+        return "mpv" if MPV else ("potplayer" if POTPLAYER else "mpv")
+    if not POTPLAYER and MPV:
+        return "mpv"
+    return "potplayer"
+
+
 def refresh_paths():
-    """重新探测三个外部程序（首次配置后调用）。"""
-    global POTPLAYER, FFMPEG, FFPROBE, PYTHONW
+    """重新探测外部程序（首次配置或自动安装 ffmpeg 后调用）。"""
+    global POTPLAYER, MPV, FFMPEG, FFPROBE, PYTHONW
     POTPLAYER = detect_potplayer()
+    MPV = detect_mpv()
     FFMPEG = detect_ffmpeg()
     FFPROBE = detect_ffprobe()
     PYTHONW = detect_pythonw()
     pkg = sys.modules.get("livepot")
     if pkg is not None:
         pkg.POTPLAYER = POTPLAYER
+        pkg.MPV = MPV
         pkg.FFMPEG = FFMPEG
         pkg.FFPROBE = FFPROBE
         pkg.PYTHONW = PYTHONW

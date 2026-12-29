@@ -64,6 +64,7 @@ hiddenimports = [
     "potplayer_tuner",
     "web_sniffer",
     "hud_bar",
+    "updater",
     "qrcode",
     "PIL.Image",
     "PIL.ImageTk",

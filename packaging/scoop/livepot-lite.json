@@ -1,0 +1,43 @@
+{
+    "version": "3.4.0",
+    "description": "LivePot Lite — lightweight 1-second-startup Windows companion for PotPlayer / mpv (all platforms + pure-HTTP web video sniffer + fullscreen HUD + lossless recording + danmaku + PotPlayer tuner, without offline Whisper ASR).",
+    "homepage": "https://github.com/T-art-creator/LivePot",
+    "license": "MIT",
+    "suggest": {
+        "ffmpeg": "main/ffmpeg",
+        "mpv": "extras/mpv"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/T-art-creator/LivePot/releases/download/v3.4.0/LivePot-lite-win64.zip",
+            "hash": "REPLACE_BY_RELEASE_SHA256"
+        }
+    },
+    "bin": "LivePot.exe",
+    "shortcuts": [
+        [
+            "LivePot.exe",
+            "LivePot Lite"
+        ]
+    ],
+    "persist": [
+        "config.json",
+        "favorites.json",
+        "history.json",
+        "cookies.txt",
+        "recordings",
+        "tools",
+        "cache"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/T-art-creator/LivePot/releases/download/v$version/LivePot-lite-win64.zip",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

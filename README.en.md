@@ -4,14 +4,14 @@
 
 **Send any live stream or video straight to a finely tuned PotPlayer in one click.**
 
-*Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Generic 3rd-Party Web Video Sniffer · Auto-Hide Fullscreen HUD · Chrome/Edge Extension 2.0 · Lossless Recording · 4-Platform Danmaku · Offline/LLM Bilingual Captions · 1-Click PotPlayer GPU Tuner*
+*Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Generic 3rd-Party Web Sniffer · PotPlayer / mpv Dual Engine · Auto-Hide Fullscreen HUD · Chrome/Edge Extension 2.0 · 1-Click Auto-FFmpeg & SHA-256 Self-Updater · Lossless Recording · 4-Platform Danmaku · Offline/LLM Bilingual Captions*
 
-[![Version](https://img.shields.io/badge/version-v3.3.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.4.0-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
 [![Release](https://github.com/T-art-creator/LivePot/actions/workflows/release.yml/badge.svg)](https://github.com/T-art-creator/LivePot/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.en.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-60%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-65%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
@@ -26,11 +26,12 @@ Watching streams and long videos in a web browser wastes CPU/RAM on bloated web 
 
 **LivePot** combines multi-platform extraction, instant seekable streaming, PotPlayer hardware-acceleration tuning, real-time bilingual AI captions, 4-platform live danmaku overlays, and zero-transcode recording in a 100% local Windows desktop app — no cloud, no accounts, no telemetry.
 
-| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.3.0** |
+| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.4.0** |
 |---|---|---|---|
-| **Paste-to-Play Speed** | Heavy web page load & ads (3–8s) | Manual commands every time | **⚡ `Alt+Shift+P` Extension / 1-Click Paste & Play** (Bilibili `0.2s`, cookie-free Douyin `1.1s`, `1.5s` PotPlayer window reuse) |
-| **Picture Quality & Latency** | Software decode / browser throttling | Manual PotPlayer/LAV setup | **1-Click LAV D3D11 HW Decode + 800ms probe tuning**, 4K/60fps/HDR, madVR & RTX VSR ready |
-| **Fullscreen Controls** | Popups & tab switching | Alt+Tab to terminal | **Auto-hiding top-edge Fullscreen HUD Bar** (toggle captions/danmaku/recording & channel-surf without leaving fullscreen) |
+| **Paste-to-Play Speed** | Heavy web page load & ads (3–8s) | Manual commands every time | **⚡ `Alt+Shift+P` Extension / 1-Click Paste & Play** (Bilibili `0.2s`, cookie-free Douyin `1.1s`, `1.5s` PotPlayer reuse) |
+| **Player & HW Decode** | Software decode / browser throttling | Manual PotPlayer/LAV/mpv setup | **PotPlayer / `mpv` Dual-Engine** + 1-Click LAV D3D11 HW decode, 800ms probe, 4K/HDR, madVR & RTX VSR |
+| **Setup & Updates** | N/A | Manual PATH & binary updates | **1-Click Auto-FFmpeg Installer** (`--install-ffmpeg`) + **SHA-256 Verified Self-Updater** + Scoop/Winget manifests |
+| **Fullscreen Controls** | Popups & tab switching | Alt+Tab to terminal | **Auto-hiding top-edge Fullscreen HUD Bar** (captions/danmaku/recording/channel-surf/`📸` screenshot to clipboard) |
 | **Foreign Streams & VODs** | No live translation | None | **Fullscreen-persistent bilingual overlay** (8-thread Whisper, 0ms warm start, 500-line searchable history & `.srt` export) |
 | **Danmaku & Recording** | Laggy DOM / no native lossless rec | Extra scripts required | **4-platform translucent overlay + `-c copy` `.ts/.mp4` + synced scrolling `.ass` + auto-record on go-live** |
 | **Obscure Sites & Co-Stream** | Stuck in web player | Fails on unknown websites | **3-tier generic web video sniffer + `/hls` anti-hotlink proxy** + 50%/50% side-by-side split-screen |
@@ -93,14 +94,23 @@ flowchart LR
 
 ## Quick Start
 
-### Option A: Ready-to-Run Portable Bundles (No Python Required)
+### Option A: Ready-to-Run Portable Bundles (Zero-Friction Setup)
 
-Download from [Releases](../../releases), drop `ffmpeg.exe` / `ffprobe.exe` into the `tools\` folder next to `LivePot.exe`, and double-click (all portable zips include `browser-extension/` and verified `SHA256SUMS.txt`):
+Download from [Releases](../../releases) and double-click `LivePot.exe` — if `ffmpeg` is missing, LivePot offers a **1-click automatic download & verification into `tools\`** (all portable zips include `browser-extension/` and verified `SHA256SUMS.txt`):
 - **`LivePot-portable-win64.zip` (~181 MB)**: Full offline edition (includes local Whisper ASR & Playwright fallback).
-- **`LivePot-lite-win64.zip` (~50 MB)**: Lightweight 1-second-startup edition (full playback, pure-HTTP generic web sniffer, fullscreen HUD bar, Bilibili QR login, PotPlayer tuner, lossless recording, Bilibili/Douyu danmaku, live radar & tray hotkey).
+- **`LivePot-lite-win64.zip` (~50 MB)**: Lightweight 1-second-startup edition (full playback, PotPlayer/mpv dual engine, pure-HTTP generic web sniffer, fullscreen HUD bar, auto-ffmpeg installer, lossless recording & tray hotkey).
 - **`LivePot-browser-extension.zip`**: Standalone Chrome / Edge Manifest V3 extension bundle.
 
-### Option B: Run from Source
+### Option B: Scoop / Winget Package Managers
+
+Ready-to-use manifests live in [packaging/](packaging/):
+
+```powershell
+scoop install https://raw.githubusercontent.com/T-art-creator/LivePot/main/packaging/scoop/livepot.json
+scoop install https://raw.githubusercontent.com/T-art-creator/LivePot/main/packaging/scoop/livepot-lite.json
+```
+
+### Option C: Run from Source
 
 Requirements: **Python 3.10+**, [PotPlayer](https://potplayer.daum.net/), and [ffmpeg](https://www.gyan.dev/ffmpeg/builds/).
 
@@ -148,9 +158,12 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 | `--part N` / `--auto-next` / `--part-end M` | Bilibili multi-P & bangumi episode selection and auto-advance |
 | `--queue-file FILE` | Sequentially play a mixed cross-platform playlist |
 | `--sniff URL` | Run the 3-tier generic web video sniffer on any third-party webpage and list playable streams |
-| `--split URL1 URL2` | Side-by-side esports dual-view: launches two PotPlayer windows snapped 50%/50% across monitor work area |
+| `--player {potplayer,mpv}` | Choose player backend: `potplayer` (default) or open-source `mpv` (`--hwdec=auto-safe`) |
+| `--seek TIME` / `--chapter N` | Jump directly to a timestamp (`03:25`) or Bilibili/YouTube video chapter index |
+| `--install-ffmpeg` / `--self-update` | Auto-download & verify `ffmpeg` into `tools\` / SHA-256 verified in-place self-upgrade |
+| `--split URL1 URL2` | Side-by-side esports dual-view: launches two PotPlayer/mpv windows snapped 50%/50% across work area |
 | `--check-update` | Check GitHub / Gitee for a newer LivePot release |
-| `--doctor` / `--bench` / `--diagnose` / `--stats` | 16-item health check / 7-route latency bench / hardware report / storage stats |
+| `--doctor` / `--bench` / `--diagnose` / `--stats` | 17-item health check (incl. mpv) / 7-route latency bench / hardware report / storage stats |
 | `--check-login` / `--clean-cache` | Verify Bilibili premium cookie / clean media cache |
 | `--export-favs FILE` / `--import-favs FILE` | Backup & deduplicated batch import of favorites (JSON/TXT) |
 
@@ -159,7 +172,7 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 ## Build Portable Bundles & Run Tests
 
 ```powershell
-# Run 60 zero-network offline unit tests
+# Run 65 zero-network offline unit tests
 python -X utf8 -m unittest discover -s tests -v
 
 # Build Windows portable zip bundles
