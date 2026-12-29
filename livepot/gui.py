@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import asr, config, env, players, positions, quality, router, theme
+from . import asr, bridge, config, env, players, positions, quality, router, theme
 
 
 def first_run_setup():
@@ -250,6 +250,8 @@ def run_gui(force_new=False):
     fetch_btn.pack(side="left", padx=(0, 4))
     queue_btn = ttk.Button(top, text="队列连播…")
     queue_btn.pack(side="left", padx=(0, 4))
+    split_btn = ttk.Button(top, text="📺 分屏")
+    split_btn.pack(side="left", padx=(0, 4))
     theme_btn = ttk.Button(
         top,
         text=("☀️ 浅色" if cur_theme["name"] == "dark" else "🌙 深色"),
@@ -424,7 +426,9 @@ def run_gui(force_new=False):
     bench_btn = ttk.Button(log_bar, text="线路测速")
     bench_btn.pack(side="left", padx=(0, 4))
     stats_btn = ttk.Button(log_bar, text="观看统计")
-    stats_btn.pack(side="left")
+    stats_btn.pack(side="left", padx=(0, 4))
+    upd_btn = ttk.Button(log_bar, text="检查更新")
+    upd_btn.pack(side="left")
     _ucfg_init = config._ui_cfg()
     tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
     hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
@@ -576,6 +580,89 @@ def run_gui(force_new=False):
         st = positions.compute_watch_stats()
         config.log("观看统计：" + st["report"].replace("\n", " | "))
         messagebox.showinfo("观看与存储统计", st["report"], parent=root)
+
+    def _check_updates_gui():
+        upd_btn.config(state="disabled")
+        status_var.set("正在检查 GitHub / Gitee 新版本…")
+
+        def worker():
+            res = env.check_for_updates(timeout=5.0)
+
+            def _done():
+                upd_btn.config(state="normal")
+                status_var.set(res["msg"].splitlines()[0])
+                config.log("检查更新：" + res["msg"].replace("\n", " | "))
+                if res.get("has_update"):
+                    if messagebox.askyesno("发现新版本", res["msg"] + "\n\n是否用浏览器打开发布页下载？", parent=root):
+                        try:
+                            import webbrowser
+                            webbrowser.open(res["release_url"])
+                        except Exception:
+                            pass
+                else:
+                    messagebox.showinfo("版本检查", res["msg"], parent=root)
+
+            root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_split_dialog():
+        dlg = tk.Toplevel(root)
+        dlg.title("赛事多视角 · 左右分屏同看")
+        dlg.geometry("620x250")
+        dlg.transient(root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="同时拉起两个 PotPlayer 窗口并自动按屏幕工作区左右 50% 精确贴边（支持主舞台 + 副视角/二路解说）：").pack(anchor="w", pady=(0, 10))
+
+        fav_opts = [f"{it.get('name','')} | {it.get('url','')}" for it in favorites if it.get("url")]
+        l_var = tk.StringVar(value=url_var.get().strip())
+        r_var = tk.StringVar()
+
+        row1 = ttk.Frame(frm)
+        row1.pack(fill="x", pady=(0, 8))
+        ttk.Label(row1, text="左屏链接：", width=10).pack(side="left")
+        cb_l = ttk.Combobox(row1, textvariable=l_var, values=fav_opts)
+        cb_l.pack(side="left", fill="x", expand=True)
+
+        row2 = ttk.Frame(frm)
+        row2.pack(fill="x", pady=(0, 10))
+        ttk.Label(row2, text="右屏链接：", width=10).pack(side="left")
+        cb_r = ttk.Combobox(row2, textvariable=r_var, values=fav_opts)
+        cb_r.pack(side="left", fill="x", expand=True)
+
+        def _extract_val(s):
+            s = (s or "").strip()
+            if " | http" in s:
+                return s.rsplit(" | ", 1)[-1].strip()
+            return s
+
+        def _go_split():
+            u1 = _extract_val(l_var.get())
+            u2 = _extract_val(r_var.get())
+            if not u1 or not u2:
+                messagebox.showwarning("提示", "请分别填写或选择左屏和右屏两条链接。", parent=dlg)
+                return
+            q = _selected_quality()
+            dlg.destroy()
+            config.log(f"启动左右分屏同看：左={u1} ｜ 右={u2}（画质={q}）")
+
+            def _w():
+                try:
+                    players.play_split_screen(u1, u2, quality_name=q)
+                except Exception as exc:
+                    err_msg = str(exc)
+                    config.log(f"分屏启动失败：{err_msg}")
+                    root.after(0, lambda m=err_msg: messagebox.showerror("分屏启动失败", m))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x", pady=(6, 0))
+        ttk.Button(bar, text="取消", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="⚡ 左右分屏同看", command=_go_split).pack(side="right")
+        theme.apply_theme(root, cur_theme["name"], style=style)
 
     def _do_bench():
         bench_btn.config(state="disabled")
@@ -2154,7 +2241,49 @@ def run_gui(force_new=False):
         except Exception:
             pass
 
+    bridge_holder = {"srv": None}
+
+    def _on_bridge_play(payload):
+        def _dispatch():
+            u = payload["url"]
+            q = payload.get("quality") or "smart"
+            url_var.set(u)
+            if payload.get("proxy") is not None:
+                proxy_var.set(bool(payload["proxy"]))
+            elif router.needs_proxy(u):
+                proxy_var.set(True)
+            if payload.get("translate") is not None:
+                translate_var.set(bool(payload["translate"]))
+            if payload.get("danmaku") is not None:
+                danmaku_var.set(bool(payload["danmaku"]))
+            config.log(f"收到浏览器扩展一键播放请求：{u}（画质={q}）")
+            _do_play(u, q)
+        root.after(0, _dispatch)
+
+    def _on_bridge_split(payload):
+        urls = payload.get("urls") or []
+        q = payload.get("quality") or "smart"
+        if len(urls) >= 2:
+            threading.Thread(
+                target=lambda: players.play_split_screen(urls[0], urls[1], quality_name=q),
+                daemon=True,
+            ).start()
+
+    try:
+        bsrv = bridge.BridgeServer(on_play=_on_bridge_play, on_split=_on_bridge_split)
+        if bsrv.start():
+            bridge_holder["srv"] = bsrv
+    except Exception as exc:
+        config.log(f"浏览器唤起桥初始化跳过：{exc}")
+
     def _on_main_close():
+        bs = bridge_holder.get("srv")
+        bridge_holder["srv"] = None
+        if bs is not None:
+            try:
+                bs.stop()
+            except Exception:
+                pass
         _stop_caption(silent=True, sync=True)
         _stop_danmaku(silent=True, sync=True)
         _stop_recording(silent=True, sync=True)
@@ -2205,6 +2334,7 @@ def run_gui(force_new=False):
     paste_play_btn.config(command=_paste_and_play)
     fetch_btn.config(command=_do_fetch)
     queue_btn.config(command=_open_queue_dialog)
+    split_btn.config(command=_open_split_dialog)
     theme_btn.config(command=_toggle_theme)
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
@@ -2247,6 +2377,7 @@ def run_gui(force_new=False):
     doctor_btn.config(command=_do_doctor)
     bench_btn.config(command=_do_bench)
     stats_btn.config(command=_show_watch_stats)
+    upd_btn.config(command=_check_updates_gui)
     tray_chk.config(command=_save_ui_toggles)
     hotkey_chk.config(command=_save_ui_toggles)
     url_entry.bind("<Return>", lambda e: _do_fetch())

@@ -75,7 +75,7 @@ RECORDINGS_DIR = BASE / "recordings"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"

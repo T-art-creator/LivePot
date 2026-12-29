@@ -2,6 +2,7 @@
 """LivePot 模块化核心包 — 聚合导出全量 API、常量与内部工具。"""
 from . import (
     asr,
+    bridge,
     cli,
     config,
     env,
@@ -18,6 +19,11 @@ from .asr import (
     resolve_caption_source,
     start_live_caption,
     start_live_recording,
+)
+from .bridge import (
+    BRIDGE_HOST,
+    BRIDGE_PORT,
+    BridgeServer,
 )
 from .cli import cli_main
 from .config import (
@@ -86,8 +92,10 @@ from .env import (
     _ENV_CACHE,
     _limits_from,
     _mod_version,
+    _parse_semver,
     _ps_json,
     build_diagnostic_report,
+    check_for_updates,
     clean_cache,
     env_summary,
     measure_speed,
@@ -132,8 +140,11 @@ from .players import (
     _play_ytdlp,
     _set_last_media,
     _ytdlp_format,
+    compute_split_rects,
     get_last_media,
+    get_monitor_work_area,
     play,
+    play_split_screen,
 )
 from .positions import (
     _HISTORY_LOCK,
@@ -195,7 +206,7 @@ from .theme import (
 
 __all__ = [
     # submodules
-    "asr", "cli", "config", "env", "gui", "netproxy", "players", "positions", "quality", "router", "theme",
+    "asr", "bridge", "cli", "config", "env", "gui", "netproxy", "players", "positions", "quality", "router", "theme",
     # config
     "BASE", "FAV_FILE", "HISTORY_FILE", "HISTORY_LIMIT", "LOG_FILE", "CFG_FILE", "CACHE_DIR", "RECORDINGS_DIR", "TOOLS_DIR",
     "APP_NAME", "APP_TITLE", "VERSION", "FFMPEG_NAMES", "POTPLAYER_CANDIDATES", "DEFAULT_PROXY",
@@ -211,7 +222,7 @@ __all__ = [
     # env
     "ENV_FILE", "ENV_TTL", "_ENV_CACHE", "RES_KBPS", "HARDWARE_PS", "SPEED_URLS",
     "_ps_json", "measure_speed", "_limits_from", "probe_env", "env_summary",
-    "_mod_version", "build_diagnostic_report", "clean_cache", "run_doctor", "run_bench",
+    "_mod_version", "_parse_semver", "check_for_updates", "build_diagnostic_report", "clean_cache", "run_doctor", "run_bench",
     # quality
     "_pick_by_kbps", "pick_smart", "_cookie_cfg", "_ytdlp_cookie_args", "_netscape_cookies",
     "_streamlink_common", "_cookie_error_hint", "_vod_label", "_bili_cookie_header",
@@ -230,7 +241,9 @@ __all__ = [
     "_LAST_MEDIA_LOCK", "_LAST_MEDIA_INFO", "_media_ready",
     "_set_last_media", "get_last_media", "_ytdlp_format", "_http_range_download", "_launch_and_wait_potplayer",
     "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache", "_play_vod_stream",
-    "_download_douyin", "_play_douyin", "_play_ytdlp", "play",
+    "_download_douyin", "_play_douyin", "_play_ytdlp", "get_monitor_work_area", "compute_split_rects", "play_split_screen", "play",
+    # bridge
+    "BRIDGE_HOST", "BRIDGE_PORT", "BridgeServer",
     # asr
     "resolve_caption_source", "start_live_caption", "export_srt_for_url", "start_live_recording",
     # cli

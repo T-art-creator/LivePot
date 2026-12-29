@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.1.0] — 2026-12-29
+
+### 新增：浏览器一键唤起扩展 + 赛事双视角分屏同看 + 自动版本检查
+- **Chrome / Edge Manifest V3 一键发送扩展（`browser-extension/` + `livepot/bridge.py`）**：
+  - 桌面端启动时自动监听纯本机回环安全唤起桥 `http://127.0.0.1:17866`（严守回环隔离与扩展 Origin 白名单 CORS 校验，外网不可达）；
+  - 附带开箱即用的 `browser-extension/`（加载解压缩即用，零构建）：逛 B站/虎牙/斗鱼/抖音/YouTube/Twitch 时，点工具栏图标或右键任意链接「⚡ 用 LivePot 播放」，**免复制粘贴**直接发往 PotPlayer 秒开（支持弹窗选画质、一键勾选实时翻译与弹幕）。
+- **赛事多视角一键左右分屏同看（`livepot/players.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 新增 `play_split_screen()` / `compute_split_rects()`：同时拉起两个独立 PotPlayer 窗口并按主显示器工作区（`SPI_GETWORKAREA`，自动避开任务栏）精确左右 50% 贴边对齐；GUI 顶栏新增「📺 分屏」弹窗（支持直接选择收藏主播），CLI 新增 `--split URL1 URL2`。
+- **非侵入式版本更新检查（`livepot/env.py` + `livepot/gui.py` + `livepot/cli.py`）**：
+  - 新增 `check_for_updates()`（优先查 GitHub Releases/Tags，自动回退国内直连 Gitee Tags），GUI 日志栏新增「检查更新」按钮，CLI 新增 `--check-update`。
+- **测试、CI 与双便携包同步**：离线单元测试扩充至 **53 项**；CI 编译列表纳入 `livepot/bridge.py`；同步重打 `v3.1.0` 全功能/轻量双版绿色便携包并完成 14 项冻结冒烟验证。
+
 ## [3.0.0] — 2026-12-29
 
 ### 里程碑：PotPlayer 画质/硬解/低延迟调优引擎 + 传输层降延迟 + 开源旗舰门面

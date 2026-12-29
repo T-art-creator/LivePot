@@ -76,6 +76,10 @@ def cli_main():
     parser.add_argument("--tune-pot", nargs="?", const="status",
                         choices=["status", "balanced", "lowlatency", "quality", "restore"],
                         help="PotPlayer 画质/硬解/低延迟调优：status 体检 / balanced 均衡 / lowlatency 电竞低延迟 / quality 影院高画质 / restore 还原原版")
+    parser.add_argument("--split", nargs=2, metavar=("LEFT_URL", "RIGHT_URL"),
+                        help="赛事多视角左右分屏同看：同时开启两个 PotPlayer 并自动左右 50% 对齐")
+    parser.add_argument("--check-update", action="store_true",
+                        help="检查 GitHub / Gitee 是否有 LivePot 新版本发布")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -110,8 +114,23 @@ def cli_main():
     if getattr(args, "import_favs", None):
         r = positions.import_favorites(args.import_favs, merge=True, save=True)
         print(f"导入收藏完成：新增 {r['added']} 条，跳过重复 {r['skipped']} 条，当前共 {r['total']} 条。", flush=True)
-        if not args.url:
+        if not args.url and not getattr(args, "split", None) and not getattr(args, "check_update", False):
             return
+
+    if getattr(args, "check_update", False):
+        res = env.check_for_updates(timeout=6.0)
+        print(res["msg"], flush=True)
+        if not args.url and not getattr(args, "split", None):
+            return
+
+    if getattr(args, "split", None):
+        u_l, u_r = args.split
+        p_l = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_l)) else None
+        p_r = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_r)) else None
+        res = players.play_split_screen(u_l, u_r, quality_name=args.quality, proxy_left=p_l, proxy_right=p_r)
+        config.drain_log()
+        print(f"分屏同看已启动：左={res['routes'][0]} ｜ 右={res['routes'][1]}", flush=True)
+        return
 
     if getattr(args, "stats", False):
         st = positions.compute_watch_stats()
@@ -157,8 +176,23 @@ def cli_main():
                 pot_exe=config.POTPLAYER, gpu_name=gpu, backup_dir=config.CACHE_DIR
             )
             print(f"调优后评分：{info_after['score']} / 100", flush=True)
-        if not args.url:
+        if not args.url and not getattr(args, "split", None) and not getattr(args, "check_update", False):
             return
+
+    if getattr(args, "check_update", False):
+        res = env.check_for_updates(timeout=6.0)
+        print(res["msg"], flush=True)
+        if not args.url and not getattr(args, "split", None):
+            return
+
+    if getattr(args, "split", None):
+        u_l, u_r = args.split
+        p_l = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_l)) else None
+        p_r = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_r)) else None
+        res = players.play_split_screen(u_l, u_r, quality_name=args.quality, proxy_left=p_l, proxy_right=p_r)
+        config.drain_log()
+        print(f"分屏同看已启动：左={res['routes'][0]} ｜ 右={res['routes'][1]}", flush=True)
+        return
 
     if getattr(args, "queue_file", None):
         q_urls = positions.load_queue_urls(args.queue_file)

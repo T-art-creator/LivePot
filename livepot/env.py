@@ -431,3 +431,75 @@ def run_bench(timeout=4.0):
         mark = "✅" if r["ok"] else "⚠️"
         lines.append(f"- {mark} **{r['name']}**：{r['detail']}")
     return {"rows": rows, "total_ms": total_ms, "report": config.sanitize("\n".join(lines))}
+
+
+def _parse_semver(ver_str):
+    """解析 SemVer 版本字符串（如 'v3.1.0' -> (3, 1, 0)），便于准确比较新旧版本。"""
+    import re
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(ver_str or ""))
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def check_for_updates(current_version=None, timeout=5.0):
+    """非侵入式版本更新检查：优先查 GitHub Releases/Tags，自动回退国内直连 Gitee Tags（不阻塞启动）。"""
+    cur = str(current_version or config.VERSION).lstrip("vV")
+    cur_t = _parse_semver(cur)
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    sys_opener = urllib.request.build_opener()
+    gh_rel_page = "https://github.com/T-art-creator/LivePot/releases"
+    gt_rel_page = "https://gitee.com/Mr_Tangtang/LivePot/releases"
+
+    probes = [
+        ("github", "https://api.github.com/repos/T-art-creator/LivePot/releases/latest", sys_opener, gh_rel_page),
+        ("github", "https://api.github.com/repos/T-art-creator/LivePot/tags?per_page=10", sys_opener, gh_rel_page),
+        ("gitee", "https://gitee.com/api/v5/repos/Mr_Tangtang/LivePot/tags", no_proxy, gt_rel_page),
+    ]
+    for src, api_url, opener, fallback_url in probes:
+        try:
+            req = urllib.request.Request(
+                api_url,
+                headers={"User-Agent": config.UA, "Accept": "application/json"},
+            )
+            with opener.open(req, timeout=float(timeout)) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            latest_tag = ""
+            rel_url = fallback_url
+            if isinstance(data, dict) and data.get("tag_name"):
+                latest_tag = str(data["tag_name"]).strip()
+                rel_url = str(data.get("html_url") or fallback_url)
+            elif isinstance(data, list) and data:
+                names = [str(it.get("name") or "") for it in data if isinstance(it, dict)]
+                valid = [n for n in names if _parse_semver(n) > (0, 0, 0)]
+                if valid:
+                    latest_tag = max(valid, key=_parse_semver)
+            if latest_tag:
+                lat_clean = latest_tag.lstrip("vV")
+                has_upd = _parse_semver(lat_clean) > cur_t
+                msg = (
+                    f"发现新版本 v{lat_clean}（当前 v{cur}，来源：{src}）\n下载地址：{rel_url}"
+                    if has_upd
+                    else f"当前已是最新版本 v{cur}（远端最新 v{lat_clean}，来源：{src}）。"
+                )
+                return {
+                    "ok": True,
+                    "current": cur,
+                    "latest": lat_clean,
+                    "has_update": has_upd,
+                    "source": src,
+                    "release_url": rel_url,
+                    "msg": msg,
+                }
+        except Exception:
+            continue
+
+    return {
+        "ok": False,
+        "current": cur,
+        "latest": "",
+        "has_update": False,
+        "source": "",
+        "release_url": gh_rel_page,
+        "msg": f"暂时无法连接 GitHub / Gitee 检查更新（当前版本 v{cur}），请稍后重试。",
+    }

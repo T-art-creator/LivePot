@@ -382,7 +382,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "3.0.0")
+        self.assertEqual(LP.VERSION, "3.1.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -635,7 +635,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "3.0.0")
+        self.assertEqual(LP.VERSION, "3.1.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -1053,6 +1053,104 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
         # 3) _StreamProxyHandler.setup 覆盖存在（用于启用 TCP_NODELAY + 256KB 缓冲）
         self.assertIsNot(LP.netproxy._StreamProxyHandler.setup, __import__("http.server").server.BaseHTTPRequestHandler.setup)
+
+    def test_v310_bridge_server_health_play_cors_and_security(self):
+        import urllib.error as _uerr
+        import urllib.request as _ureq
+
+        received = []
+        srv = LP.BridgeServer(on_play=lambda p: received.append(p), port=0)
+        self.assertTrue(srv.start())
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}"
+            # 1) GET /health 返回正确版本与 CORS 头
+            req_h = _ureq.Request(f"{base}/health", headers={"Origin": "chrome-extension://abcdef123456"})
+            with LP._NO_PROXY_OPENER.open(req_h, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "chrome-extension://abcdef123456")
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["version"], "3.1.0")
+
+            # 2) POST /play 归一化 B站追踪链接并回调 on_play
+            payload = json.dumps({
+                "url": "https://www.bilibili.com/video/BV1GJ411x7h7/?spm_id_from=333.1007",
+                "quality": "1080P",
+                "translate": True,
+            }).encode("utf-8")
+            req_p = _ureq.Request(
+                f"{base}/play",
+                data=payload,
+                headers={"Content-Type": "application/json", "Origin": "chrome-extension://abcdef123456"},
+                method="POST",
+            )
+            with LP._NO_PROXY_OPENER.open(req_p, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                res = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(res["url"], "https://www.bilibili.com/video/BV1GJ411x7h7")
+                self.assertEqual(res["platform"], "bilibili")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["url"], "https://www.bilibili.com/video/BV1GJ411x7h7")
+            self.assertTrue(received[0]["translate"])
+
+            # 3) 安全边界：拒绝陌生外部网页 Origin (403)
+            req_evil = _ureq.Request(
+                f"{base}/play",
+                data=payload,
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+                method="POST",
+            )
+            with self.assertRaises(_uerr.HTTPError) as ctx:
+                LP._NO_PROXY_OPENER.open(req_evil, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            srv.stop()
+
+    def test_v310_split_screen_geometry_and_dispatch(self):
+        rects = LP.compute_split_rects((0, 0, 2560, 1392))
+        self.assertEqual(rects, [(0, 0, 1280, 1392), (1280, 0, 1280, 1392)])
+        rects_odd = LP.compute_split_rects((100, 40, 1921, 1080))
+        self.assertEqual(rects_odd[0][2] + rects_odd[1][2], 1821)
+        self.assertEqual(rects_odd[0][0], 100)
+        self.assertEqual(rects_odd[1][0], 100 + rects_odd[0][2])
+
+        snapped = []
+        with mock.patch.object(LP.players, "get_monitor_work_area", return_value=(0, 0, 1920, 1040)), \
+             mock.patch.object(LP.players, "_list_potplayer_hwnds", side_effect=[[], [101], [101, 202]]), \
+             mock.patch.object(LP.players, "play", side_effect=["huya-ffmpeg-pipe", "vod-dash-stream"]) as m_play, \
+             mock.patch.object(LP.players, "_snap_window_rect", side_effect=lambda hw, x, y, w, h: (snapped.append((hw, x, y, w, h)), True)[1]):
+            res = LP.play_split_screen("https://www.huya.com/660000", "https://www.bilibili.com/video/BV1GJ411x7h7", quality_name="1080P")
+        self.assertEqual(res["routes"], ["huya-ffmpeg-pipe", "vod-dash-stream"])
+        self.assertEqual(m_play.call_count, 2)
+        self.assertEqual(snapped, [(101, 0, 0, 960, 1040), (202, 960, 0, 960, 1040)])
+
+    def test_v310_semver_update_checker_and_extension_manifest(self):
+        self.assertEqual(LP._parse_semver("v3.1.0"), (3, 1, 0))
+        self.assertGreater(LP._parse_semver("v3.2.0"), LP._parse_semver("3.1.0"))
+
+        class _FakeResp:
+            def __init__(self, body): self._b = body
+            def read(self): return self._b
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=5):
+                return _FakeResp(json.dumps({"tag_name": "v3.2.0", "html_url": "https://github.com/T-art-creator/LivePot/releases/tag/v3.2.0"}).encode("utf-8"))
+
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            r = LP.check_for_updates(current_version="3.1.0", timeout=2.0)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["has_update"])
+        self.assertEqual(r["latest"], "3.2.0")
+
+        # 校验 Chrome/Edge Manifest V3 扩展清单与图标完整
+        ext_dir = ROOT / "browser-extension"
+        mf = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(mf["manifest_version"], 3)
+        self.assertIn("http://127.0.0.1:17866/*", mf["host_permissions"])
+        for fn in ("background.js", "popup.html", "popup.js", "icon16.png", "icon48.png", "icon128.png"):
+            self.assertTrue((ext_dir / fn).is_file(), f"缺少扩展文件：{fn}")
 
 
 if __name__ == "__main__":

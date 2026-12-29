@@ -6,11 +6,11 @@
 
 *虎牙 · B站 · 斗鱼 · 抖音 · YouTube · Twitch · 零转码无损录制 · 四平台弹幕 · 离线/LLM 双语实时翻译 · PotPlayer 画质与低延迟一键调优*
 
-[![Version](https://img.shields.io/badge/version-v3.0.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.0-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-50%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-53%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**使用手册**](使用说明.md) · [**更新日志**](CHANGELOG.md) · [**参与贡献**](CONTRIBUTING.md)
@@ -95,7 +95,8 @@ flowchart LR
 | **🎬 点播三模式 + 续播** | 默认 `stream`（本地 MPEG-DASH `.mpd` 极速秒开且可拖进度条；若本地已有缓存 `<1ms` 自动走本地文件并启用 PotPlayer 续播）；可选 `cache`（8线程离线缓存 + 跨次续播 + 自动导 `.srt`）与 `pipe` 兜底 |
 | **🌐 多语实时翻译字幕** | 支持英 / 日 / 韩 / 自动源语；启动前 `<5ms` 探测 CUDA 12 缺库防崩、优先离线直载本地 Whisper 模型（CPU 自动 8 线程提速 ~32%）+ 内存缓存与后台预热（热启 **`0.0ms`**）+ 四级翻译回退（Ollama→API→Argos离线→仅英文）；500 条历史搜索与 `.srt`/`.txt` 一键导出 |
 | **💬 四平台弹幕与无损录播** | B站 / 抖音 / 斗鱼（零依赖 WSS）/ 虎牙 直播弹幕右侧浮窗（关键词/`/正则/` 屏蔽 + 防刷屏 + 64位点击穿透 + 全屏 `250ms` 置顶保活）；一键 `ffmpeg -c copy` 零转码录制断电安全 `.ts`/`.mp4`，同时开弹幕自动生成同名 PotPlayer 原生滚动 `.ass` |
-| **🖥️ 现代桌面体验与工具链** | Windows 11 Per-Monitor DPI v2 + 原生深色标题栏 + 深色/浅色一键瞬切（`Ctrl+D`）；系统托盘 + 全局热键 `Ctrl+Alt+P`；收藏开播雷达与后台上线弹窗提醒；`--doctor`（16项体检）、`--bench`（7线路测速）、`--stats` 统计 |
+| **浏览器一键发送 & 分屏同看** | 附带 Chrome/Edge Manifest V3 扩展（`browser-extension/`）+ 本机回环唤起桥 `127.0.0.1:17866`，逛网页点图标或右键链接**免复制粘贴**直发 PotPlayer；内置「📺 分屏」（`--split URL1 URL2`）一键双开主副舞台自动左右 50% 贴边对齐 |
+| **🖥️ 现代桌面体验与工具链** | Windows 11 Per-Monitor DPI v2 + 原生深色标题栏 + 深色/浅色一键瞬切（`Ctrl+D`）；系统托盘 + 全局热键 `Ctrl+Alt+P`；收藏开播雷达与后台上线弹窗提醒；`--doctor`（16项体检）、`--bench`（7线路测速）、`--stats` 统计、`--check-update` 双源检查更新 |
 
 ---
 
@@ -164,6 +165,8 @@ python LivePot.pyw --tune-pot restore
 | `--record [PATH]` | 零转码（`-c copy`）录制当前直播到 `.ts`（配 `--record-mp4` 自动无损封 `.mp4`） |
 | `--part N` / `--auto-next` / `--part-end M` | B 站多 P 视频与番剧选集及自动连播 |
 | `--queue-file FILE` | 跨平台链接清单顺序连播 |
+| `--split URL1 URL2` | 赛事双视角左右分屏同看：同时拉起两个 PotPlayer 并自动按工作区左右 50% 对齐 |
+| `--check-update` | 检查 GitHub / Gitee 是否有新版本发布 |
 | `--doctor` / `--bench` / `--diagnose` / `--stats` | 16 项环境体检 / 7 线路毫秒测速 / 硬件带宽脱敏诊断 / 观看与磁盘统计 |
 | `--check-login` / `--clean-cache` | 验证 B 站大会员 Cookie / 清理点播缓存 |
 | `--export-favs FILE` / `--import-favs FILE` | 收藏 JSON/TXT 批量备份与导入去重 |
@@ -214,7 +217,7 @@ powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip   # 轻�
 
 ## 本地测试与隐私承诺
 
-- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（50 项零网络依赖离线单测 + GitHub Actions Windows CI）。
+- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（53 项零网络依赖离线单测 + GitHub Actions Windows CI）。
 - **隐私与安全**：`cookies.txt` / `config.json` / `favorites.json` / `history.json` / `run.log` 全部被 `.gitignore` 屏蔽，日志自动脱敏签名与 Cookie；软件无任何遥测、无云端上报。
 - **许可证**：MIT（见 [LICENSE](LICENSE)）。`huya.py` 签名算法移植自 [streamlink](https://github.com/streamlink/streamlink)（BSD-2-Clause）。ffmpeg 与 PotPlayer 不由本项目分发。
 - **免责声明**：本工具仅用于个人本地观影体验优化，不提供任何内容源，也不绕过平台付费或版权限制，请遵守各平台服务条款与当地法律法规。

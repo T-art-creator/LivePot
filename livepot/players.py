@@ -589,13 +589,74 @@ def _download_vod(url, quality_name, proxy=None, dest=None, stall_timeout=45.0):
         return dest
 
 
-def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None):
+def get_monitor_work_area():
+    """读取主显示器可用工作区 (left, top, right, bottom)（自动避开任务栏）。"""
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                if (rect.right - rect.left) >= 640 and (rect.bottom - rect.top) >= 400:
+                    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+    return (0, 0, 1920, 1040)
+
+
+def compute_split_rects(work_area):
+    """按工作区 (left, top, right, bottom) 精确切出左/右各 50% 的 (x, y, w, h) 坐标。"""
+    left, top, right, bottom = [int(v) for v in work_area]
+    total_w = max(640, right - left)
+    total_h = max(400, bottom - top)
+    half_w = total_w // 2
+    return [
+        (left, top, half_w, total_h),
+        (left + half_w, top, total_w - half_w, total_h),
+    ]
+
+
+def _list_potplayer_hwnds():
+    """枚举当前所有可见 PotPlayer 顶层窗口句柄集合。"""
+    if os.name != "nt":
+        return []
+    out = []
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if "PotPlayer" in cls.value:
+                    out.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def _snap_window_rect(hwnd, x, y, w, h):
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+        # SWP_NOZORDER(0x0004) | SWP_SHOWWINDOW(0x0040)
+        return bool(user32.SetWindowPos(int(hwnd), 0, int(x), int(y), int(w), int(h), 0x0044))
+    except Exception:
+        return False
+
+
+def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
     """点播极速秒开模式：已缓存优先零等待本地续播，未缓存走本地 MPEG-DASH .mpd / HTTP Range 代理（~2~3s 秒开且可拖动）。"""
     dest = positions._cache_file(url, quality_name or "best")
     has_part = any(dest.parent.glob(f"{dest.stem}*.part")) if dest.parent.exists() else False
     if dest.exists() and dest.stat().st_size >= 1024 and not has_part:
         config.log(f"命中本地完整缓存：{dest.name}，秒开本地文件并启用 PotPlayer 续播。")
-        return _play_vod_cache(url, quality_name, proxy, on_done, force=True, on_error=on_error)
+        return _play_vod_cache(url, quality_name, proxy, on_done, force=True, on_error=on_error, allow_reuse=allow_reuse)
 
     def _run():
         try:
@@ -649,7 +710,7 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None)
         )
         v_desc = f"{v_fmt.get('height') or '?'}P {v_fmt.get('vcodec') or ''}".strip()
         config.log(f"极速秒开就绪（{time.monotonic() - t0:.2f}s，{v_desc}），交给 PotPlayer 播放（进度条可拖动）")
-        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=True)
+        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse)
         if not superseded:
             config.log("播放结束。")
             if on_done:
@@ -660,7 +721,7 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None)
     return "vod-dash-stream"
 
 
-def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None):
+def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on_error=None, allow_reuse=True):
     """点播缓存模式：先落盘，再用 PotPlayer 打开文件（可拖可续播）。"""
 
     def _run():
@@ -721,7 +782,7 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
             start_sec=(saved / 1000.0) if saved > 5000 else 0.0,
         )
         config.log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
-        superseded = _launch_and_wait_potplayer(str(dest), allow_reuse=True)
+        superseded = _launch_and_wait_potplayer(str(dest), allow_reuse=allow_reuse)
         pos = positions._pot_saved_ms(dest)
         if pos > 5000:
             config.log(f"看到 {positions._fmt_ms(pos)}，已记录，下次同档重播会继续。")
@@ -799,7 +860,7 @@ def _download_douyin(play_url, dest, duration_ms=0):
     return dest
 
 
-def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
+def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
     """抖音视频：浏览器抓直链 → 本地流代理 → PotPlayer（可拖进度条、不用等下载）。"""
 
     def _run():
@@ -837,7 +898,7 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
         )
         config.log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
         started = time.time()
-        superseded = _launch_and_wait_potplayer(local, allow_reuse=True)
+        superseded = _launch_and_wait_potplayer(local, allow_reuse=allow_reuse)
         if not superseded:
             if time.time() - started < 5:
                 config.log("PotPlayer 很快就退出了：直链可能已过期，重新点一次播放即可（每次都会重新取链）。")
@@ -949,7 +1010,7 @@ def _play_ytdlp(url, proxy, on_done=None, quality_name=None):
     return "ytdlp-direct"
 
 
-def play(url, quality_name, proxy=None, on_done=None, on_error=None):
+def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
     """按优先级尝试播放，返回最终使用的路线字符串。失败抛异常。"""
     if not config.POTPLAYER:
         raise RuntimeError("未找到 PotPlayer，请确认安装路径或写入 config.json。")
@@ -987,14 +1048,14 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
     if router.is_vod(url):
         if platform == "douyin" and config.douyin_mod is not None:
             try:
-                return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error))
+                return _finish_play(_play_douyin(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
             except Exception as exc:
                 config.log(f"抖音直取失败（{exc}），改走 yt-dlp。")
         mode = str(config._load_config().get("vod_mode") or "stream").lower()
         if mode == "stream":
-            return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error))
+            return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
         if mode == "cache":
-            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error))
+            return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
         try:
             return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
         except Exception as exc:
@@ -1019,3 +1080,41 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
         except Exception as exc:
             config.log(f"streamlink 失败：{exc}，改用 yt-dlp 兜底。")
             return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+
+
+def play_split_screen(url_left, url_right, quality_name="smart",
+                      proxy_left=None, proxy_right=None, wait_snap_sec=7.0):
+    """赛事双视角左右分屏同看：拉起两个独立 PotPlayer 窗口并自动精确左右 50% 贴边对齐。"""
+    u1 = router.normalize_url((url_left or "").strip())
+    u2 = router.normalize_url((url_right or "").strip())
+    if not u1 or not u2:
+        raise ValueError("左右分屏需要提供两条有效链接。")
+    work_area = get_monitor_work_area()
+    rects = compute_split_rects(work_area)
+    known = set(_list_potplayer_hwnds())
+    routes = []
+
+    def _wait_new_hwnd(timeout_sec):
+        deadline = time.monotonic() + float(timeout_sec)
+        while time.monotonic() < deadline:
+            cur = _list_potplayer_hwnds()
+            for hw in cur:
+                if hw not in known:
+                    known.add(hw)
+                    return hw
+            time.sleep(0.15)
+        return 0
+
+    for idx, (u, px, rect) in enumerate(((u1, proxy_left, rects[0]), (u2, proxy_right, rects[1]))):
+        side = "左屏" if idx == 0 else "右屏"
+        if px is None and router.needs_proxy(u):
+            px = config.DEFAULT_PROXY
+        r = play(u, quality_name, px, allow_reuse=False)
+        routes.append(r)
+        hw = _wait_new_hwnd(wait_snap_sec)
+        if hw:
+            _snap_window_rect(hw, *rect)
+            config.log(f"分屏对齐完成（{side}）：{rect[2]}x{rect[3]} @ ({rect[0]}, {rect[1]})")
+        else:
+            config.log(f"分屏已启动（{side}，等待窗口就绪超时，可手动 Win+方向键贴边）。")
+    return {"routes": routes, "rects": rects, "work_area": work_area}

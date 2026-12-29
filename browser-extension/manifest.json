@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "LivePot — 一键发往 PotPlayer",
+  "short_name": "LivePot",
+  "version": "3.1.0",
+  "description": "浏览虎牙 / B站 / 斗鱼 / 抖音 / YouTube / Twitch 时，一键把当前直播间或视频发往本机 LivePot（PotPlayer 硬件解码 + 实时翻译 + 弹幕）。",
+  "permissions": [
+    "activeTab",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:17866/*"
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "action": {
+    "default_title": "用 LivePot (PotPlayer) 播放当前页",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

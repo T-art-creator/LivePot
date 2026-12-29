@@ -6,11 +6,11 @@
 
 *Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Lossless `-c copy` Recording · 4-Platform Live Danmaku · Offline/LLM Bilingual Captions · 1-Click PotPlayer GPU & Low-Latency Tuner*
 
-[![Version](https://img.shields.io/badge/version-v3.0.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.0-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.en.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-50%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-53%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
@@ -140,6 +140,8 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 | `--record [PATH]` | Lossless (`ffmpeg -c copy`) live `.ts` recording (`--record-mp4` for lossless `.mp4`) |
 | `--part N` / `--auto-next` / `--part-end M` | Bilibili multi-P & bangumi episode selection and auto-advance |
 | `--queue-file FILE` | Sequentially play a mixed cross-platform playlist |
+| `--split URL1 URL2` | Side-by-side esports dual-view: launches two PotPlayer windows snapped 50%/50% across monitor work area |
+| `--check-update` | Check GitHub / Gitee for a newer LivePot release |
 | `--doctor` / `--bench` / `--diagnose` / `--stats` | 16-item health check / 7-route latency bench / hardware report / storage stats |
 | `--check-login` / `--clean-cache` | Verify Bilibili premium cookie / clean media cache |
 | `--export-favs FILE` / `--import-favs FILE` | Backup & deduplicated batch import of favorites (JSON/TXT) |
@@ -149,7 +151,7 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 ## Build Portable Bundles & Run Tests
 
 ```powershell
-# Run 50 zero-network offline unit tests
+# Run 53 zero-network offline unit tests
 python -X utf8 -m unittest discover -s tests -v
 
 # Build Windows portable zip bundles
