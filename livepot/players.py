@@ -200,15 +200,22 @@ def _play_huya(url, quality_name, proxy, on_done=None):
     config.log(f"虎牙线路 {stream['cdn']}，画质 {stream['quality']}，开始取流…")
 
     def _run():
+        low_lat = bool(config._ui_cfg().get("live_low_latency", True))
+        ff_flags = "+nobuffer+genpts" if low_lat else "+genpts"
         cmd = [
             config.FFMPEG, "-hide_banner", "-loglevel", "warning",
             "-rw_timeout", "20000000",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-            "-fflags", "+genpts",
+            "-fflags", ff_flags,
+        ]
+        if low_lat:
+            cmd += ["-flags", "low_delay", "-probesize", "524288", "-analyzeduration", "500000"]
+        cmd += [
             "-user_agent", config.UA, "-referer", url,
             "-i", flv_url,
             "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-            "-muxdelay", "0.2", "-muxpreload", "0.2",
+            "-muxdelay", "0.1" if low_lat else "0.2",
+            "-muxpreload", "0.1" if low_lat else "0.2",
             "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
         ]
         transport = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -238,11 +245,14 @@ def _play_huya(url, quality_name, proxy, on_done=None):
 def _play_streamlink(url, quality_name, proxy, on_done=None, on_error=None):
     # 传入 --player-args "/new {playerinput}"：防止 PotPlayer 单实例模式(AllowMultiple=0)
     # 把标准输入占位符 "-" 转发给已有实例导致弹窗「无法找到该文件 [-]」
+    low_lat = bool(config._ui_cfg().get("live_low_latency", True))
     cmd = [sys.executable, "-m", "streamlink", url, quality_name,
            "--player", config.POTPLAYER,
            "--player-args", "/new {playerinput}",
            "--stream-segment-threads", "4", "--ringbuffer-size", "32M",
            "--retry-open", "3", "--retry-streams", "2"]
+    if low_lat:
+        cmd += ["--hls-live-edge", "2"]
     cmd += quality._streamlink_common(proxy, url)
     if proxy:
         config.log(f"走代理 {proxy}。")

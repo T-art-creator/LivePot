@@ -26,6 +26,7 @@ import caption_window
 import danmaku
 import douyin
 import live_radar
+import potplayer_tuner
 import recorder
 import win_tray
 
@@ -381,7 +382,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "2.3.0")
+        self.assertEqual(LP.VERSION, "3.0.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -634,7 +635,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "2.3.0")
+        self.assertEqual(LP.VERSION, "3.0.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -938,6 +939,120 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
                             if isinstance(ref, ast.Name) and ref.id == ex_name and ex_name not in bound_args:
                                 bad_lambdas.append((sub.lineno, ex_name))
         self.assertEqual(bad_lambdas, [], f"发现 Python 3 异常自由变量闭包隐患：{bad_lambdas}")
+
+    def test_v300_potplayer_tuner_ini_utf16_patch_backup_and_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = pathlib.Path(td)
+            fake_exe = pdir / "PotPlayerMini64.exe"
+            fake_exe.write_bytes(b"MZ")
+            ini = pdir / "PotPlayerMini64.ini"
+            orig_text = (
+                "[RememberFiles]\r\n"
+                "0=12345=E:\\Videos\\keep_me.mp4\r\n"
+                "[Settings]\r\n"
+                "D3DFullScreenUi=1\r\n"
+                "RememberPosition=0\r\n"
+                "VideoRen2=10\r\n"
+                "PreviewThumbnail=1\r\n"
+                "[ExtCodec\\0000]\r\n"
+                "Name=LAV Video Decoder\r\n"
+            )
+            ini.write_bytes(orig_text.encode("utf-16"))
+            bdir = pdir / "bak"
+            bdir.mkdir()
+
+            with mock.patch.object(potplayer_tuner, "_read_lav_reg", return_value=None), \
+                 mock.patch.object(potplayer_tuner, "_write_lav_reg", return_value=[]), \
+                 mock.patch.object(potplayer_tuner, "_is_potplayer_running", return_value=False):
+                res = potplayer_tuner.apply_preset("lowlatency", pot_exe=str(fake_exe), backup_dir=bdir)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["live_low_latency"])
+            self.assertTrue((pdir / "PotPlayerMini64.ini.livepot.orig.bak").is_file())
+
+            # 必须完整保留 UTF-16LE BOM 与 [RememberFiles] 段落
+            new_raw = ini.read_bytes()
+            self.assertTrue(new_raw.startswith(b"\xff\xfe"))
+            new_txt = new_raw.decode("utf-16")
+            self.assertIn("0=12345=E:\\Videos\\keep_me.mp4", new_txt)
+            self.assertIn("D3DFullScreenUi=0", new_txt)
+            self.assertIn("RememberPosition=1", new_txt)
+            self.assertIn("PreviewThumbnail=0", new_txt)
+            self.assertIn("VideoRen2=10", new_txt)  # 未触碰用户渲染器
+
+            # 一键还原应完整恢复原始 INI 内容（mock 注册表避免单测触碰宿主机真实 HKCU\Software\LAV）
+            with mock.patch.object(potplayer_tuner, "_restore_lav_reg", return_value=0) as m_rest_reg:
+                rest = potplayer_tuner.restore_backup(pot_exe=str(fake_exe), backup_dir=bdir)
+            self.assertTrue(rest["ok"])
+            self.assertTrue(rest["restored_ini"])
+            self.assertGreaterEqual(m_rest_reg.call_count, 1)
+            self.assertEqual(ini.read_bytes().decode("utf-16"), orig_text)
+
+    def test_v300_potplayer_tuner_scoring_rtx_and_presets(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = pathlib.Path(td)
+            fake_exe = pdir / "PotPlayerMini64.exe"
+            fake_exe.write_bytes(b"MZ")
+            ini = pdir / "PotPlayerMini64.ini"
+            ini.write_bytes("[Settings]\r\nD3DFullScreenUi=0\r\nRememberPosition=1\r\nVideoRen2=16\r\n".encode("utf-16"))
+
+            def _fake_reg_bad(sub):
+                if "Video" in sub:
+                    return {}  # HWAccel=0 (CPU 软解)
+                if "Splitter" in sub:
+                    return {"NetworkAnalysisDuration": 10000, "QueueMaxSize": 500, "QueueMaxPackets": 350}
+                return None
+
+            with mock.patch.object(potplayer_tuner, "_read_lav_reg", side_effect=_fake_reg_bad), \
+                 mock.patch.object(potplayer_tuner, "_is_potplayer_running", return_value=False):
+                bad_info = potplayer_tuner.inspect_potplayer(
+                    pot_exe=str(fake_exe), gpu_name="NVIDIA GeForce RTX 4050 Laptop GPU", backup_dir=pdir
+                )
+            self.assertEqual(bad_info["score"], 50)
+            self.assertTrue(bad_info["rtx_vsr_capable"])
+            self.assertIn("50 / 100", potplayer_tuner.format_report(bad_info))
+
+            def _fake_reg_good(sub):
+                if "Video" in sub:
+                    return {"HWAccel": 5}
+                if "Splitter" in sub:
+                    return {"NetworkAnalysisDuration": 800, "QueueMaxSize": 256, "QueueMaxPackets": 250}
+                return None
+
+            with mock.patch.object(potplayer_tuner, "_read_lav_reg", side_effect=_fake_reg_good), \
+                 mock.patch.object(potplayer_tuner, "_is_potplayer_running", return_value=False):
+                good_info = potplayer_tuner.inspect_potplayer(
+                    pot_exe=str(fake_exe), gpu_name="NVIDIA GeForce RTX 4050 Laptop GPU", backup_dir=pdir
+                )
+            self.assertEqual(good_info["score"], 100)
+            self.assertEqual(set(potplayer_tuner.PRESETS.keys()), {"balanced", "lowlatency", "quality"})
+
+    def test_v300_low_latency_streamlink_and_netproxy_nodelay(self):
+        # 1) potplayer_tuner 已导出在 livepot.__all__
+        self.assertIn("potplayer_tuner", LP.__all__)
+        self.assertIsNotNone(LP.potplayer_tuner)
+
+        # 2) _play_streamlink 在 live_low_latency=True 时注入 --hls-live-edge 2，关闭时不注入
+        cmds = []
+
+        class _DummyProc:
+            pid = 54321
+            stdout = iter([])
+            returncode = 0
+            def wait(self): return 0
+
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: (cmds.append(cmd), _DummyProc())[1]), \
+             mock.patch.object(LP.config, "_ui_cfg", return_value={"live_low_latency": True}):
+            LP._play_streamlink("https://live.bilibili.com/6", "best", None)
+        self.assertIn("--hls-live-edge", cmds[-1])
+        self.assertEqual(cmds[-1][cmds[-1].index("--hls-live-edge") + 1], "2")
+
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: (cmds.append(cmd), _DummyProc())[1]), \
+             mock.patch.object(LP.config, "_ui_cfg", return_value={"live_low_latency": False}):
+            LP._play_streamlink("https://live.bilibili.com/6", "best", None)
+        self.assertNotIn("--hls-live-edge", cmds[-1])
+
+        # 3) _StreamProxyHandler.setup 覆盖存在（用于启用 TCP_NODELAY + 256KB 缓冲）
+        self.assertIsNot(LP.netproxy._StreamProxyHandler.setup, __import__("http.server").server.BaseHTTPRequestHandler.setup)
 
 
 if __name__ == "__main__":

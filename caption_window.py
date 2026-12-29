@@ -1084,7 +1084,11 @@ class CaptionWindow:
             else:
                 w = min(1160, max(640, int(sw * 0.72)))
             w = max(360, min(w, sw))
-            h = min(sh, max(130, self._font_size * 4 + 36))
+            try:
+                dpi_scale = max(1.0, float(self.win.winfo_fpixels("1i")) / 96.0)
+            except Exception:
+                dpi_scale = 1.0
+            h = min(sh, max(int(140 * dpi_scale), int((self._font_size * 4.8 + 48) * dpi_scale)))
             try:
                 px = int(x) if x is not None else max(0, (sw - w) // 2)
             except (TypeError, ValueError):

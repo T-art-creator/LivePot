@@ -61,6 +61,7 @@ hiddenimports = [
     "live_radar",
     "danmaku",
     "recorder",
+    "potplayer_tuner",
     "qrcode",
     "PIL.Image",
     "PIL.ImageTk",

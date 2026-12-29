@@ -2,6 +2,24 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.0.0] — 2026-12-29
+
+### 里程碑：PotPlayer 画质/硬解/低延迟调优引擎 + 传输层降延迟 + 开源旗舰门面
+- **PotPlayer 极客画质、硬解与低延迟一键调优引擎（`potplayer_tuner.py` + GUI「🎛 播放器调优」+ CLI `--tune-pot`）**：
+  - 自动体检 `PotPlayerMini64.ini`（严格保留 UTF-16LE BOM 编码，外科手术式仅改 `[Settings]`，绝不触碰 `[RememberFiles]`）、`LAV Filters`（Video Decoder / Splitter Source）、`madVR` 与本机 GPU，输出 0~100 体检评分与逐项诊断；
+  - 提供三套安全预设：`balanced`（均衡推荐：开启 LAV **D3D11 GPU 硬解**释放 CPU、网络探流从 10,000ms 降至 **800ms**、256MB 抗抖动缓冲）、`lowlatency`（电竞低延迟：500ms 探流 + 禁用悬浮缩略图探测 + 低延迟直播管道）与 `quality`（影院 4K/HDR：512MB 大队列防掉帧）；
+  - 首次修改自动永久备份 `PotPlayerMini64.ini.livepot.orig.bak` 与 `cache/lav_orig_backup.json`，随时一键还原；内置 NVIDIA RTX Video Super Resolution / D3D11 HDR 3 步开启指南。
+- **LivePot 传输层再降延迟与抗抖动（`livepot/netproxy.py` + `livepot/players.py` + `livepot/env.py`）**：
+  - 本地流代理客户端 Socket 启用 `TCP_NODELAY`（消除 Windows 40ms Nagle 攒包延迟）+ `256KB SO_SNDBUF` + `128KB` 分块吞吐；
+  - 虎牙管道与 `streamlink` 直播接入 `live_low_latency`（`-fflags +nobuffer+genpts -flags low_delay -probesize 524288 -analyzeduration 500000` 与 `--hls-live-edge 2`，全程恪守 `-c copy` 零转码且 `huya.py` 零改动）；
+  - 后台静默刷新 `env.json` 时不再刷屏输出日志。
+- **高 DPI 布局精修（`livepot/gui.py` + `caption_window.py` + `danmaku.py`）**：
+  - 主窗默认尺寸升级为 `1120x780`（`minsize 960x680`）、弹幕窗默认宽 `400px`、字幕窗高度按实测 DPI 缩放因子动态适配，彻底消除 150%/200% 缩放屏下按钮与双行字幕裁切。
+- **GitHub 开源旗舰包装与全量验证**：
+  - 新增 4 张无隐私高 DPI 实机界面截图（`docs/screenshots/main_dark.png`、`main_light.png`、`tuner_dark.png`、`overlays_demo.png`）；
+  - 全面升级双语 `README.md` / `README.en.md`（徽章、竞品对比表、Mermaid 架构图、截图画廊、调优指南与 FAQ），新增 `CONTRIBUTING.md`；
+  - CI 与打包脚本纳入 `potplayer_tuner.py`（全功能版与轻量版均支持），离线单元测试扩充至 **50 项**，重打 `v3.0.0` 双版便携 zip 并通过 12 项冻结冒烟验证。
+
 ## [2.3.0] — 2026-12-29
 
 ### 粘贴播放全链路再提速（消灭 7 处实测卡顿与静默假死）

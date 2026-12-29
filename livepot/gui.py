@@ -196,8 +196,8 @@ def run_gui(force_new=False):
     dpi_mode = theme.enable_high_dpi()
     root = tk.Tk()
     root.title(f"{config.APP_TITLE}  v{config.VERSION}")
-    root.geometry("860x760")
-    root.minsize(760, 660)
+    root.geometry("1120x780")
+    root.minsize(960, 680)
 
     # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
     if not force_new:
@@ -290,6 +290,8 @@ def run_gui(force_new=False):
     vod_box.pack(side="left", padx=(0, 6))
     diag_btn = ttk.Button(opt, text="检测本机配置")
     diag_btn.pack(side="right")
+    tune_pot_btn = ttk.Button(opt, text="🎛 播放器调优")
+    tune_pot_btn.pack(side="right", padx=(0, 6))
 
     # --- 画质列表（含 B站多P/番剧选集行）---
     qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=8)
@@ -461,6 +463,114 @@ def run_gui(force_new=False):
         except Exception:
             pass
         config.log(f"界面主题已切换为：{'深色模式' if cur_theme['name'] == 'dark' else '浅色模式'}（DPI={dpi_mode}）。")
+
+    def _open_pot_tuner_dialog():
+        if config.potplayer_tuner is None:
+            messagebox.showwarning("播放器调优", "未加载 potplayer_tuner 模块。", parent=root)
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("PotPlayer 画质、硬解与低延迟调优中心")
+        dlg.geometry("780x620")
+        dlg.transient(root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        gpu_name = ((env.probe_env(force=False, with_speed=False).get("hardware") or {}).get("gpu") or "")
+        score_var = tk.StringVar(value="正在体检 PotPlayer 配置…")
+        ttk.Label(frm, textvariable=score_var, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(0, 6))
+
+        rep_txt = tk.Text(frm, height=16, wrap="word", font=("Microsoft YaHei UI", 9))
+        rep_txt.pack(fill="both", expand=True, pady=(0, 8))
+
+        cur_preset_var = tk.StringVar(value=str(config._ui_cfg().get("pot_preset") or "balanced"))
+        preset_frame = ttk.LabelFrame(frm, text="一键安全调优预设（首次自动永久备份原版配置，随时可一键还原）", padding=8)
+        preset_frame.pack(fill="x", pady=(0, 8))
+        preset_btns = ttk.Frame(preset_frame)
+        preset_btns.pack(fill="x")
+
+        latest_info = {"data": None}
+
+        def _refresh_report():
+            info = config.potplayer_tuner.inspect_potplayer(
+                pot_exe=config.POTPLAYER, gpu_name=gpu_name, backup_dir=config.CACHE_DIR
+            )
+            latest_info["data"] = info
+            score_var.set(
+                f"PotPlayer 性能与画质体检：{info['score']} / 100  ·  "
+                f"硬解：{info['lav_hwaccel_label']}  ·  渲染器：{info['video_renderer_label']}"
+            )
+            rep_txt.config(state="normal")
+            rep_txt.delete("1.0", "end")
+            rep_txt.insert("1.0", config.potplayer_tuner.format_report(info))
+            rep_txt.config(state="disabled")
+
+        def _apply(pkey):
+            info = latest_info.get("data") or {}
+            if info.get("potplayer_running"):
+                if not messagebox.askyesno(
+                    "PotPlayer 正在运行",
+                    "检测到 PotPlayer 正在运行。为了避免 PotPlayer 退出时覆盖刚写入的 INI 配置，\n"
+                    "建议先关闭 PotPlayer 再应用调优。\n\n是否仍要立即写入？",
+                    parent=dlg,
+                ):
+                    return
+            try:
+                res = config.potplayer_tuner.apply_preset(
+                    pkey, pot_exe=config.POTPLAYER, backup_dir=config.CACHE_DIR
+                )
+                ucfg = config._ui_cfg()
+                ucfg["live_low_latency"] = res["live_low_latency"]
+                ucfg["pot_preset"] = pkey
+                config._save_ui_cfg(ucfg)
+                cur_preset_var.set(pkey)
+                config.log(f"PotPlayer 调优已应用：{res['preset_name']}（更新 {len(res['changes'])} 项）")
+                _refresh_report()
+                msg = f"已应用「{res['preset_name']}」\n共更新 {len(res['changes'])} 项配置，原版配置已安全备份。"
+                if res.get("potplayer_running"):
+                    msg += "\n\n请重启 PotPlayer 以生效。"
+                messagebox.showinfo("调优完成", msg, parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("调优失败", str(exc), parent=dlg)
+
+        def _restore():
+            if not messagebox.askyesno("还原原版配置", "确认还原首次调优前的原版 PotPlayerMini64.ini 与 LAV 注册表配置吗？", parent=dlg):
+                return
+            res = config.potplayer_tuner.restore_backup(
+                pot_exe=config.POTPLAYER, backup_dir=config.CACHE_DIR
+            )
+            config.log(res["msg"])
+            _refresh_report()
+            if res.get("ok"):
+                messagebox.showinfo("已还原", res["msg"], parent=dlg)
+            else:
+                messagebox.showwarning("提示", res["msg"], parent=dlg)
+
+        def _copy_guide():
+            g = (latest_info.get("data") or {}).get("rtx_guide") or ""
+            if g:
+                try:
+                    root.clipboard_clear()
+                    root.clipboard_append(g)
+                    status_var.set("已复制 PotPlayer RTX 超分辨率 3 步指南到剪贴板")
+                except Exception:
+                    pass
+
+        ttk.Button(preset_btns, text="⚖️ 均衡推荐（D3D11硬解+800ms）",
+                   command=lambda: _apply("balanced")).pack(side="left", padx=(0, 6))
+        ttk.Button(preset_btns, text="⚡ 电竞直播低延迟（500ms）",
+                   command=lambda: _apply("lowlatency")).pack(side="left", padx=(0, 6))
+        ttk.Button(preset_btns, text="🎬 影院 4K 高画质（512MB缓冲）",
+                   command=lambda: _apply("quality")).pack(side="left")
+
+        bot = ttk.Frame(frm)
+        bot.pack(fill="x")
+        ttk.Button(bot, text="↩ 还原原版配置", command=_restore).pack(side="left")
+        ttk.Button(bot, text="📋 复制 RTX 超分 3 步指南", command=_copy_guide).pack(side="left", padx=(6, 0))
+        ttk.Button(bot, text="关闭", command=dlg.destroy).pack(side="right")
+
+        _refresh_report()
+        theme.apply_theme(root, cur_theme["name"], style=style)
 
     def _show_watch_stats():
         st = positions.compute_watch_stats()
@@ -2110,6 +2220,7 @@ def run_gui(force_new=False):
     check_login_btn.config(command=_check_login)
     qr_btn.config(command=_qr_login)
     diag_btn.config(command=_do_diagnose)
+    tune_pot_btn.config(command=_open_pot_tuner_dialog)
     add_btn.config(command=_add_favorite)
     play_fav_btn.config(command=_play_favorite)
     radar_btn.config(command=_check_fav_live_status)

@@ -116,7 +116,7 @@ def _refresh_env_async(with_speed=True):
     def _bg():
         global _ENV_REFRESHING
         try:
-            probe_env(force=True, with_speed=with_speed)
+            probe_env(force=True, with_speed=with_speed, silent=True)
         except Exception:
             pass
         finally:
@@ -126,7 +126,7 @@ def _refresh_env_async(with_speed=True):
     threading.Thread(target=_bg, name="LivePot-Env-Refresh", daemon=True).start()
 
 
-def probe_env(force=False, with_speed=True):
+def probe_env(force=False, with_speed=True, silent=False):
     """探测硬件 + 带宽，缓存到 env.json（6 小时）。非强制调用走 Stale-While-Revalidate，绝不阻塞起播。"""
     now = time.time()
     if not force and _ENV_CACHE["data"]:
@@ -155,7 +155,8 @@ def probe_env(force=False, with_speed=True):
         _ENV_CACHE.update(t=0.0, data=fallback)
         _refresh_env_async(with_speed=with_speed)
         return fallback
-    config.log("探测本机硬件与网络带宽（约 5~10 秒）…")
+    if not silent:
+        config.log("探测本机硬件与网络带宽（约 5~10 秒）…")
     hw = _ps_json(HARDWARE_PS) or {}
     speed = measure_speed() if with_speed else None
     data = {"_ts": now, "hardware": hw, "speed": speed}

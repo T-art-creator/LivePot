@@ -1806,7 +1806,7 @@ class DanmakuOverlay:
         parent=None,
         font_size=13,
         opacity=0.78,
-        width=360,
+        width=400,
         height=440,
         x=None,
         y=None,

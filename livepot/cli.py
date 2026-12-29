@@ -73,6 +73,9 @@ def cli_main():
                         help="从文本文件读取多个链接按顺序依次连播（支持跨平台点播/分享文案）")
     parser.add_argument("--stats", action="store_true",
                         help="输出收藏数、最近播放分布与缓存/录制存储占用统计后退出")
+    parser.add_argument("--tune-pot", nargs="?", const="status",
+                        choices=["status", "balanced", "lowlatency", "quality", "restore"],
+                        help="PotPlayer 画质/硬解/低延迟调优：status 体检 / balanced 均衡 / lowlatency 电竞低延迟 / quality 影院高画质 / restore 还原原版")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -113,7 +116,48 @@ def cli_main():
     if getattr(args, "stats", False):
         st = positions.compute_watch_stats()
         print(st["report"], flush=True)
-        if not args.url and not getattr(args, "queue_file", None):
+        if not args.url and not getattr(args, "queue_file", None) and not getattr(args, "tune_pot", None):
+            return
+
+    if getattr(args, "tune_pot", None):
+        if config.potplayer_tuner is None:
+            print("未加载 potplayer_tuner 模块。", flush=True)
+            sys.exit(2)
+        act = args.tune_pot
+        gpu = ((env.probe_env(force=False, with_speed=False).get("hardware") or {}).get("gpu") or "")
+        if act == "status":
+            info = config.potplayer_tuner.inspect_potplayer(
+                pot_exe=config.POTPLAYER, gpu_name=gpu, backup_dir=config.CACHE_DIR
+            )
+            print(config.potplayer_tuner.format_report(info), flush=True)
+        elif act == "restore":
+            res = config.potplayer_tuner.restore_backup(
+                pot_exe=config.POTPLAYER, backup_dir=config.CACHE_DIR
+            )
+            print(res["msg"], flush=True)
+            if not res.get("ok"):
+                sys.exit(2)
+        else:
+            res = config.potplayer_tuner.apply_preset(
+                act, pot_exe=config.POTPLAYER, backup_dir=config.CACHE_DIR
+            )
+            ucfg = config._ui_cfg()
+            ucfg["live_low_latency"] = res["live_low_latency"]
+            ucfg["pot_preset"] = act
+            try:
+                config._save_ui_cfg(ucfg)
+            except Exception:
+                pass
+            print(f"已应用 PotPlayer 调优预设：{res['preset_name']}（改动 {len(res['changes'])} 项）", flush=True)
+            for tgt, k, old_v, new_v in res["changes"]:
+                print(f"  - [{tgt}] {k}: {old_v} -> {new_v}", flush=True)
+            if res.get("potplayer_running"):
+                print("提示：检测到 PotPlayer 正在运行，建议重启 PotPlayer 让新渲染/硬解参数生效。", flush=True)
+            info_after = config.potplayer_tuner.inspect_potplayer(
+                pot_exe=config.POTPLAYER, gpu_name=gpu, backup_dir=config.CACHE_DIR
+            )
+            print(f"调优后评分：{info_after['score']} / 100", flush=True)
+        if not args.url:
             return
 
     if getattr(args, "queue_file", None):

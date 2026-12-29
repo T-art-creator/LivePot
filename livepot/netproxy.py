@@ -3,6 +3,7 @@
 import html
 import http.server
 import secrets
+import socket
 import threading
 import time
 import urllib.error
@@ -101,6 +102,15 @@ def _opener_for_proxy(proxy_url):
 class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        # 开启 TCP_NODELAY 消除 Windows Nagle 40ms 攒包延迟，并扩大本地发送缓冲区抗 4K 抖动
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        except Exception:
+            pass
+
     def do_HEAD(self):  # noqa: N802
         self._handle_request(head_only=True)
 
@@ -190,7 +200,7 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
                             req_c = urllib.request.Request(target, headers=cont_h, method="GET")
                             with _opener_for_proxy(proxy_url).open(req_c, timeout=30) as resp_c:
                                 while True:
-                                    chunk = resp_c.read(65536)
+                                    chunk = resp_c.read(131072)
                                     if not chunk:
                                         break
                                     self.wfile.write(chunk)
@@ -234,7 +244,7 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if not head_only:
                 while True:
-                    chunk = resp.read(65536)
+                    chunk = resp.read(131072)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
