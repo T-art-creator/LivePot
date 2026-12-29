@@ -24,17 +24,20 @@
 from __future__ import annotations
 
 import atexit
+import json
 import queue
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 _VIDEO_PATTERNS = (
-    re.compile(r"modal_id=(\d{8,})"),
+    re.compile(r"(?:^|[?&])(?:modal_id|vid|aweme_id|item_ids)=(\d{8,})"),
     re.compile(r"/video/(\d{8,})"),
     re.compile(r"/share/video/(\d{8,})"),
-    re.compile(r"item_ids=(\d{8,})"),
+    re.compile(r"/note/(\d{8,})"),
     re.compile(r"/(\d{15,})(?:[/?#]|$)"),
 )
 
@@ -42,6 +45,22 @@ _PROFILE_COLLECTION_RE = re.compile(r"/(?:user|collection)/([^/?#]+)")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+# 国内直连必须绕开系统代理（不变量 5）
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIR_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler()
+)
 
 IDLE_TTL = 300  # 秒：浏览器池闲置 5 分钟后自动关闭释放内存与 Edge 进程
 
@@ -71,9 +90,9 @@ def is_profile_or_collection(url: str) -> bool:
     s = (url or "").strip()
     if not s:
         return False
-    if re.search(r"(?:modal_id|item_ids)=\d{8,}", s):
+    if re.search(r"(?:modal_id|vid|aweme_id|item_ids)=\d{8,}", s):
         return False
-    if "/video/" in s or "/share/video/" in s:
+    if "/video/" in s or "/share/video/" in s or "/note/" in s:
         return False
 
     candidate = s if "://" in s else f"https://{s}"
@@ -395,8 +414,113 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_TTL = 600  # 秒：同一视频短时间内重复点「获取画质 / 播放」不必重开浏览器
 
 
+def _fetch_http_fast(vid: str, timeout: float = 8.0) -> dict | None:
+    """纯 HTTP 极速解析抖音视频（~0.7~1.3s，免启动 Edge，严格绕系统代理，校验 CDN 206 + MP4 魔数）。
+
+    若分享页受限或 CDN 节点握手失败，返回 None 由常驻 Edge 池透明兜底。
+    """
+    try:
+        req = urllib.request.Request(
+            f"https://www.iesdouyin.com/share/video/{vid}/",
+            headers={"User-Agent": _MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
+        )
+        with _NO_PROXY_OPENER.open(req, timeout=min(timeout, 6.0)) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", body, re.S)
+        if not m:
+            return None
+        rd = json.loads(m.group(1))
+        item = None
+        for v in (rd.get("loaderData") or {}).values():
+            if isinstance(v, dict) and "videoInfoRes" in v:
+                lst = (v["videoInfoRes"].get("item_list") or [])
+                if lst and isinstance(lst[0], dict):
+                    item = lst[0]
+                    break
+        if not item:
+            return None
+        vo = item.get("video") or {}
+        url_list = ((vo.get("play_addr") or {}).get("url_list") or [])
+        if not url_list or not url_list[0]:
+            return None
+        raw_nowm = url_list[0].replace("/playwm/", "/play/")
+        w = int(vo.get("width") or 0)
+        h = int(vo.get("height") or 0)
+        dur_ms = int(vo.get("duration") or item.get("duration") or 0)
+        short_edge = min(w, h) if (w and h) else 720
+        ratios = ("1080p", "720p") if short_edge >= 1000 else ("720p",)
+
+        items = []
+        seen_sizes = set()
+        for ratio in ratios:
+            cand = re.sub(r"ratio=[^&]+", f"ratio={ratio}", raw_nowm) if "ratio=" in raw_nowm else f"{raw_nowm}&ratio={ratio}"
+            loc = None
+            try:
+                _NO_REDIR_OPENER.open(
+                    urllib.request.Request(cand, headers={"User-Agent": _MOBILE_UA}),
+                    timeout=min(timeout, 4.5),
+                )
+            except urllib.error.HTTPError as he:
+                if he.code in (301, 302, 303, 307, 308):
+                    loc = he.headers.get("Location")
+            except Exception:
+                continue
+            if not loc:
+                continue
+            try:
+                req_cdn = urllib.request.Request(
+                    loc,
+                    headers={"User-Agent": _MOBILE_UA, "Range": "bytes=0-1023"},
+                )
+                with _NO_PROXY_OPENER.open(req_cdn, timeout=min(timeout, 4.5)) as r_cdn:
+                    status = getattr(r_cdn, "status", 200)
+                    ct = (r_cdn.headers.get("Content-Type") or "").lower()
+                    cr = r_cdn.headers.get("Content-Range") or ""
+                    head = r_cdn.read(64)
+                if status not in (200, 206):
+                    continue
+                if b"ftyp" not in head and "video" not in ct and "octet-stream" not in ct:
+                    continue
+                total_bytes = 0
+                m_sz = re.search(r"/(\d+)$", cr)
+                if m_sz:
+                    total_bytes = int(m_sz.group(1))
+                if total_bytes and total_bytes in seen_sizes:
+                    continue
+                if total_bytes:
+                    seen_sizes.add(total_bytes)
+                tier_h = 1080 if ratio == "1080p" else 720
+                est_bps = int((total_bytes * 8) / max(1.0, dur_ms / 1000.0)) if (total_bytes and dur_ms > 0) else (tier_h * 2200)
+                lbl = f"{tier_h}P"
+                if est_bps and dur_ms > 0:
+                    lbl += f" · {est_bps / 1_000_000:.1f}Mbps" if est_bps >= 1_000_000 else f" · {est_bps // 1000}kbps"
+                items.append({
+                    "label": lbl,
+                    "url": loc,
+                    "bitrate": est_bps,
+                    "width": w or (1920 if tier_h == 1080 else 1280),
+                    "height": h or tier_h,
+                })
+            except Exception:
+                continue
+
+        if not items:
+            return None
+        items.sort(key=lambda x: (min(x["width"], x["height"]), x["bitrate"]), reverse=True)
+        return {
+            "id": vid,
+            "title": (item.get("desc") or "").strip(),
+            "author": ((item.get("author") or {}).get("nickname") or "").strip(),
+            "duration_ms": dur_ms,
+            "items": items,
+            "_fast_source": "douyin-http-fast",
+        }
+    except Exception:
+        return None
+
+
 def _fetch_in_browser(browser, vid: str, timeout: int) -> tuple[dict | None, str]:
-    """在已启动的 `browser` 中新建轻量 context 抓取单条视频的 aweme_detail。"""
+    """在已启动的 `browser` 中新建轻量 context 抓取单条视频的 aweme_detail（拦截图片/音视频/字体提速）。"""
     page_url = f"https://www.douyin.com/video/{vid}"
     detail = {"data": None}
     title_text = ""
@@ -413,6 +537,21 @@ def _fetch_in_browser(browser, vid: str, timeout: int) -> tuple[dict | None, str
         except Exception:
             pass
 
+    def _block_heavy(route):
+        try:
+            req = route.request
+            rt = req.resource_type
+            u = req.url.lower()
+            if rt in ("image", "media", "font") or any(ext in u for ext in (".mp4", ".flv", ".m3u8", ".ts", ".webp", ".woff")):
+                route.abort()
+                return
+        except Exception:
+            pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
     ctx = browser.new_context(
         user_agent=UA,
         locale="zh-CN",
@@ -420,6 +559,10 @@ def _fetch_in_browser(browser, vid: str, timeout: int) -> tuple[dict | None, str
     )
     try:
         page = ctx.new_page()
+        try:
+            page.route("**/*", _block_heavy)
+        except Exception:
+            pass
         page.on("response", on_response)
         try:
             page.goto(page_url, wait_until="domcontentloaded",
@@ -460,9 +603,7 @@ def _fetch_cold(vid: str, timeout: int) -> tuple[dict | None, str]:
 
 
 def fetch(url: str, timeout: int = 60) -> dict:
-    """用本机浏览器（优先复用常驻池）打开视频页，拦截 detail 接口，返回元信息与档位。"""
-    _import_playwright()
-
+    """优先纯 HTTP 极速解析（~0.8~1.3s，免启浏览器），失败自动回退常驻 Edge 浏览器池。"""
     vid = video_id(url)
     if not vid:
         raise DouyinError("没能从链接里认出抖音视频 id，请粘贴 https://www.douyin.com/video/<id> 这类地址。")
@@ -473,6 +614,15 @@ def fetch(url: str, timeout: int = 60) -> dict:
     if hit and now - hit[0] < _CACHE_TTL:
         return hit[1]
 
+    # Tier 1：纯 HTTP 秒级直解（无需 Edge/Playwright，0.7~1.3s 出无水印直链）
+    fast = _fetch_http_fast(vid, timeout=min(float(timeout), 8.0))
+    if fast and fast.get("items"):
+        with _CACHE_LOCK:
+            _CACHE[vid] = (time.time(), fast)
+        return fast
+
+    # Tier 2：回退常驻无头 Edge 池拦截 aweme/detail
+    _import_playwright()
     try:
         d, title_text = _POOL.run(
             lambda b: _fetch_in_browser(b, vid, timeout),

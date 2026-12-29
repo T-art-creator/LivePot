@@ -19,7 +19,7 @@ Windows / Python + tkinter，无云服务、无账号体系、数据全在本目
 |---|---|
 | 直播间播放 | 虎牙 / B站 / 斗鱼 / 抖音 / 快手(兜底) / YouTube / Twitch |
 | 点播视频 | B站视频（含多P选集与自动连播）与番剧（`ep`/`ss` 选集连播）、YouTube 视频；支持跨平台自定义队列连播（`--queue-file` / GUI「队列连播…」）；默认「极速秒开（本地 MPEG-DASH 边播可拖，已缓存自动走本地续播）」，可选「先下载（8线程离线缓存+续播）」与「边下边播（管道）」，**进度条可随意拖动** |
-| 抖音视频 | 直接粘 `www.douyin.com/video/<id>`、带 `modal_id=` 的残缺链接或主页/合集链接；本机常驻 Edge 预热池抓真实档位（连续解析 ~3 秒、无需 cookie），本地代理播放可拖进度条 |
+| 抖音视频 | 直接粘 `www.douyin.com/video/<id>`、`?modal_id=`/`?vid=`/`/jingxuan?modal_id=` 或主页/合集链接；优先纯 HTTP 秒解（**~1.1 秒、免启浏览器、无水印 1080P/720P**），失败自动回退本机常驻 Edge 预热池，本地首包预缓冲代理可拖进度条 |
 | 续播 | 记住每个视频上次看到哪（读 PotPlayer 自己的播放记录），下次同档重播自动接着看 |
 | 画质选择 | 自动 / 智能（按本机带宽与硬件选档）/ 指定档（蓝光、4K、60帧…） |
 | B 站大会员 | 扫码登录后自动拿到「1080P 高码率 / 60帧 / 4K / 杜比」档 |
@@ -139,7 +139,7 @@ python LivePot.pyw --url https://live.bilibili.com/21622808 --translate
 **为什么要先缓存**：PotPlayer 从管道（stdin）读的流是"无头无尾"的，拖动进度条没有意义。LivePot 0.3.0 起，点播默认先由 yt-dlp 把音视频合并下载到 `cache\`，再让 PotPlayer 打开这个本地文件 —— 于是**进度条、暂停、快进、倍速全都正常**。
 
 - 界面右上「点播：极速秒开（边播可拖）／先下载（离线缓存+续播）／边下边播（管道兜底）」可切换，等价于 `--vod-mode {stream,cache,pipe}`。
-- 2.2.0 起：默认采用 `stream` 极速秒开（已存在完整缓存时 `<1ms` 自动走本地文件并启用续播，未缓存走本地 MPEG-DASH `.mpd` 代理 `~2–3s` 秒开且进度条可拖）；支持 `Ctrl+V` 粘贴自动清洗 B 站追踪参数并静默预热元数据、8 线程离线缓存以及全部 PotPlayer `/new` 启动防新版 `[-]` 报错。
+- 2.3.0 起：顶部新增 **「⚡ 粘贴并秒播」**（`Ctrl+Shift+V`）；默认 `stream` 模式内置视频首 1MB / 音频首 256KB 内存预缓冲与已有 PotPlayer 窗口复用秒切（`~1.6s` 切播保持全屏），已存在完整缓存时 `<1ms` 自动走本地续播；抖音视频纯 HTTP 秒解 `~1.1s`、B 站官方接口单次 `~0.22s` 出全部分 P、环境探测后台无阻塞刷新。
 - 缓存文件名 = `平台_画质_哈希.mp4`，同一链接+画质重复播放会复用同一个文件。
 - 续播不需要额外设置：PotPlayer 自己会记住每个文件播放到哪（`RememberPosition=1`，记录在 PotPlayer 目录的 `PotPlayerMini64.ini` 的 `[RememberFiles]`）。LivePot 每次播放前后都会读到并打印「上次看到 2:10」「看到 2:38，已记录」。
 - 注意：**要用播放器的正常关闭**（点 × 或退出）。强杀进程 / 直接关机，PotPlayer 来不及写回位置。
@@ -183,7 +183,7 @@ run.log              运行日志（自动脱敏，不入库）
 cache\               点播缓存文件（不入库，可随时删）
 recordings\          直播无损录制文件与同名 .ass 弹幕（不入库）
 .github\             Issue 模板、CI 自动测试与双版 Release 工作流
-tests\               46 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
+tests\               47 项零网络离线自动化测试套件（python -m unittest discover -s tests -v）
 ```
 
 ### 构建 Windows 绿色便携版（1.0.0+ / 1.1.0 轻量版）

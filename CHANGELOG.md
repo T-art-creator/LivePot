@@ -2,6 +2,23 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.3.0] — 2026-12-29
+
+### 粘贴播放全链路再提速（消灭 7 处实测卡顿与静默假死）
+1. **根治 GUI 异常静默假死（`livepot/gui.py`）**：
+   - 修复 4 处 Python 3 `except Exception as exc:` 下 `lambda` 未绑定自由变量导致的 `NameError` 静默崩溃（此前一旦取画质或播放报错，「获取画质」按钮会永久置灰、状态栏永远卡死在「正在获取画质…」）；并在单元测试加入静态 AST 守卫防止复发。
+2. **抖音链接全形态归一化与纯 HTTP 秒解（`livepot/router.py` + `douyin.py`）**：
+   - `normalize_url()` / `is_vod()` 全面识别抖音网页端 `?modal_id=` / `?vid=` / `?aweme_id=` / `?item_ids=` / `/jingxuan?modal_id=` / `/note/<id>`；对不含视频 ID 的抖音首页/推荐流（`https://www.douyin.com/?recommend=1` 等）在 **`<1ms`** 内直接给出中文操作引导，杜绝误入 `streamlink`。
+   - `douyin.py` 新增 Tier 1 纯 HTTP 极速直解 `_fetch_http_fast()`（直连 `iesdouyin` 分享页并校验无水印 1080P/720P CDN `206` 与 MP4 魔数，**免启动 Edge 浏览器**，首次解析由 **`13.5s` 降至 `1.16s`（提速 11.7 倍）**）；回退 Edge 池时同步拦截图片/音视频/字体进一步提速。
+3. **消除 `env.json` 过期 7~10 秒同步阻塞 + 进程内 `streamlink` + B 站单次解析多 P（`livepot/env.py` + `livepot/quality.py`）**：
+   - `probe_env(force=False)` 升级为 Stale-While-Revalidate：过期 `env.json` 零等待秒返（`16ms` 完成 `pick_smart`）并在后台静默刷新，播放再也不会每 6 小时被测速卡住 7~10 秒。
+   - 直播画质探测优先复用进程内 `streamlink.Streamlink()`（省去每次 3 秒子进程冷启）；B 站 `_bili_fast_info()` 直接内嵌全部多 P 选集列表（`0.22s` 一次到位，省去二次请求）。
+4. **首包 1MB 内存预缓冲 + 已有 PotPlayer 窗口秒切复用 + 一键「⚡ 粘贴并秒播」（`livepot/netproxy.py` + `livepot/players.py` + `livepot/gui.py`）**：
+   - `netproxy.register_dash_mpd()` 与 `_play_douyin()` 并行预取视频首 1MB + 音频首 256KB 到内存，掩盖 PotPlayer 窗口启动期间的 CDN 握手与首包延迟（`Range: bytes=0-` 毫秒吐出首包后无缝续流）。
+   - 点播/抖音播放若检测到 PotPlayer 已在运行，直接复用现有窗口秒切（**`~1.6s`** 切播且保持全屏、省去重编译插件；stdin 管道模式仍强制 `/new` 零 `[-]` 弹窗）。
+   - 顶部工具栏新增 **「⚡ 粘贴并秒播」**（快捷键 `Ctrl+Shift+V`），一步直出播放；`Ctrl+V` 同步支持 B 站与抖音视频后台静默预热。
+- **测试与双便携包更新**：离线单元测试扩充至 **47 项**（含 `gui.py` AST 闭包守卫）；重打 `v2.3.0` 全功能与轻量双版绿色便携 zip 并完成 12 项冻结冒烟验证。
+
 ## [2.2.0] — 2026-12-28
 
 ### 产品体验深度打磨（极速默认策略 + 识别再提速 30% + 双版便携包刷新）

@@ -4,6 +4,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -17,6 +18,8 @@ from . import config
 ENV_FILE = config.BASE / "env.json"
 ENV_TTL = 6 * 3600          # 6 小时内复用上次探测结果
 _ENV_CACHE = {"t": 0.0, "data": None}
+_ENV_REFRESH_LOCK = threading.Lock()
+_ENV_REFRESHING = False
 
 # 没有码率信息时，按分辨率估算所需码率（kbps）
 RES_KBPS = {2160: 20000, 1440: 12000, 1080: 6000, 720: 2800, 480: 1200, 360: 700}
@@ -102,19 +105,56 @@ def _limits_from(hw, speed):
             "measured_mbps": mbps}
 
 
+def _refresh_env_async(with_speed=True):
+    """后台静默刷新 env.json，绝不阻塞播放启动。"""
+    global _ENV_REFRESHING
+    with _ENV_REFRESH_LOCK:
+        if _ENV_REFRESHING:
+            return
+        _ENV_REFRESHING = True
+
+    def _bg():
+        global _ENV_REFRESHING
+        try:
+            probe_env(force=True, with_speed=with_speed)
+        except Exception:
+            pass
+        finally:
+            with _ENV_REFRESH_LOCK:
+                _ENV_REFRESHING = False
+
+    threading.Thread(target=_bg, name="LivePot-Env-Refresh", daemon=True).start()
+
+
 def probe_env(force=False, with_speed=True):
-    """探测硬件 + 带宽，缓存到 env.json（6 小时）。返回 dict。"""
+    """探测硬件 + 带宽，缓存到 env.json（6 小时）。非强制调用走 Stale-While-Revalidate，绝不阻塞起播。"""
     now = time.time()
-    if not force and _ENV_CACHE["data"] and now - _ENV_CACHE["t"] < ENV_TTL:
+    if not force and _ENV_CACHE["data"]:
+        if now - _ENV_CACHE["t"] >= ENV_TTL:
+            _refresh_env_async(with_speed=with_speed)
         return _ENV_CACHE["data"]
     if not force and ENV_FILE.exists():
         try:
             d = json.loads(ENV_FILE.read_text(encoding="utf-8"))
-            if d and now - float(d.get("_ts", 0)) < ENV_TTL:
-                _ENV_CACHE.update(t=float(d.get("_ts", now)), data=d)
+            if d:
+                ts = float(d.get("_ts", 0))
+                _ENV_CACHE.update(t=ts, data=d)
+                if now - ts >= ENV_TTL:
+                    _refresh_env_async(with_speed=with_speed)
                 return d
         except Exception:
             pass
+    if not force:
+        # 首次尚无 env.json：先秒返默认上限，后台异步探测落盘，不让首次播放白等 7~10 秒
+        fallback = {
+            "_ts": 0.0,
+            "hardware": {},
+            "speed": None,
+            "limits": {"max_height": 1440, "capacity_kbps": None, "measured_mbps": None},
+        }
+        _ENV_CACHE.update(t=0.0, data=fallback)
+        _refresh_env_async(with_speed=with_speed)
+        return fallback
     config.log("探测本机硬件与网络带宽（约 5~10 秒）…")
     hw = _ps_json(HARDWARE_PS) or {}
     speed = measure_speed() if with_speed else None

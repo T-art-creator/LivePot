@@ -26,15 +26,35 @@ def detect_platform(url):
     return "other"
 
 
-def normalize_url(url):
-    """把各平台分享页/关注页链接统一成插件能识别的标准直播间地址。
+_DOUYIN_VID_RE = (
+    re.compile(r"(?:^|[?&])(?:modal_id|vid|aweme_id|item_ids)=(\d{8,})"),
+    re.compile(r"/(?:share/)?(?:video|note)/(\d{8,})"),
+)
 
-    目前主要处理抖音：streamlink 的 douyin 插件只认 live.douyin.com/<web_rid>，
-    而用户从网页复制来的往往是 www.douyin.com/follow/live/<id>?anchor_id=… 这类地址。
-      - https://live.douyin.com/<id>                         -> 原样
-      - https://www.douyin.com/follow/live/<id>?anchor_id=…  -> https://live.douyin.com/<id>
-      - https://v.douyin.com/xxxx/（短链）                   -> 先解跳转再归一
-    """
+
+def _extract_douyin_vid(url):
+    for pat in _DOUYIN_VID_RE:
+        m = pat.search(url or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def is_douyin_non_playable_page(url):
+    """判断是否为抖音首页/推荐流等不含具体视频 ID 也不是直播间的网页地址。"""
+    p = urllib.parse.urlparse(url or "")
+    host = (p.netloc or "").lower()
+    if "douyin.com" not in host or host.startswith(("live.douyin.com", "v.douyin.com")):
+        return False
+    if is_vod(url):
+        return False
+    if re.search(r"/live/[0-9A-Za-z_]+", p.path or ""):
+        return False
+    return True
+
+
+def normalize_url(url):
+    """把各平台分享页/关注页链接统一成插件能识别的标准地址。"""
     if not url:
         return url
     url = url.strip()
@@ -49,11 +69,12 @@ def normalize_url(url):
     # 用户常常只复制到链接的后半截（没有 https://www.douyin.com/ 前缀），
     # 例如：HQ4kd?from_tab_name=main&modal_id=7716164623619181878
     if not host:
-        m = (re.search(r"modal_id=(\d{8,})", url)
-             or re.search(r"(?:^|[/?&])video/(\d{8,})", url)
-             or re.search(r"(\d{15,})", url))
-        if m:
-            return f"https://www.douyin.com/video/{m.group(1)}"
+        vid = _extract_douyin_vid(url)
+        if not vid:
+            m = re.search(r"(\d{15,})", url)
+            vid = m.group(1) if m else ""
+        if vid:
+            return f"https://www.douyin.com/video/{vid}"
         return url
 
     if "bilibili.com" in host:
@@ -77,8 +98,9 @@ def normalize_url(url):
 
     if host.startswith("v.douyin.com"):
         try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             req = urllib.request.Request(url, headers={"User-Agent": config.UA})
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with opener.open(req, timeout=10) as resp:
                 url = resp.geturl()
             p = urllib.parse.urlparse(url)
             host = (p.netloc or "").lower()
@@ -91,6 +113,11 @@ def normalize_url(url):
     m = re.search(r"/live/([0-9A-Za-z_]+)", p.path)
     if m:
         return f"https://live.douyin.com/{m.group(1)}"
+
+    # 抖音网页端（?modal_id= / ?vid= / ?aweme_id= / ?item_ids= / /jingxuan?modal_id= / /note/<id>）统一归一到标准视频页
+    vid = _extract_douyin_vid(url)
+    if vid:
+        return f"https://www.douyin.com/video/{vid}"
     return url
 
 
@@ -111,8 +138,7 @@ def is_vod(url):
         if config.douyin_mod is not None and hasattr(config.douyin_mod, "is_profile_or_collection"):
             if config.douyin_mod.is_profile_or_collection(url):
                 return True
-        return ("/video/" in path or "/share/video/" in path
-                or "modal_id" in url)
+        return bool(_extract_douyin_vid(url))
     return False
 
 

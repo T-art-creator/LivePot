@@ -241,7 +241,9 @@ def run_gui(force_new=False):
     url_entry = ttk.Entry(top, textvariable=url_var)
     url_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
     paste_btn = ttk.Button(top, text="粘贴")
-    paste_btn.pack(side="left", padx=(0, 6))
+    paste_btn.pack(side="left", padx=(0, 4))
+    paste_play_btn = ttk.Button(top, text="⚡ 粘贴并秒播")
+    paste_play_btn.pack(side="left", padx=(0, 6))
     proxy_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(top, text="走代理（海外）", variable=proxy_var).pack(side="left", padx=(0, 6))
     fetch_btn = ttk.Button(top, text="获取画质")
@@ -618,8 +620,9 @@ def run_gui(force_new=False):
                         except Exception as exc_dm:
                             config.log(f"创建同名 .ass 弹幕文件失败（不影响录像）：{exc_dm}")
             except Exception as exc:
-                config.log(f"启动录制失败：{exc}")
-                root.after(0, lambda: (rec_btn.config(text="● 录制直播"), messagebox.showerror("录制失败", str(exc))))
+                err_msg = str(exc)
+                config.log(f"启动录制失败：{err_msg}")
+                root.after(0, lambda m=err_msg: (rec_btn.config(text="● 录制直播"), messagebox.showerror("录制失败", m)))
 
         threading.Thread(target=_boot, daemon=True).start()
 
@@ -1452,22 +1455,29 @@ def run_gui(force_new=False):
         proxy = config.DEFAULT_PROXY if proxy_var.get() else None
         fetch_btn.config(state="disabled")
         if router.is_vod(url) and "douyin.com" in url:
-            info_var.set("正在获取画质…（首次要用浏览器打开页面，约 10~15 秒）")
+            info_var.set("正在极速解析抖音视频…")
         else:
             info_var.set("正在获取画质…")
 
         def worker():
             try:
                 items, meta = quality.list_qualities_with_timeout(url, proxy, timeout=45.0)
-                parts = []
-                if config.live_radar is not None and router.detect_platform(url) == "bilibili" and router.is_vod(url):
+                parts = list(meta.get("parts") or [])
+                if (
+                    not parts
+                    and config.live_radar is not None
+                    and router.detect_platform(url) == "bilibili"
+                    and router.is_vod(url)
+                    and "/bangumi/" in url
+                ):
                     try:
                         parts = config.live_radar.fetch_bili_parts(url, cookie_header=quality._bili_cookie_header())
                     except Exception:
                         parts = []
-                root.after(0, lambda: _on_qualities(items, meta, parts))
+                root.after(0, lambda it=items, mt=meta, pt=parts: _on_qualities(it, mt, pt))
             except Exception as exc:
-                root.after(0, lambda: _on_fetch_error(str(exc)))
+                err_msg = str(exc)
+                root.after(0, lambda m=err_msg: _on_fetch_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1605,11 +1615,13 @@ def run_gui(force_new=False):
                 if want_danmaku:
                     root.after(0, lambda u=norm_u: _start_danmaku_for_gui(u))
             except config.huya.OfflineError as exc:
-                config.log(f"未开播：{exc}")
-                root.after(0, lambda: messagebox.showinfo("未开播", str(exc)))
+                err_msg = str(exc)
+                config.log(f"未开播：{err_msg}")
+                root.after(0, lambda m=err_msg: messagebox.showinfo("未开播", m))
             except Exception as exc:
-                config.log(f"播放失败：{exc}")
-                root.after(0, lambda: messagebox.showerror("播放失败", str(exc)))
+                err_msg = str(exc)
+                config.log(f"播放失败：{err_msg}")
+                root.after(0, lambda m=err_msg: messagebox.showerror("播放失败", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1655,6 +1667,24 @@ def run_gui(force_new=False):
             last_clip_seen["url"] = u
             status_var.set(f"检测到剪贴板链接（{router.platform_name(router.detect_platform(u))}），点「粘贴」即可获取画质")
 
+    def _paste_and_play():
+        u = _read_clipboard_url()
+        if not u:
+            try:
+                raw = (root.clipboard_get() or "").strip()
+            except Exception:
+                raw = ""
+            if raw:
+                u = router.normalize_url(raw)
+        if not u:
+            messagebox.showinfo("提示", "剪贴板为空，或未检测到受支持的直播/视频链接。")
+            return
+        url_var.set(u)
+        if router.needs_proxy(u):
+            proxy_var.set(True)
+        config.log(f"一键粘贴并秒播：{u}")
+        _do_play(u, "smart")
+
     def _on_url_paste(_event=None):
         def _after_paste():
             raw = url_var.get().strip()
@@ -1665,14 +1695,21 @@ def run_gui(force_new=False):
                 url_var.set(u)
             if u and router.needs_proxy(u) and not proxy_var.get():
                 proxy_var.set(True)
-            # 对 B 站点播链接静默后台预热元数据与 DASH 地址，点击播放时 0ms 解析直出
+            # 对 B站 / 抖音点播链接静默后台预热元数据与直链，点击播放时 0ms 解析直出
             if u and router.detect_platform(u) == "bilibili" and "/video/BV" in u:
-                def _prefetch(target_u=u):
+                def _prefetch_bili(target_u=u):
                     try:
                         quality._ytdlp_info(target_u, None)
                     except Exception:
                         pass
-                threading.Thread(target=_prefetch, daemon=True).start()
+                threading.Thread(target=_prefetch_bili, daemon=True).start()
+            elif u and router.detect_platform(u) == "douyin" and router.is_vod(u) and config.douyin_mod is not None:
+                def _prefetch_dy(target_u=u):
+                    try:
+                        config.douyin_mod.fetch(target_u)
+                    except Exception:
+                        pass
+                threading.Thread(target=_prefetch_dy, daemon=True).start()
         root.after(20, _after_paste)
 
     # --- 收藏操作（支持搜索过滤、分组与开播状态雷达）---
@@ -2055,6 +2092,7 @@ def run_gui(force_new=False):
 
     # 绑定
     paste_btn.config(command=_paste_and_fetch)
+    paste_play_btn.config(command=_paste_and_play)
     fetch_btn.config(command=_do_fetch)
     queue_btn.config(command=_open_queue_dialog)
     theme_btn.config(command=_toggle_theme)
@@ -2104,6 +2142,8 @@ def run_gui(force_new=False):
     url_entry.bind("<<Paste>>", _on_url_paste)
     root.bind("<F5>", lambda e: _do_fetch())
     root.bind("<Control-Return>", lambda e: _do_play())
+    root.bind("<Control-Shift-V>", lambda e: _paste_and_play())
+    root.bind("<Control-Shift-v>", lambda e: _paste_and_play())
     root.bind("<Control-d>", lambda e: _toggle_theme())
     root.bind("<Control-r>", lambda e: _toggle_recording())
     root.bind("<FocusIn>", _on_focus_in)

@@ -112,6 +112,7 @@ from .netproxy import (
     _opener_for_proxy,
     _proxied,
     _stream_proxy_base,
+    prefetch_stream_head,
     register_dash_mpd,
 )
 from .players import (
@@ -120,6 +121,7 @@ from .players import (
     _download_douyin,
     _download_vod,
     _http_range_download,
+    _launch_and_wait_potplayer,
     _media_ready,
     _play_douyin,
     _play_huya,
@@ -177,6 +179,7 @@ from .quality import (
 )
 from .router import (
     detect_platform,
+    is_douyin_non_playable_page,
     is_vod,
     needs_proxy,
     normalize_url,
@@ -203,7 +206,7 @@ __all__ = [
     "_danmaku_cfg", "_save_danmaku_cfg", "_translate_cfg", "_save_translate_cfg", "_ui_cfg", "_save_ui_cfg",
     "_write_log", "_URL_RE", "_SECRET_RE", "sanitize", "log", "drain_log",
     # router
-    "detect_platform", "normalize_url", "is_vod", "needs_proxy", "platform_name",
+    "detect_platform", "normalize_url", "is_vod", "is_douyin_non_playable_page", "needs_proxy", "platform_name",
     # env
     "ENV_FILE", "ENV_TTL", "_ENV_CACHE", "RES_KBPS", "HARDWARE_PS", "SPEED_URLS",
     "_ps_json", "measure_speed", "_limits_from", "probe_env", "env_summary",
@@ -216,7 +219,7 @@ __all__ = [
     "resolve_bili_part_url", "compute_part_sequence",
     # netproxy
     "_PROXY_SRV", "_PROXY_LOCK", "_NO_PROXY_OPENER", "_opener_for_proxy",
-    "_StreamProxyHandler", "_stream_proxy_base", "_proxied", "register_dash_mpd",
+    "_StreamProxyHandler", "_stream_proxy_base", "_proxied", "prefetch_stream_head", "register_dash_mpd",
     # positions
     "_cache_file", "_pot_ini_path", "_pot_positions", "_pot_saved_ms", "_fmt_ms",
     "load_favorites", "save_favorites", "export_favorites", "import_favorites", "load_queue_urls", "compute_watch_stats", "_HISTORY_LOCK",
@@ -224,7 +227,7 @@ __all__ = [
     "_sanitize", "quality_display_name", "desktop_dir", "create_shortcut",
     # players
     "_LAST_MEDIA_LOCK", "_LAST_MEDIA_INFO", "_media_ready",
-    "_set_last_media", "get_last_media", "_ytdlp_format", "_http_range_download",
+    "_set_last_media", "get_last_media", "_ytdlp_format", "_http_range_download", "_launch_and_wait_potplayer",
     "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache", "_play_vod_stream",
     "_download_douyin", "_play_douyin", "_play_ytdlp", "play",
     # asr

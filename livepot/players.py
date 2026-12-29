@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """播放后端：虎牙管道、streamlink、yt-dlp 直链/合成、点播极速缓存/DASH 秒开与抖音流代理。"""
 import concurrent.futures
+import ctypes
 import os
 import re
 import subprocess
@@ -17,6 +18,89 @@ from . import config, netproxy, positions, quality, router
 _LAST_MEDIA_LOCK = threading.Lock()
 _LAST_MEDIA_INFO = {}
 _media_ready = threading.Event()
+_POT_GEN_LOCK = threading.Lock()
+_POT_PLAY_GEN = 0
+
+
+def _find_running_potplayer_pid():
+    """<1ms 查找当前正在运行的可见 PotPlayer 窗口 PID（仅 Windows）。"""
+    if os.name != "nt":
+        return 0
+    found = [0]
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if "PotPlayer" in cls.value:
+                    pid = ctypes.c_ulong()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value:
+                        found[0] = int(pid.value)
+                        return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        return 0
+    return found[0]
+
+
+def _pid_is_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not h:
+                return False
+            try:
+                return k32.WaitForSingleObject(h, 0) == 0x00000102  # WAIT_TIMEOUT
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _launch_and_wait_potplayer(play_target, allow_reuse=True):
+    """拉起 PotPlayer 并等待播放结束；已有 PotPlayer 运行且非管道时复用窗口秒切（~1.6s vs 冷启 ~3.6s）。
+
+    返回 superseded(bool)：若等待期间用户切播了新视频，返回 True 以免旧线程误触发 on_done。
+    """
+    global _POT_PLAY_GEN
+    with _POT_GEN_LOCK:
+        _POT_PLAY_GEN += 1
+        my_gen = _POT_PLAY_GEN
+
+    cwd = str(Path(config.POTPLAYER).parent)
+    existing_pid = _find_running_potplayer_pid() if allow_reuse else 0
+    if existing_pid:
+        cmd = [config.POTPLAYER, play_target]
+        t0 = time.monotonic()
+        proc = subprocess.Popen(cmd, cwd=cwd, creationflags=config.NO_WINDOW)
+        proc.wait()
+        if (time.monotonic() - t0) < 4.5 and _pid_is_alive(existing_pid):
+            # 已成功转发至现有 PotPlayer 窗口，继续监视该主窗口直至关闭或被新播取代
+            while _pid_is_alive(existing_pid):
+                if _POT_PLAY_GEN != my_gen:
+                    return True
+                time.sleep(0.3)
+            return _POT_PLAY_GEN != my_gen
+        return _POT_PLAY_GEN != my_gen
+
+    proc = subprocess.Popen([config.POTPLAYER, "/new", play_target], cwd=cwd,
+                            creationflags=config.NO_WINDOW)
+    proc.wait()
+    return _POT_PLAY_GEN != my_gen
 
 # 点播缓存防并发冲突锁与同流跨档硬链复用表（消灭重复点播导致 WinError 32 .part 冲突）
 _DL_LOCKS_GUARD = threading.Lock()
@@ -555,14 +639,12 @@ def _play_vod_stream(url, quality_name, proxy=None, on_done=None, on_error=None)
         )
         v_desc = f"{v_fmt.get('height') or '?'}P {v_fmt.get('vcodec') or ''}".strip()
         config.log(f"极速秒开就绪（{time.monotonic() - t0:.2f}s，{v_desc}），交给 PotPlayer 播放（进度条可拖动）")
-        player = subprocess.Popen([config.POTPLAYER, "/new", play_target],
-                                  cwd=str(Path(config.POTPLAYER).parent),
-                                  creationflags=config.NO_WINDOW)
-        player.wait()
-        config.log("播放结束。")
-        if on_done:
-            on_done()
-        config._play_done.set()
+        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=True)
+        if not superseded:
+            config.log("播放结束。")
+            if on_done:
+                on_done()
+            config._play_done.set()
 
     threading.Thread(target=_run, daemon=True).start()
     return "vod-dash-stream"
@@ -629,18 +711,16 @@ def _play_vod_cache(url, quality_name, proxy=None, on_done=None, force=False, on
             start_sec=(saved / 1000.0) if saved > 5000 else 0.0,
         )
         config.log(f"打开本地文件播放：{dest.name}（可直接拖动进度条）")
-        player = subprocess.Popen([config.POTPLAYER, "/new", str(dest)],
-                                  cwd=str(Path(config.POTPLAYER).parent),
-                                  creationflags=config.NO_WINDOW)
-        player.wait()
+        superseded = _launch_and_wait_potplayer(str(dest), allow_reuse=True)
         pos = positions._pot_saved_ms(dest)
         if pos > 5000:
             config.log(f"看到 {positions._fmt_ms(pos)}，已记录，下次同档重播会继续。")
             positions.update_history_position(url, quality_name, pos)
-        config.log("播放结束。")
-        if on_done:
-            on_done()
-        config._play_done.set()
+        if not superseded:
+            config.log("播放结束。")
+            if on_done:
+                on_done()
+            config._play_done.set()
 
     threading.Thread(target=_run, daemon=True).start()
     return "vod-cache-file"
@@ -732,6 +812,7 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
 
         try:
             local = netproxy._proxied(play_url)
+            netproxy.prefetch_stream_head(play_url, referer="https://www.douyin.com/", max_bytes=1048576)
         except Exception as exc:
             config.log(f"本地流代理启动失败：{exc}，改为直接播放直链。")
             local = play_url
@@ -746,16 +827,14 @@ def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None):
         )
         config.log("交给 PotPlayer 播放（本地代理转发，进度条可拖动）")
         started = time.time()
-        player = subprocess.Popen([config.POTPLAYER, "/new", local],
-                                  cwd=str(Path(config.POTPLAYER).parent),
-                                  creationflags=config.NO_WINDOW)
-        player.wait()
-        if time.time() - started < 5:
-            config.log("PotPlayer 很快就退出了：直链可能已过期，重新点一次播放即可（每次都会重新取链）。")
-        config.log("播放结束。")
-        if on_done:
-            on_done()
-        config._play_done.set()
+        superseded = _launch_and_wait_potplayer(local, allow_reuse=True)
+        if not superseded:
+            if time.time() - started < 5:
+                config.log("PotPlayer 很快就退出了：直链可能已过期，重新点一次播放即可（每次都会重新取链）。")
+            config.log("播放结束。")
+            if on_done:
+                on_done()
+            config._play_done.set()
 
     threading.Thread(target=_run, daemon=True).start()
     return "douyin-proxy"
@@ -865,6 +944,11 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None):
     if not config.POTPLAYER:
         raise RuntimeError("未找到 PotPlayer，请确认安装路径或写入 config.json。")
     url = router.normalize_url(url)
+    if router.is_douyin_non_playable_page(url):
+        raise RuntimeError(
+            "这是抖音首页或推荐流地址（不含具体视频 ID，也不是直播间）。\n"
+            "请在抖音页面点「分享 → 复制链接」，或点开视频详情页复制带 /video/ 或 modal_id= 的链接后再粘贴。"
+        )
     platform = router.detect_platform(url)
     config._play_done.clear()
     _media_ready.clear()

@@ -21,8 +21,73 @@ _PROXY_SRV = {"srv": None, "port": 0}
 _PROXY_LOCK = threading.Lock()
 _DASH_MANIFESTS = {}  # token -> (mpd_bytes, created_ts)
 _DASH_LOCK = threading.Lock()
+_PREFETCH_CACHE = {}  # (url, ref, px) -> {"event", "data", "total", "ctype", "ts"}
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_TTL = 30.0
 # 上游请求默认绕开系统代理（FlClash 等），否则国内直链与 127.0.0.1 会被转发卡住（不变量 5）
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def prefetch_stream_head(url, referer="https://www.bilibili.com/", proxy=None,
+                         max_bytes=1048576):
+    """后台预取流头部（默认 1MB 视频 / 256KB 音频）至内存，掩盖 PotPlayer 冷启动期间的 CDN 握手与首包延迟。"""
+    if not url:
+        return
+    ref = referer or ""
+    px = proxy or ""
+    key = (url, ref, px)
+    now = time.monotonic()
+    with _PREFETCH_LOCK:
+        old = _PREFETCH_CACHE.get(key)
+        if old and (now - old["ts"]) < _PREFETCH_TTL:
+            return
+        if len(_PREFETCH_CACHE) >= 6:
+            oldest = sorted(_PREFETCH_CACHE.items(), key=lambda kv: kv[1]["ts"])[:2]
+            for k, _ in oldest:
+                _PREFETCH_CACHE.pop(k, None)
+        entry = {"event": threading.Event(), "data": b"", "total": 0, "ctype": "application/octet-stream", "ts": now}
+        _PREFETCH_CACHE[key] = entry
+
+    def _worker():
+        try:
+            hdrs = {"User-Agent": config.UA, "Accept": "*/*", "Range": f"bytes=0-{max(1024, int(max_bytes)) - 1}"}
+            if ref:
+                hdrs["Referer"] = ref
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            with _opener_for_proxy(px or None).open(req, timeout=8) as resp:
+                status = getattr(resp, "status", 200)
+                if status not in (200, 206):
+                    return
+                cr = resp.headers.get("Content-Range") or ""
+                total = 0
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        total = int(tail)
+                if not total:
+                    cl = resp.headers.get("Content-Length") or ""
+                    if cl.isdigit():
+                        total = int(cl)
+                ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                chunks = []
+                got = 0
+                cap = max(1024, int(max_bytes))
+                while got < cap:
+                    buf = resp.read(min(65536, cap - got))
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    got += len(buf)
+                if chunks:
+                    entry["data"] = b"".join(chunks)
+                    entry["total"] = total or len(entry["data"])
+                    entry["ctype"] = ctype
+        except Exception:
+            pass
+        finally:
+            entry["event"].set()
+
+    threading.Thread(target=_worker, name="LivePot-Stream-Prefetch", daemon=True).start()
 
 
 def _opener_for_proxy(proxy_url):
@@ -56,7 +121,7 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/dash+xml")
             self.send_header("Content-Length", str(len(mpd_bytes)))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Connection", "close")
+            self.send_header("Connection", "keep-alive")
             self.end_headers()
             if not head_only:
                 try:
@@ -79,6 +144,60 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
         if referer:
             headers["Referer"] = referer
         rng = self.headers.get("Range")
+
+        # 命中内存头部预缓冲时直接零延迟吐出首包（bytes=0-...），再无缝续接上游剩余字节
+        if not head_only and (rng is None or rng.startswith("bytes=0-")):
+            pf_key = (target, referer or "", proxy_url or "")
+            with _PREFETCH_LOCK:
+                pf = _PREFETCH_CACHE.get(pf_key)
+            if pf and (time.monotonic() - pf["ts"]) <= _PREFETCH_TTL:
+                pf["event"].wait(timeout=0.25)
+                prefix = pf["data"]
+                total = pf["total"]
+                if prefix and total > 0:
+                    req_end = None
+                    if rng and rng.startswith("bytes=0-"):
+                        end_s = rng[len("bytes=0-"):].split(",", 1)[0].strip()
+                        if end_s.isdigit():
+                            req_end = int(end_s)
+                    try:
+                        if req_end is not None and req_end < len(prefix):
+                            slice_b = prefix[: req_end + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", pf["ctype"])
+                            self.send_header("Content-Range", f"bytes 0-{req_end}/{total}")
+                            self.send_header("Content-Length", str(len(slice_b)))
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(slice_b)
+                            return
+                        if req_end is None:
+                            self.send_response(206 if rng else 200)
+                            self.send_header("Content-Type", pf["ctype"])
+                            if rng:
+                                self.send_header("Content-Range", f"bytes 0-{total - 1}/{total}")
+                            self.send_header("Content-Length", str(total))
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(prefix)
+                            self.wfile.flush()
+                            if len(prefix) >= total:
+                                return
+                            cont_h = dict(headers)
+                            cont_h["Range"] = f"bytes={len(prefix)}-"
+                            req_c = urllib.request.Request(target, headers=cont_h, method="GET")
+                            with _opener_for_proxy(proxy_url).open(req_c, timeout=30) as resp_c:
+                                while True:
+                                    chunk = resp_c.read(65536)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                            return
+                    except Exception:
+                        return
+
         if rng:
             headers["Range"] = rng
         try:
@@ -218,4 +337,7 @@ def register_dash_mpd(video_fmt, audio_fmt, duration_sec=0.0,
             for k, _ in oldest:
                 _DASH_MANIFESTS.pop(k, None)
         _DASH_MANIFESTS[token] = (mpd, now)
+    # 趁 PotPlayer 启动窗口的 2~3 秒并行预取视频首 1MB + 音频首 256KB 到内存，起播零缓冲
+    prefetch_stream_head(video_fmt["url"], referer=referer, proxy=proxy, max_bytes=1048576)
+    prefetch_stream_head(audio_fmt["url"], referer=referer, proxy=proxy, max_bytes=262144)
     return f"{base}/dash/{token}.mpd", a_url

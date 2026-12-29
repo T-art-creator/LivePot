@@ -387,6 +387,20 @@ def _bili_fast_info(url):
         if not any(f.get("vcodec") != "none" for f in formats):
             return None
         owner = vd.get("owner") or {}
+        bili_parts = []
+        if len(pages) > 1:
+            for p_item in pages:
+                pno = int(p_item.get("page") or 0)
+                if pno <= 0:
+                    continue
+                pname = (p_item.get("part") or "").strip()
+                p_url = f"https://www.bilibili.com/video/{bvid}" + (f"?p={pno}" if pno > 1 else "")
+                bili_parts.append({
+                    "page": pno,
+                    "part": pname,
+                    "label": f"P{pno}" + (f" · {pname}" if pname else ""),
+                    "url": p_url,
+                })
         return {
             "id": bvid,
             "title": vd.get("title") or "",
@@ -394,6 +408,7 @@ def _bili_fast_info(url):
             "channel": owner.get("name") or "",
             "duration": dur,
             "formats": formats,
+            "_bili_parts": bili_parts,
             "_fast_source": "bilibili-api",
         }
     except Exception:
@@ -517,6 +532,58 @@ def _ytdlp_info(url, proxy=None, use_cache=True):
     return info
 
 
+_SL_SESSION = None
+_SL_SESSION_LOCK = threading.Lock()
+
+
+def _streamlink_fetch_inprocess(url, proxy=None):
+    """优先进程内调用 streamlink API（省去每次 3 秒 python 子进程冷启动），失败返回 None 回退子进程。"""
+    global _SL_SESSION
+    try:
+        import streamlink
+    except Exception:
+        return None
+    with _SL_SESSION_LOCK:
+        if _SL_SESSION is None:
+            _SL_SESSION = streamlink.Streamlink()
+        sess = _SL_SESSION
+    try:
+        sess.set_option("http-proxy", proxy or None)
+        sess.set_option("https-proxy", proxy or None)
+        ck_pairs = _netscape_cookies(url or "")
+        sess.set_option("http-cookies", dict(ck_pairs) if ck_pairs else {})
+        plugin_name, plugin_cls, resolved_url = sess.resolve_url(url)
+        plugin = plugin_cls(sess, resolved_url)
+        streams = plugin.streams()
+        if not streams:
+            raise RuntimeError(
+                "这个直播间现在没有可播的流 —— 多半是主播未开播 / 已下播 / 房间号变了。\n"
+                "请先在浏览器里打开该链接，确认页面显示「直播中」再点获取画质。"
+            )
+        meta_author = ""
+        meta_title = ""
+        try:
+            meta_author = str(plugin.get_author() or "")
+            meta_title = str(plugin.get_title() or "")
+        except Exception:
+            pass
+        return {
+            "plugin": plugin_name or "",
+            "streams": {k: True for k in streams.keys()},
+            "metadata": {"author": meta_author, "title": meta_title},
+        }
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        ename = type(exc).__name__
+        if ename == "NoPluginError":
+            raise RuntimeError(
+                "streamlink 不认识这个链接。请直接粘贴直播间或视频页地址"
+                "（例如 https://live.douyin.com/123456789 或 https://www.douyin.com/video/xxx）。"
+            )
+        return None
+
+
 def list_qualities(url, proxy=None):
     """返回 (qualities, meta)。
 
@@ -525,11 +592,16 @@ def list_qualities(url, proxy=None):
     url = router.normalize_url(url)
     platform = router.detect_platform(url)
     config.log(f"取画质：{url}")
+    if router.is_douyin_non_playable_page(url):
+        raise RuntimeError(
+            "这是抖音首页或推荐流地址（不含具体视频 ID，也不是直播间）。\n"
+            "请在抖音页面点「分享 → 复制链接」，或点开视频详情页复制带 /video/ 或 modal_id= 的链接后再粘贴。"
+        )
     best = {"name": "best", "label": "自动（best）"}
     smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
 
     if router.is_vod(url):
-        # 抖音视频用浏览器抓接口（不需要 cookie），支持主页/合集解析最新一条与常驻预热池
+        # 抖音视频优先纯 HTTP 秒解，失败回退常驻 Edge 池，支持主页/合集解析最新一条
         if platform == "douyin" and config.douyin_mod is not None:
             try:
                 if hasattr(config.douyin_mod, "is_profile_or_collection") and config.douyin_mod.is_profile_or_collection(url):
@@ -557,6 +629,8 @@ def list_qualities(url, proxy=None):
         meta = {"platform": platform, "plugin": "yt-dlp",
                 "author": info.get("uploader") or info.get("channel") or "",
                 "title": info.get("title") or ""}
+        if info.get("_bili_parts"):
+            meta["parts"] = info["_bili_parts"]
         return items, meta
 
     if platform == "huya":
@@ -572,29 +646,33 @@ def list_qualities(url, proxy=None):
                 "title": info.get("introduction")}
         return items, meta
 
-    # 其他平台：streamlink --json
-    cmd = [sys.executable, "-m", "streamlink", "--json"] + _streamlink_common(proxy, url) + [url]
-    config.log(f"streamlink 取画质：{' '.join(cmd[:4])} …")
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
-                              creationflags=config.NO_WINDOW)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("获取画质超时（45 秒）。可能是该直播间未开播，"
-                           "或网络到平台的连接不稳定。")
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        low = err.lower()
-        if "no playable streams" in low:
-            raise RuntimeError(
-                "这个直播间现在没有可播的流 —— 多半是主播未开播 / 已下播 / 房间号变了。\n"
-                "请先在浏览器里打开该链接，确认页面显示「直播中」再点获取画质。")
-        if "no plugin can handle url" in low:
-            raise RuntimeError(
-                "streamlink 不认识这个链接。请直接粘贴直播间或视频页地址"
-                "（例如 https://live.douyin.com/123456789）。")
-        raise RuntimeError(f"streamlink 解析失败：{err[-600:]}")
-
-    data = json.loads(proc.stdout)
+    # 其他平台：优先进程内 streamlink（<0.5s），回退子进程 streamlink --json
+    t_sl = time.monotonic()
+    data = _streamlink_fetch_inprocess(url, proxy)
+    if data is not None:
+        config.log(f"streamlink 进程内解析完成（{time.monotonic() - t_sl:.2f}s）。")
+    else:
+        cmd = [sys.executable, "-m", "streamlink", "--json"] + _streamlink_common(proxy, url) + [url]
+        config.log(f"streamlink 取画质：{' '.join(cmd[:4])} …")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
+                                  creationflags=config.NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("获取画质超时（45 秒）。可能是该直播间未开播，"
+                               "或网络到平台的连接不稳定。")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            low = err.lower()
+            if "no playable streams" in low:
+                raise RuntimeError(
+                    "这个直播间现在没有可播的流 —— 多半是主播未开播 / 已下播 / 房间号变了。\n"
+                    "请先在浏览器里打开该链接，确认页面显示「直播中」再点获取画质。")
+            if "no plugin can handle url" in low:
+                raise RuntimeError(
+                    "streamlink 不认识这个链接。请直接粘贴直播间或视频页地址"
+                    "（例如 https://live.douyin.com/123456789）。")
+            raise RuntimeError(f"streamlink 解析失败：{err[-600:]}")
+        data = json.loads(proc.stdout)
     streams = data.get("streams", {})
     names = list(streams.keys())
     items = [smart, best]

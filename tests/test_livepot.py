@@ -381,7 +381,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "2.2.0")
+        self.assertEqual(LP.VERSION, "2.3.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -634,7 +634,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "2.2.0")
+        self.assertEqual(LP.VERSION, "2.3.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -839,6 +839,105 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertEqual(m_stream.call_count, 1)
         self.assertEqual(caption_window.TOPMOST_HEARTBEAT_MS, 250)
         self.assertEqual(danmaku.TOPMOST_HEARTBEAT_MS, 250)
+
+    def test_v230_douyin_routing_nonblocking_env_prefetch_and_pot_reuse(self):
+        import ast
+        import time as _t
+        import urllib.request as _ureq
+
+        # 1) 抖音各类网页视频链接归一化（?modal_id= / ?vid= / ?aweme_id= / /jingxuan?modal_id= / /note/）
+        for raw in (
+            "https://www.douyin.com/?modal_id=7716142592136566387",
+            "https://www.douyin.com/jingxuan?modal_id=7716142592136566387&recommend=1",
+            "https://www.douyin.com/?vid=7716142592136566387",
+            "https://www.douyin.com/?aweme_id=7716142592136566387",
+            "https://www.douyin.com/note/7716142592136566387",
+        ):
+            self.assertEqual(LP.normalize_url(raw), "https://www.douyin.com/video/7716142592136566387")
+            self.assertTrue(LP.is_vod(raw))
+            self.assertFalse(LP.is_douyin_non_playable_page(raw))
+
+        # 2) 抖音首页/推荐流（无视频 ID）应 <50ms 秒拒并给出中文引导，绝不误入 streamlink
+        for bad in ("https://www.douyin.com/", "https://www.douyin.com/?recommend=1"):
+            self.assertTrue(LP.is_douyin_non_playable_page(bad))
+            t0 = _t.monotonic()
+            with mock.patch("subprocess.run", side_effect=AssertionError("不应调用 streamlink")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    LP.list_qualities(bad)
+            self.assertLess(_t.monotonic() - t0, 0.2)
+            self.assertIn("分享", str(ctx.exception))
+
+        # 3) env.probe_env(force=False) 过期时走 stale-while-revalidate 零阻塞秒返
+        stale_env = {"_ts": 1.0, "hardware": {"cores": 8}, "speed": {"mbps": 100.0},
+                     "limits": {"max_height": 1440, "capacity_kbps": 60000, "measured_mbps": 100.0}}
+        with tempfile.TemporaryDirectory() as td:
+            ef = pathlib.Path(td) / "env.json"
+            ef.write_text(json.dumps(stale_env), encoding="utf-8")
+            with mock.patch.object(LP.env, "ENV_FILE", ef), \
+                 mock.patch.dict(LP.env._ENV_CACHE, {"t": 0.0, "data": None}), \
+                 mock.patch.object(LP.env, "_refresh_env_async") as m_bg, \
+                 mock.patch.object(LP.env, "_ps_json", side_effect=AssertionError("不应同步阻塞探测")):
+                res = LP.env.probe_env(force=False)
+            self.assertEqual(res["limits"]["max_height"], 1440)
+            self.assertEqual(m_bg.call_count, 1)
+
+        # 4) netproxy 内存首包预缓冲命中 Range: bytes=0-63 时零上游请求秒回 206
+        fake_url = "https://cdn.example.invalid/prefetch_test.m4s"
+        pf_key = (fake_url, "https://www.bilibili.com/", "")
+        ev = __import__("threading").Event()
+        ev.set()
+        payload = b"ftypmp42" + b"A" * 200
+        with LP.netproxy._PREFETCH_LOCK:
+            LP.netproxy._PREFETCH_CACHE[pf_key] = {
+                "event": ev, "data": payload, "total": 10000, "ctype": "video/mp4", "ts": _t.monotonic(),
+            }
+        try:
+            prox = LP.netproxy._proxied(fake_url, referer="https://www.bilibili.com/")
+            req = _ureq.Request(prox, headers={"Range": "bytes=0-63"})
+            with mock.patch.object(LP.netproxy, "_opener_for_proxy", side_effect=AssertionError("命中内存首包不应访问上游")):
+                with LP._NO_PROXY_OPENER.open(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.headers.get("Content-Range"), "bytes 0-63/10000")
+                    body = resp.read()
+                    self.assertEqual(body, payload[:64])
+        finally:
+            with LP.netproxy._PREFETCH_LOCK:
+                LP.netproxy._PREFETCH_CACHE.pop(pf_key, None)
+
+        # 5) _launch_and_wait_potplayer 复用已有 PotPlayer 时不传 /new，无运行实例时必传 /new
+        seen_cmds = []
+
+        class _FastProc:
+            returncode = 0
+            def wait(self): return 0
+
+        with mock.patch.object(LP.config, "POTPLAYER", r"C:\Pot\PotPlayerMini64.exe"), \
+             mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: (seen_cmds.append(cmd), _FastProc())[1]), \
+             mock.patch.object(LP.players, "_find_running_potplayer_pid", return_value=99999), \
+             mock.patch.object(LP.players, "_pid_is_alive", side_effect=[True, False]):
+            LP.players._launch_and_wait_potplayer("http://127.0.0.1:9999/dash/a.mpd", allow_reuse=True)
+        self.assertEqual(seen_cmds[-1], [r"C:\Pot\PotPlayerMini64.exe", "http://127.0.0.1:9999/dash/a.mpd"])
+
+        with mock.patch.object(LP.config, "POTPLAYER", r"C:\Pot\PotPlayerMini64.exe"), \
+             mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: (seen_cmds.append(cmd), _FastProc())[1]), \
+             mock.patch.object(LP.players, "_find_running_potplayer_pid", return_value=0):
+            LP.players._launch_and_wait_potplayer("http://127.0.0.1:9999/dash/a.mpd", allow_reuse=True)
+        self.assertEqual(seen_cmds[-1], [r"C:\Pot\PotPlayerMini64.exe", "/new", "http://127.0.0.1:9999/dash/a.mpd"])
+
+        # 6) 静态 AST 回归守卫：livepot/gui.py 内 except ... as exc 下的 lambda 禁止直接捕获未绑定自由变量 exc
+        gui_src = (ROOT / "livepot" / "gui.py").read_text(encoding="utf-8")
+        tree = ast.parse(gui_src)
+        bad_lambdas = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and node.name:
+                ex_name = node.name
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Lambda):
+                        bound_args = {a.arg for a in (sub.args.args + sub.args.kwonlyargs)}
+                        for ref in ast.walk(sub.body):
+                            if isinstance(ref, ast.Name) and ref.id == ex_name and ex_name not in bound_args:
+                                bad_lambdas.append((sub.lineno, ex_name))
+        self.assertEqual(bad_lambdas, [], f"发现 Python 3 异常自由变量闭包隐患：{bad_lambdas}")
 
 
 if __name__ == "__main__":
