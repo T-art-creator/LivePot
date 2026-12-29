@@ -29,17 +29,25 @@ jobs:
         run: |
           python -X utf8 -m unittest discover -s tests -v
 
-      - name: Build portable full + lite zips
+      - name: Build portable full + lite + extension zips
         run: |
           powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Zip
           powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip
 
       - name: Smoke test (frozen full + lite exe --doctor & CLI help)
+        shell: pwsh
         run: |
           python -X utf8 LivePot.pyw --help
-          build\dist\LivePot\LivePot.exe --doctor --out _ci_doctor.md
-          build\dist\LivePot-lite\LivePot.exe --doctor --out _ci_doctor_lite.md
-          type _ci_doctor_lite.md
+          if ($LASTEXITCODE -ne 0) { throw "CLI --help failed ($LASTEXITCODE)" }
+          $p1 = Start-Process -FilePath "build\dist\LivePot\LivePot.exe" -ArgumentList "--doctor","--out","_ci_doctor.md" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Full exe --doctor failed ($($p1.ExitCode))" }
+          $p2 = Start-Process -FilePath "build\dist\LivePot-lite\LivePot.exe" -ArgumentList "--doctor","--out","_ci_doctor_lite.md" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Lite exe --doctor failed ($($p2.ExitCode))" }
+          Get-Content -Encoding UTF8 _ci_doctor.md
+          Get-Content -Encoding UTF8 _ci_doctor_lite.md
+          if (-not (Test-Path "build\dist\LivePot-browser-extension.zip")) { throw "Missing browser extension zip" }
+          if (-not (Test-Path "build\dist\SHA256SUMS.txt")) { throw "Missing SHA256SUMS.txt" }
+          Get-Content -Encoding UTF8 build\dist\SHA256SUMS.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -48,6 +56,8 @@ jobs:
           path: |
             build/dist/LivePot-portable-win64.zip
             build/dist/LivePot-lite-win64.zip
+            build/dist/LivePot-browser-extension.zip
+            build/dist/SHA256SUMS.txt
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
@@ -56,4 +66,6 @@ jobs:
           files: |
             build/dist/LivePot-portable-win64.zip
             build/dist/LivePot-lite-win64.zip
+            build/dist/LivePot-browser-extension.zip
+            build/dist/SHA256SUMS.txt
           generate_release_notes: true

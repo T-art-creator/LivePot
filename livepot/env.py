@@ -243,14 +243,14 @@ def build_diagnostic_report(env=None, summary=None):
 
 
 def clean_cache(keep_meta=True):
-    """清理 cache\\ 下的缓存视频与字幕文件（默认保留 argos_ready.json 与 pid 文件）。"""
+    """清理 cache\\ 下的缓存视频与字幕文件（默认保留 argos_ready.json、pid 与 PotPlayer/LAV 永久备份）。"""
     deleted = 0
     freed_bytes = 0
     if not config.CACHE_DIR.exists():
         return {"deleted": 0, "freed_bytes": 0, "freed_mb": 0.0}
-    keep_names = {"argos_ready.json", "livepot_gui.pid"} if keep_meta else set()
+    keep_names = {"argos_ready.json", "livepot_gui.pid", "lav_orig_backup.json"} if keep_meta else set()
     for p in list(config.CACHE_DIR.iterdir()):
-        if not p.is_file() or p.name in keep_names:
+        if not p.is_file() or p.name in keep_names or (keep_meta and p.name.endswith(".orig.bak")):
             continue
         try:
             sz = p.stat().st_size

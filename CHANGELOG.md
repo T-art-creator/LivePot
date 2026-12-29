@@ -2,6 +2,23 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.3.0] — 2026-12-29
+
+### 旗舰精修：全屏自动隐藏悬浮控制条 + 浏览器扩展 2.0 + 高 DPI 排布精修 + 自动化 Release 全绿灯
+- **全屏智能悬浮控制条（`hud_bar.py` + `livepot/gui.py`）**：
+  - 播放时自动在屏幕正上方收起为仅 `6px` 高的极细半透明胶囊把手（零画面遮挡），鼠标移至顶部中央自动丝滑展开（离开 `1.4s` 自动收起，支持 📌 固定展开）；
+  - 64 位安全 Win32 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `250ms` 非抢焦置顶心跳，在 PotPlayer 全屏下**无需 Alt+Tab** 即可直接开关实时翻译 / 直播弹幕 / 零转码无损录制（红灯实时显示录制时长与体积）、展开 **「📺 换台 ▾」** 菜单一键切收藏主播（直播中置顶高亮）或最近历史、或一键呼出主窗。
+- **Chrome / Edge 浏览器扩展 2.0 与本地唤起桥升级（`browser-extension/` + `livepot/bridge.py` + `livepot/gui.py`）**：
+  - `BridgeServer` 新增 `POST /sniff`（第三方网页流嗅探）、`POST /record`（远程无损录制启停）及 `GET /health` 的 `now_playing` 实时状态；
+  - 扩展新增全局快捷键 **`Alt+Shift+P`** 一键直投当前标签页、右键视频/链接菜单、弹窗内 **「🔍 嗅探本页流」**（选流直进 PotPlayer）、**「📺 两步左右分屏」** 与 **「● 远程录制」**；
+  - 便携打包默认内含 `browser-extension/` 并生成独立 `LivePot-browser-extension.zip` + `SHA256SUMS.txt`，主界面新增 **「🧩 浏览器扩展」** 一键安装引导弹窗与底栏唤起桥在线状态指示。
+- **4 处实测隐患根治与高 DPI 视觉零裁切精修**：
+  - 修复 `livepot/cli.py` 中 `--split` 帮助文本未转义 `%` 导致的 `--help` 崩溃与重复参数分支，新增永久 CLI `--help` 回归单测；
+  - 修复 `.github/workflows/release.yml` 未等待 GUI 子系统 `LivePot.exe` 落盘导致 Release 自动发布失败的缺陷，现自动发布 Full + Lite + Extension 三件套与 `SHA256SUMS.txt`；
+  - 修复 `livepot/env.py` `clean_cache(keep_meta=True)` 保护白名单，永久保护 `lav_orig_backup.json` 与 `*.orig.bak` 不被误清；
+  - 修复 `caption_window.py` Win32 首次 `SetWindowPos` 抢先于 Tk 几何落位的问题；重构主界面操作栏与日志栏为双行高 DPI 自适应排布，刷新无隐私实机三联浮窗与深浅双主题截图。
+- **测试与发布验证**：离线单测扩充至 **60 项全部通过**，同步推送 GitHub & Gitee 并验证 CI 与 Release 全程绿灯。
+
 ## [3.2.0] — 2026-12-29
 
 ### 新增：万能第三方网页视频嗅探 + HLS 防盗链重写代理 + 收藏开播自动无损录制

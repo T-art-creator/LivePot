@@ -196,8 +196,12 @@ def run_gui(force_new=False):
     dpi_mode = theme.enable_high_dpi()
     root = tk.Tk()
     root.title(f"{config.APP_TITLE}  v{config.VERSION}")
-    root.geometry("1120x780")
-    root.minsize(960, 680)
+    _sw = max(1024, root.winfo_screenwidth())
+    _sh = max(720, root.winfo_screenheight())
+    _init_w = min(1220, max(1060, _sw - 80))
+    _init_h = min(880, max(740, _sh - 90))
+    root.geometry(f"{_init_w}x{_init_h}")
+    root.minsize(1020, 720)
 
     # 单实例 / 旧进程检测（避免旧版 pythonw 窗口残留导致改动不生效）
     if not force_new:
@@ -262,24 +266,22 @@ def run_gui(force_new=False):
     # --- 登录 Cookie / 本机配置 ---
     opt = ttk.Frame(root, padding=(12, 0, 12, 6))
     opt.pack(fill="x")
-    ttk.Label(opt, text="登录 Cookie（B站会员画质）：").pack(side="left")
+    ttk.Label(opt, text="Cookie：").pack(side="left")
     _ck = (config._load_config().get("cookies") or {})
     _ck_init = "cookies.txt" if _ck.get("file") else (_ck.get("browser") or "不用")
     cookie_var = tk.StringVar(value=_ck_init)
-    cookie_box = ttk.Combobox(opt, textvariable=cookie_var, width=12,
+    cookie_box = ttk.Combobox(opt, textvariable=cookie_var, width=10,
                               state="readonly",
                               values=["不用", "cookies.txt", "edge", "chrome",
                                       "firefox", "brave", "opera"])
     cookie_box.pack(side="left", padx=(0, 6))
-    ttk.Label(opt, text="（读浏览器已有登录态，不碰密码）",
-              foreground="#888", font=("Microsoft YaHei UI", 9)).pack(side="left")
     pick_ck_btn = ttk.Button(opt, text="选 cookies.txt")
-    pick_ck_btn.pack(side="left", padx=(8, 0))
+    pick_ck_btn.pack(side="left", padx=(0, 4))
     check_login_btn = ttk.Button(opt, text="验证登录")
-    check_login_btn.pack(side="left", padx=(6, 0))
+    check_login_btn.pack(side="left", padx=(0, 4))
     qr_btn = ttk.Button(opt, text="扫码登录")
-    qr_btn.pack(side="left", padx=(6, 0))
-    ttk.Label(opt, text="点播：").pack(side="left", padx=(10, 0))
+    qr_btn.pack(side="left", padx=(0, 8))
+    ttk.Label(opt, text="点播：").pack(side="left")
     _vm = str(config._load_config().get("vod_mode") or "stream").lower()
     _vod_mode_labels = {
         "stream": "极速秒开（边播可拖）",
@@ -287,17 +289,17 @@ def run_gui(force_new=False):
         "pipe": "边下边播（管道兜底）",
     }
     vod_var = tk.StringVar(value=_vod_mode_labels.get(_vm, _vod_mode_labels["stream"]))
-    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=20, state="readonly",
+    vod_box = ttk.Combobox(opt, textvariable=vod_var, width=19, state="readonly",
                            values=list(_vod_mode_labels.values()))
     vod_box.pack(side="left", padx=(0, 6))
-    diag_btn = ttk.Button(opt, text="检测本机配置")
+    diag_btn = ttk.Button(opt, text="检测配置")
     diag_btn.pack(side="right")
     tune_pot_btn = ttk.Button(opt, text="🎛 播放器调优")
-    tune_pot_btn.pack(side="right", padx=(0, 6))
+    tune_pot_btn.pack(side="right", padx=(0, 5))
 
     # --- 画质列表（含 B站多P/番剧选集行）---
-    qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=8)
-    qual_frame.pack(fill="x", padx=12, pady=(0, 8))
+    qual_frame = ttk.LabelFrame(root, text="画质（默认自动）", padding=6)
+    qual_frame.pack(fill="x", padx=12, pady=(0, 6))
     part_row = ttk.Frame(qual_frame)
     part_row.pack(fill="x", pady=(0, 4))
     ttk.Label(part_row, text="选集/分P（B站多P或番剧自动启用）：").pack(side="left")
@@ -309,37 +311,47 @@ def run_gui(force_new=False):
     auto_next_chk.pack(side="left")
     bili_parts_items = []  # [{"page","part","label","url"}]
     play_session = {"id": 0}
-    qual_list = tk.Listbox(qual_frame, height=5, selectmode="single",
+    qual_list = tk.Listbox(qual_frame, height=4, selectmode="single",
                            font=("Microsoft YaHei UI", 10))
     qual_list.pack(fill="x")
     quality_items = []  # [{"name","label"}]
 
-    # --- 播放与实时翻译 ---
+    # --- 播放与实时覆盖层（双行精简排版，125%/150% DPI 零裁切）---
     play_frame = ttk.Frame(root, padding=(12, 0))
     play_frame.pack(fill="x")
-    play_btn = ttk.Button(play_frame, text="▶ 用 PotPlayer 播放", width=20)
-    play_btn.pack(side="left", pady=(0, 8))
+    play_row1 = ttk.Frame(play_frame)
+    play_row1.pack(fill="x", pady=(0, 4))
+    play_btn = ttk.Button(play_row1, text="▶ 用 PotPlayer 播放", width=20)
+    play_btn.pack(side="left")
     _tcfg_init = config._translate_cfg()
     translate_var = tk.BooleanVar(value=bool(_tcfg_init.get("enabled", False)))
-    translate_chk = ttk.Checkbutton(play_frame, text="实时翻译（英→中）", variable=translate_var)
-    translate_chk.pack(side="left", padx=(8, 4), pady=(0, 8))
+    translate_chk = ttk.Checkbutton(play_row1, text="实时翻译（英→中）", variable=translate_var)
+    translate_chk.pack(side="left", padx=(10, 6))
     danmaku_var = tk.BooleanVar(value=bool(config._ui_cfg().get("danmaku_enabled", False)))
-    danmaku_chk = ttk.Checkbutton(play_frame, text="直播弹幕", variable=danmaku_var)
-    danmaku_chk.pack(side="left", padx=(0, 4), pady=(0, 8))
-    danmaku_cfg_btn = ttk.Button(play_frame, text="弹幕设置…")
-    danmaku_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
-    translate_cfg_btn = ttk.Button(play_frame, text="翻译设置…")
-    translate_cfg_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
-    export_srt_btn = ttk.Button(play_frame, text="导出双语SRT")
-    export_srt_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
-    rec_btn = ttk.Button(play_frame, text="● 录制直播")
-    rec_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
-    stop_cap_btn = ttk.Button(play_frame, text="停止字幕")
-    stop_cap_btn.pack(side="left", padx=(0, 4), pady=(0, 8))
-    unlock_ct_btn = ttk.Button(play_frame, text="解除穿透")
-    unlock_ct_btn.pack(side="left", padx=(0, 6), pady=(0, 8))
+    danmaku_chk = ttk.Checkbutton(play_row1, text="直播弹幕", variable=danmaku_var)
+    danmaku_chk.pack(side="left", padx=(0, 6))
+    hud_var = tk.BooleanVar(value=bool(config._ui_cfg().get("hud_enabled", True)))
+    hud_chk = ttk.Checkbutton(play_row1, text="全屏悬浮条", variable=hud_var)
+    hud_chk.pack(side="left", padx=(0, 8))
     info_var = tk.StringVar(value="")
-    ttk.Label(play_frame, textvariable=info_var, foreground="#666").pack(side="left", padx=4)
+    ttk.Label(play_row1, textvariable=info_var, foreground="#666").pack(side="left", padx=4)
+
+    play_row2 = ttk.Frame(play_frame)
+    play_row2.pack(fill="x", pady=(0, 8))
+    translate_cfg_btn = ttk.Button(play_row2, text="翻译设置…")
+    translate_cfg_btn.pack(side="left", padx=(0, 5))
+    danmaku_cfg_btn = ttk.Button(play_row2, text="弹幕设置…")
+    danmaku_cfg_btn.pack(side="left", padx=(0, 5))
+    export_srt_btn = ttk.Button(play_row2, text="导出双语SRT")
+    export_srt_btn.pack(side="left", padx=(0, 5))
+    rec_btn = ttk.Button(play_row2, text="● 录制直播")
+    rec_btn.pack(side="left", padx=(0, 5))
+    stop_cap_btn = ttk.Button(play_row2, text="停止字幕")
+    stop_cap_btn.pack(side="left", padx=(0, 5))
+    unlock_ct_btn = ttk.Button(play_row2, text="解除穿透")
+    unlock_ct_btn.pack(side="left", padx=(0, 5))
+    ext_btn = ttk.Button(play_row2, text="🧩 浏览器扩展")
+    ext_btn.pack(side="right")
 
     # --- 收藏 / 播放历史（Notebook 双标签页）---
     nb = ttk.Notebook(root)
@@ -407,40 +419,46 @@ def run_gui(force_new=False):
     hist_clear_btn = ttk.Button(hist_btns, text="清空历史")
     hist_clear_btn.pack(side="right")
 
-    # --- 日志区（带实用工具栏）---
-    log_frame = ttk.LabelFrame(root, text="日志", padding=6)
-    log_frame.pack(fill="x", padx=12, pady=(0, 6))
+    # --- 日志区（双行实用工具栏，高 DPI 零裁切）---
+    log_frame = ttk.LabelFrame(root, text="日志与系统工具", padding=6)
+    log_frame.pack(fill="x", padx=12, pady=(0, 4))
     log_bar = ttk.Frame(log_frame)
     log_bar.pack(fill="x", pady=(0, 4))
-    log_copy_btn = ttk.Button(log_bar, text="复制全部")
+    log_copy_btn = ttk.Button(log_bar, text="复制日志")
     log_copy_btn.pack(side="left", padx=(0, 4))
-    log_open_btn = ttk.Button(log_bar, text="打开 run.log")
+    log_open_btn = ttk.Button(log_bar, text="run.log")
     log_open_btn.pack(side="left", padx=(0, 4))
-    log_clear_btn = ttk.Button(log_bar, text="清空视图")
+    log_clear_btn = ttk.Button(log_bar, text="清屏")
     log_clear_btn.pack(side="left", padx=(0, 4))
-    open_cache_btn = ttk.Button(log_bar, text="打开缓存目录")
+    open_cache_btn = ttk.Button(log_bar, text="缓存目录")
     open_cache_btn.pack(side="left", padx=(0, 4))
     open_rec_btn = ttk.Button(log_bar, text="录制目录")
     open_rec_btn.pack(side="left", padx=(0, 4))
-    clean_cache_btn = ttk.Button(log_bar, text="清理缓存")
+    clean_cache_btn = ttk.Button(log_bar, text="清缓存")
     clean_cache_btn.pack(side="left", padx=(0, 4))
     doctor_btn = ttk.Button(log_bar, text="全项体检")
     doctor_btn.pack(side="left", padx=(0, 4))
     bench_btn = ttk.Button(log_bar, text="线路测速")
     bench_btn.pack(side="left", padx=(0, 4))
-    stats_btn = ttk.Button(log_bar, text="观看统计")
+    stats_btn = ttk.Button(log_bar, text="统计")
     stats_btn.pack(side="left", padx=(0, 4))
     upd_btn = ttk.Button(log_bar, text="检查更新")
     upd_btn.pack(side="left")
+
+    log_bar2 = ttk.Frame(log_frame)
+    log_bar2.pack(fill="x", pady=(0, 4))
     _ucfg_init = config._ui_cfg()
     tray_min_var = tk.BooleanVar(value=bool(_ucfg_init.get("minimize_to_tray", False)))
     hotkey_var = tk.BooleanVar(value=bool(_ucfg_init.get("hotkey_enabled", False)))
-    hotkey_chk = ttk.Checkbutton(log_bar, text="热键 Ctrl+Alt+P 播剪贴板", variable=hotkey_var)
-    hotkey_chk.pack(side="right", padx=(6, 0))
-    tray_chk = ttk.Checkbutton(log_bar, text="最小化到托盘", variable=tray_min_var)
-    tray_chk.pack(side="right")
+    tray_chk = ttk.Checkbutton(log_bar2, text="最小化到托盘", variable=tray_min_var)
+    tray_chk.pack(side="left", padx=(0, 12))
+    hotkey_chk = ttk.Checkbutton(log_bar2, text="全局热键 Ctrl+Alt+P 播剪贴板", variable=hotkey_var)
+    hotkey_chk.pack(side="left", padx=(0, 12))
+    bridge_pill_var = tk.StringVar(value="扩展桥：启动中…")
+    ttk.Label(log_bar2, textvariable=bridge_pill_var, foreground="#64748B",
+              font=("Microsoft YaHei UI", 9)).pack(side="right")
 
-    log_text = tk.Text(log_frame, height=7, state="disabled", wrap="word",
+    log_text = tk.Text(log_frame, height=5, state="disabled", wrap="word",
                        font=("Consolas", 9))
     log_text.pack(fill="x")
 
@@ -733,6 +751,199 @@ def run_gui(force_new=False):
     danmaku_state = {"ctrl": None, "win": None, "rec": None}
     rec_state = {"rec": None, "stop": threading.Event()}
     live_monitor_state = {"mon": None}
+    hud_state = {"bar": None, "rec_text": ""}
+
+    def _sync_hud_state(playing=None, platform=None, quality_name=None, title=None, rec_text=None):
+        if rec_text is not None:
+            hud_state["rec_text"] = rec_text
+        bar = hud_state.get("bar")
+        if bar is None:
+            return
+        media = players.get_last_media() or {}
+        is_play = (not config._play_done.is_set()) if playing is None else bool(playing)
+        plat = platform if platform is not None else router.platform_name(media.get("platform") or "")
+        qual = quality_name if quality_name is not None else (media.get("quality") or "")
+        ttl = title if title is not None else (last_meta_cache.get("author") or last_meta_cache.get("title") or "")
+        is_rec = bool(rec_state.get("rec") is not None and rec_state["rec"].is_running)
+        bar.update_state(
+            playing=is_play,
+            platform=plat,
+            quality=qual,
+            title=ttl,
+            translating=bool(caption_state.get("win") is not None),
+            danmaku=bool(danmaku_state.get("win") is not None),
+            recording=is_rec,
+            rec_text=hud_state.get("rec_text", "") if is_rec else "",
+        )
+
+    def _hud_get_channels():
+        out = []
+        ordered = list(favorites)
+        if fav_live_status:
+            ordered.sort(key=lambda it: 0 if (fav_live_status.get(it.get("url", "")) or {}).get("live") is True else 1)
+        for it in ordered[:8]:
+            st = fav_live_status.get(it.get("url", "")) or {}
+            is_live = st.get("live") is True
+            prefix = "🟢 " if is_live else "☆ "
+            ttl = f" · {st['title'][:14]}" if is_live and st.get("title") else ""
+            out.append({
+                "label": f"{prefix}{it.get('name', '收藏')}{ttl}",
+                "url": it.get("url", ""),
+                "quality": it.get("quality", "smart"),
+                "proxy": bool(it.get("proxy")),
+                "live": is_live,
+            })
+        hist = positions.load_history()[:5]
+        if out and hist:
+            out.append({"sep": True})
+        for h in hist:
+            pname = router.platform_name(h.get("platform") or "")
+            ttl = (h.get("author") or h.get("title") or h.get("url", ""))[:22]
+            out.append({
+                "label": f"⏱ [{pname}] {ttl}",
+                "url": h.get("url", ""),
+                "quality": h.get("quality", "smart"),
+                "proxy": bool(h.get("proxy")),
+                "live": False,
+            })
+        return out
+
+    def _hud_toggle_translate():
+        if caption_state.get("win") is not None:
+            translate_var.set(False)
+            _stop_caption(silent=False)
+        else:
+            translate_var.set(True)
+            _save_translate_toggle()
+            if not config._play_done.is_set() and players.get_last_media():
+                _start_caption_for_gui()
+        _sync_hud_state()
+
+    def _hud_toggle_danmaku():
+        if danmaku_state.get("win") is not None:
+            danmaku_var.set(False)
+            _stop_danmaku(silent=False)
+        else:
+            danmaku_var.set(True)
+            _save_danmaku_toggle()
+            media = players.get_last_media() or {}
+            src_u = media.get("source_url") or url_var.get().strip()
+            if src_u and not config._play_done.is_set():
+                _start_danmaku_for_gui(src_u)
+        _sync_hud_state()
+
+    def _hud_switch_channel(item):
+        u = (item or {}).get("url") or ""
+        if not u:
+            return
+        url_var.set(u)
+        proxy_var.set(bool(item.get("proxy")))
+        _do_play(u, item.get("quality") or "smart")
+
+    def _ensure_hud_bar(expand_now=False):
+        if config.hud_bar is None:
+            return None
+        bar = hud_state.get("bar")
+        if bar is None or not hasattr(bar, "is_open") or getattr(bar, "_closed", False):
+            bar = config.hud_bar.FullscreenHudBar(
+                parent=root,
+                on_toggle_translate=lambda: root.after(0, _hud_toggle_translate),
+                on_toggle_danmaku=lambda: root.after(0, _hud_toggle_danmaku),
+                on_toggle_record=lambda: root.after(0, _toggle_recording),
+                on_switch_channel=lambda it: root.after(0, lambda x=it: _hud_switch_channel(x)),
+                get_channels=_hud_get_channels,
+                on_show_main=lambda: root.after(0, _show_main_window),
+                on_close=lambda: root.after(0, _hide_hud_bar),
+                pinned=False,
+            )
+            hud_state["bar"] = bar
+        else:
+            bar.show()
+        _sync_hud_state()
+        if expand_now:
+            bar.expand()
+        return bar
+
+    def _hide_hud_bar():
+        bar = hud_state.get("bar")
+        if bar is not None:
+            try:
+                bar.hide()
+            except Exception:
+                pass
+
+    def _close_hud_bar():
+        bar = hud_state.get("bar")
+        hud_state["bar"] = None
+        if bar is not None:
+            try:
+                bar.close()
+            except Exception:
+                pass
+
+    def _toggle_hud_setting():
+        en = bool(hud_var.get())
+        ucfg = config._ui_cfg()
+        ucfg["hud_enabled"] = en
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        if not en:
+            _hide_hud_bar()
+            config.log("全屏悬浮控制条已关闭。")
+        else:
+            config.log("全屏悬浮控制条已开启（播放时自动停靠屏幕正上方，鼠标移至顶部边缘展开，支持翻译/弹幕/录制/换台）。")
+            if not config._play_done.is_set() and players.get_last_media():
+                _ensure_hud_bar(expand_now=True)
+
+    def _open_extension_guide():
+        ext_dir = config.BASE / "browser-extension"
+        dlg = tk.Toplevel(root)
+        dlg.title("Chrome / Edge 浏览器扩展 2.0 安装引导")
+        dlg.geometry("560x360")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        bs = bridge_holder.get("srv")
+        b_status = f"● 本机唤起桥运行中：http://127.0.0.1:{bs.actual_port}" if bs else "○ 本机唤起桥未启动（端口 17866 可能被占用）"
+        ttk.Label(frm, text=b_status, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+
+        guide = (
+            "安装后可在任意网页（含不知名第三方视频站）按 Alt+Shift+P、点图标或右键一键投进 PotPlayer，\n"
+            "并支持「🔍 嗅探本页流」「📺 两步左右分屏」「● 远程无损录制」：\n\n"
+            "1. 复制下方扩展页地址，粘贴到 Edge 或 Chrome 地址栏并回车；\n"
+            "2. 打开页面右上角的「开发人员模式」开关；\n"
+            "3. 点击「加载解压缩的扩展」，选择本机扩展目录即可：\n"
+            f"   {ext_dir}"
+        )
+        ttk.Label(frm, text=guide, justify="left", wraplength=520).pack(anchor="w", pady=(0, 12))
+
+        def _copy_txt(val, label):
+            root.clipboard_clear()
+            root.clipboard_append(val)
+            status_var.set(f"已复制 {label}：{val}")
+            messagebox.showinfo("已复制", f"已复制 {val}\n请粘贴到浏览器地址栏并回车。", parent=dlg)
+
+        def _open_ext_folder():
+            if ext_dir.is_dir():
+                try:
+                    os.startfile(str(ext_dir))
+                except Exception as exc:
+                    messagebox.showerror("打开失败", str(exc), parent=dlg)
+            else:
+                messagebox.showwarning("目录未找到", f"未找到 {ext_dir}，请从 GitHub/Gitee Releases 下载 LivePot-browser-extension.zip。", parent=dlg)
+
+        row_b = ttk.Frame(frm)
+        row_b.pack(fill="x", pady=(6, 0))
+        ttk.Button(row_b, text="打开扩展目录", command=_open_ext_folder).pack(side="left", padx=(0, 6))
+        ttk.Button(row_b, text="复制 edge://extensions", command=lambda: _copy_txt("edge://extensions", "Edge 扩展页")).pack(side="left", padx=(0, 6))
+        ttk.Button(row_b, text="复制 chrome://extensions", command=lambda: _copy_txt("chrome://extensions", "Chrome 扩展页")).pack(side="left", padx=(0, 6))
+        ttk.Button(row_b, text="关闭", command=dlg.destroy).pack(side="right")
+        theme.apply_theme(root, cur_theme["name"], style=style)
 
     def _close_dm_recorder():
         drec = danmaku_state.get("rec")
@@ -756,6 +967,7 @@ def run_gui(force_new=False):
             rec_btn.config(text="● 录制直播")
         except Exception:
             pass
+        _sync_hud_state(rec_text="")
         if rec is None:
             return
         def _do_stop():
@@ -791,6 +1003,10 @@ def run_gui(force_new=False):
         label = last_meta_cache.get("author") or media.get("platform") or "live"
         auto_mp4 = bool(config._ui_cfg().get("auto_remux_mp4", False))
 
+        def _on_rec_status(s):
+            short = s.replace("录制中：", "").replace("录制中:", "").strip()
+            root.after(0, lambda txt=s, st=short: (status_var.set(txt), _sync_hud_state(rec_text=st)))
+
         def _boot():
             try:
                 r = asr.start_live_recording(
@@ -798,15 +1014,16 @@ def run_gui(force_new=False):
                     label=label,
                     wait_timeout=15.0,
                     stop_flag=rec_state["stop"],
-                    on_status=lambda s: root.after(0, lambda txt=s: status_var.set(txt)),
+                    on_status=_on_rec_status,
                     auto_remux_mp4=auto_mp4,
                 )
                 if r is None or rec_state["stop"].is_set():
                     if r is not None:
                         r.stop(timeout=3.0)
-                    root.after(0, lambda: rec_btn.config(text="● 录制直播"))
+                    root.after(0, lambda: (rec_btn.config(text="● 录制直播"), _sync_hud_state(rec_text="")))
                 else:
                     rec_state["rec"] = r
+                    root.after(0, lambda: _sync_hud_state(rec_text="00:00"))
                     # 若同时开启了弹幕浮窗，自动生成同名 PotPlayer 滚动 .ass 弹幕字幕
                     if (
                         danmaku_state.get("win") is not None
@@ -985,6 +1202,7 @@ def run_gui(force_new=False):
                 pass
         if not silent and (ctrl is not None or win is not None):
             config.log("直播弹幕浮窗已关闭。")
+        _sync_hud_state()
 
     def _save_danmaku_toggle():
         enabled = bool(danmaku_var.get())
@@ -1052,6 +1270,7 @@ def run_gui(force_new=False):
             log_fn=config.log,
         )
         danmaku_state["ctrl"] = ctrl
+        _sync_hud_state()
 
     def _open_danmaku_settings():
         dcfg = config._danmaku_cfg()
@@ -1175,6 +1394,7 @@ def run_gui(force_new=False):
                 pass
         if not silent and (ctrl is not None or win is not None):
             config.log("实时翻译字幕已停止。")
+        _sync_hud_state()
 
     def _save_translate_toggle():
         enabled = bool(translate_var.get())
@@ -1543,6 +1763,7 @@ def run_gui(force_new=False):
             on_state_change=_persist_caption_win_state,
         )
         caption_state["win"] = win
+        _sync_hud_state()
 
         def _on_cap(en, zh, meta):
             win.show(en, zh)
@@ -1826,6 +2047,9 @@ def run_gui(force_new=False):
             _stop_caption(silent=True)
             _stop_danmaku(silent=True)
             _stop_recording(silent=False)
+            _sync_hud_state(playing=False, rec_text="")
+            if hud_state.get("bar") is not None and not getattr(hud_state["bar"], "_pinned", False):
+                _hide_hud_bar()
             if play_session["id"] != my_sid:
                 return
             if custom_queue_state["active"] and custom_queue_state["urls"]:
@@ -1878,6 +2102,11 @@ def run_gui(force_new=False):
                     root.after(0, _start_caption_for_gui)
                 if want_danmaku:
                     root.after(0, lambda u=norm_u: _start_danmaku_for_gui(u))
+                if hud_var.get():
+                    root.after(150, lambda p=router.platform_name(router.detect_platform(norm_u)), qn=qual: (
+                        _ensure_hud_bar(expand_now=False),
+                        _sync_hud_state(playing=True, platform=p, quality_name=qn),
+                    ))
             except config.huya.OfflineError as exc:
                 err_msg = str(exc)
                 config.log(f"未开播：{err_msg}")
@@ -2338,11 +2567,44 @@ def run_gui(force_new=False):
                 daemon=True,
             ).start()
 
+    def _bridge_get_status():
+        media = players.get_last_media() or {}
+        is_play = (not config._play_done.is_set()) and bool(media)
+        is_rec = bool(rec_state.get("rec") is not None and rec_state["rec"].is_running)
+        if not is_play and not is_rec:
+            return {}
+        return {
+            "playing": is_play,
+            "platform": router.platform_name(media.get("platform") or ""),
+            "quality": media.get("quality") or "",
+            "title": last_meta_cache.get("author") or last_meta_cache.get("title") or "",
+            "recording": is_rec,
+        }
+
+    def _on_bridge_record(action):
+        is_rec = bool(rec_state.get("rec") is not None and rec_state["rec"].is_running)
+        if action == "stop" or (action == "toggle" and is_rec):
+            root.after(0, lambda: _stop_recording(silent=False))
+            return {"recording": False, "msg": "已停止无损录制。"}
+        if config._play_done.is_set() or not players.get_last_media():
+            return {"recording": False, "msg": "当前没有正在播放的直播，请先开始播放。"}
+        root.after(0, _toggle_recording)
+        return {"recording": True, "msg": "已启动当前直播无损录制。"}
+
     try:
-        bsrv = bridge.BridgeServer(on_play=_on_bridge_play, on_split=_on_bridge_split)
+        bsrv = bridge.BridgeServer(
+            on_play=_on_bridge_play,
+            on_split=_on_bridge_split,
+            on_record=_on_bridge_record,
+            get_status=_bridge_get_status,
+        )
         if bsrv.start():
             bridge_holder["srv"] = bsrv
+            bridge_pill_var.set(f"● 扩展桥 127.0.0.1:{bsrv.actual_port}")
+        else:
+            bridge_pill_var.set("○ 扩展桥未启动（端口占用）")
     except Exception as exc:
+        bridge_pill_var.set("○ 扩展桥跳过")
         config.log(f"浏览器唤起桥初始化跳过：{exc}")
 
     def _on_main_close():
@@ -2353,6 +2615,7 @@ def run_gui(force_new=False):
                 bs.stop()
             except Exception:
                 pass
+        _close_hud_bar()
         _stop_caption(silent=True, sync=True)
         _stop_danmaku(silent=True, sync=True)
         _stop_recording(silent=True, sync=True)
@@ -2382,6 +2645,7 @@ def run_gui(force_new=False):
                     ("播放最近一条", lambda: root.after(0, _play_latest_history)),
                     ("播放刚开播主播", lambda: root.after(0, _play_last_went_live)),
                     ("播放剪贴板链接 (Ctrl+Alt+P)", lambda: root.after(0, _play_clipboard_direct)),
+                    ("展开全屏悬浮条", lambda: root.after(0, lambda: _ensure_hud_bar(expand_now=True))),
                     ("---", None),
                     ("停止实时字幕", lambda: root.after(0, lambda: _stop_caption(silent=False))),
                     ("关闭直播弹幕", lambda: root.after(0, lambda: _stop_danmaku(silent=False))),
@@ -2408,12 +2672,14 @@ def run_gui(force_new=False):
     play_btn.config(command=_do_play)
     translate_chk.config(command=_save_translate_toggle)
     danmaku_chk.config(command=_save_danmaku_toggle)
+    hud_chk.config(command=_toggle_hud_setting)
     danmaku_cfg_btn.config(command=_open_danmaku_settings)
     translate_cfg_btn.config(command=_open_translate_settings)
     export_srt_btn.config(command=_do_export_srt)
     rec_btn.config(command=_toggle_recording)
     stop_cap_btn.config(command=lambda: _stop_caption(silent=False))
     unlock_ct_btn.config(command=_unlock_caption_click_through)
+    ext_btn.config(command=_open_extension_guide)
     cookie_box.bind("<<ComboboxSelected>>", _save_cookie)
     pick_ck_btn.config(command=_pick_cookie_file)
     check_login_btn.config(command=_check_login)

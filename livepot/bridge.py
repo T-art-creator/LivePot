@@ -30,11 +30,14 @@ def _allowed_origin(origin):
 class BridgeServer:
     """线程安全、轻量无依赖的本地 HTTP 唤起服务（供浏览器扩展调用）。"""
 
-    def __init__(self, on_play=None, on_split=None, host=BRIDGE_HOST, port=BRIDGE_PORT):
+    def __init__(self, on_play=None, on_split=None, on_record=None, get_status=None,
+                 host=BRIDGE_HOST, port=BRIDGE_PORT):
         self.host = host
         self.port = int(port)
         self._on_play = on_play
         self._on_split = on_split
+        self._on_record = on_record
+        self._get_status = get_status
         self._srv = None
         self._thread = None
         self._lock = threading.Lock()
@@ -81,12 +84,21 @@ class BridgeServer:
             def do_GET(self):  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path in ("/health", "/status", "/"):
+                    now_playing = {}
+                    if callable(bridge._get_status):
+                        try:
+                            st = bridge._get_status()
+                            if isinstance(st, dict):
+                                now_playing = st
+                        except Exception:
+                            pass
                     self._send_json(200, {
                         "ok": True,
                         "app": config.APP_NAME,
                         "version": config.VERSION,
                         "pid": os.getpid(),
                         "port": bridge.actual_port,
+                        "now_playing": now_playing,
                     })
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
@@ -171,6 +183,56 @@ class BridgeServer:
                             self._send_json(500, {"ok": False, "error": str(exc)})
                             return
                     self._send_json(200, {"ok": True, "urls": clean, "quality": payload["quality"]})
+                    return
+
+                if path == "/sniff":
+                    if config.web_sniffer is None:
+                        self._send_json(503, {"ok": False, "error": "web_sniffer not loaded"})
+                        return
+                    raw_url = str(data.get("url") or "").strip()
+                    norm_url = router.normalize_url(raw_url)
+                    if not norm_url or not norm_url.startswith(("http://", "https://")):
+                        self._send_json(400, {"ok": False, "error": "invalid url"})
+                        return
+                    px = config.DEFAULT_PROXY if data.get("proxy") else None
+                    try:
+                        sn = config.web_sniffer.sniff(norm_url, proxy=px, timeout=15.0)
+                    except Exception as exc:
+                        self._send_json(404, {"ok": False, "error": str(exc)})
+                        return
+                    streams = [
+                        {
+                            "name": st.get("name") or f"sniff:{i}",
+                            "label": st.get("label") or f"嗅探流 #{i + 1}",
+                            "kind": st.get("kind") or "media",
+                            "url": st.get("url") or "",
+                        }
+                        for i, st in enumerate(sn.get("streams") or [])
+                    ]
+                    self._send_json(200, {
+                        "ok": True,
+                        "url": norm_url,
+                        "title": sn.get("title") or "",
+                        "source": sn.get("source") or "",
+                        "streams": streams,
+                    })
+                    return
+
+                if path == "/record":
+                    action = str(data.get("action") or "toggle").strip().lower()
+                    if action not in ("toggle", "start", "stop"):
+                        self._send_json(400, {"ok": False, "error": "invalid record action"})
+                        return
+                    res = {"ok": True, "action": action}
+                    if callable(bridge._on_record):
+                        try:
+                            out = bridge._on_record(action)
+                            if isinstance(out, dict):
+                                res.update(out)
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": str(exc)})
+                            return
+                    self._send_json(200, res)
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})

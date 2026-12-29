@@ -1107,7 +1107,9 @@ class CaptionWindow:
             self._en_lbl.config(wraplength=wrap)
             self._zh_lbl.config(wraplength=wrap)
             self.win.geometry(f"{w}x{h}+{px}+{py}")
+            self.win.update_idletasks()
             self._keep_topmost()
+            self.win.geometry(f"{w}x{h}+{px}+{py}")
 
         _apply()
 

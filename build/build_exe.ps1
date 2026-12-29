@@ -63,6 +63,7 @@ hiddenimports = [
     "recorder",
     "potplayer_tuner",
     "web_sniffer",
+    "hud_bar",
     "qrcode",
     "PIL.Image",
     "PIL.ImageTk",
@@ -220,6 +221,9 @@ if ($OneFile) {
     foreach ($doc in @("README.md", "README.en.md", "使用说明.md", "CHANGELOG.md", "LICENSE")) {
         if (Test-Path $doc) { Copy-Item $doc $dirOut -Force }
     }
+    if (Test-Path "browser-extension") {
+        Copy-Item "browser-extension" (Join-Path $dirOut "browser-extension") -Recurse -Force
+    }
     Write-Host ""
     Write-Host "完成：$exe（便携目录总计 $dirMb MB）"
 }
@@ -235,6 +239,9 @@ if ($Zip) {
         foreach ($doc in @("README.md", "README.en.md", "使用说明.md", "CHANGELOG.md", "LICENSE")) {
             if (Test-Path $doc) { Copy-Item $doc $stage }
         }
+        if (Test-Path "browser-extension") {
+            Copy-Item "browser-extension" (Join-Path $stage "browser-extension") -Recurse -Force
+        }
         Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
         Remove-Item -Recurse -Force $stage
     } else {
@@ -243,6 +250,28 @@ if ($Zip) {
     }
     $zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
     Write-Host "绿色版压缩包：$zipPath ($zipMb MB)"
+
+    if (Test-Path "browser-extension") {
+        $extZip = Join-Path $OutDir "LivePot-browser-extension.zip"
+        if (Test-Path $extZip) { Remove-Item -Force $extZip }
+        Compress-Archive -Path "browser-extension\*" -DestinationPath $extZip -Force
+        $extKb = [Math]::Round((Get-Item $extZip).Length / 1KB, 1)
+        Write-Host "浏览器扩展包：$extZip ($extKb KB)"
+    }
+
+    $sumLines = @()
+    foreach ($fn in @("LivePot-portable-win64.zip", "LivePot-lite-win64.zip", "LivePot-browser-extension.zip")) {
+        $fp = Join-Path $OutDir $fn
+        if (Test-Path $fp) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $fp).Hash.ToLower()
+            $sumLines += "$h  $fn"
+        }
+    }
+    if ($sumLines.Count -gt 0) {
+        $sumFile = Join-Path $OutDir "SHA256SUMS.txt"
+        Set-Content -Path $sumFile -Value ($sumLines -join "`n") -Encoding UTF8
+        Write-Host "校验文件：$sumFile"
+    }
 }
 
 Write-Host "提示：便携包不含 ffmpeg/PotPlayer，仍需用户自备；"

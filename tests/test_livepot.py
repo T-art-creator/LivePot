@@ -383,7 +383,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "3.2.0")
+        self.assertEqual(LP.VERSION, "3.3.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -636,7 +636,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "3.2.0")
+        self.assertEqual(LP.VERSION, "3.3.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -1249,6 +1249,136 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            web_sniffer.clear_sniff_cache()
+
+    def test_v330_cli_help_exits_zero_and_no_argparse_format_crash(self):
+        import subprocess as _sp
+        proc = _sp.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "LivePot.pyw"), "--help"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+        self.assertIn("--split", proc.stdout)
+        self.assertIn("--sniff", proc.stdout)
+        self.assertIn("--tune-pot", proc.stdout)
+
+    def test_v330_clean_cache_preserves_tuner_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            (td_p / "video_demo.mp4").write_bytes(b"123456")
+            (td_p / "argos_ready.json").write_text("{}", encoding="utf-8")
+            (td_p / "lav_orig_backup.json").write_text('{"backup":1}', encoding="utf-8")
+            (td_p / "PotPlayerMini64.ini.livepot.orig.bak").write_text("bak", encoding="utf-8")
+            with mock.patch.object(LP.config, "CACHE_DIR", td_p):
+                res = LP.clean_cache(keep_meta=True)
+            self.assertEqual(res["deleted"], 1)
+            self.assertFalse((td_p / "video_demo.mp4").exists())
+            self.assertTrue((td_p / "argos_ready.json").exists())
+            self.assertTrue((td_p / "lav_orig_backup.json").exists())
+            self.assertTrue((td_p / "PotPlayerMini64.ini.livepot.orig.bak").exists())
+
+    def test_v330_hud_bar_geometry_cursor_trigger_and_status(self):
+        import hud_bar as _hb
+
+        x, y, w, h = _hb.compute_hud_geometry(1920, 1080, 680, 44, collapsed=True)
+        self.assertEqual((y, h), (0, _hb.HANDLE_H))
+        self.assertEqual(x, (1920 - w) // 2)
+
+        ex, ey, ew, eh = _hb.compute_hud_geometry(1920, 1080, 720, 44, collapsed=False)
+        self.assertEqual((ew, eh, ey), (720, 44, _hb.BAR_Y_OFFSET))
+        self.assertEqual(ex, (1920 - 720) // 2)
+
+        # 未展开时：移到顶部正中触发，角落不触发
+        self.assertTrue(_hb.should_expand_for_cursor(960, 2, 1920, ex, ey, ew, eh, expanded=False))
+        self.assertFalse(_hb.should_expand_for_cursor(100, 2, 1920, ex, ey, ew, eh, expanded=False))
+        self.assertFalse(_hb.should_expand_for_cursor(960, 120, 1920, ex, ey, ew, eh, expanded=False))
+        # 已展开时：在条内保持展开，远离则收起
+        self.assertTrue(_hb.should_expand_for_cursor(960, 35, 1920, ex, ey, ew, eh, expanded=True))
+        self.assertFalse(_hb.should_expand_for_cursor(960, 300, 1920, ex, ey, ew, eh, expanded=True))
+
+        s_norm = _hb.format_hud_status(platform="虎牙", quality="蓝光4M", title="这是一个非常长的直播间测试标题内容")
+        self.assertIn("虎牙", s_norm)
+        self.assertIn("蓝光4M", s_norm)
+        self.assertIn("…", s_norm)
+        s_rec = _hb.format_hud_status(platform="B站", quality="1080P", recording=True, rec_text="02:15")
+        self.assertIn("● 录制中 02:15", s_rec)
+
+    def test_v330_bridge_v2_health_now_playing_sniff_and_record(self):
+        import http.server as _hs
+        import threading as _th
+        import urllib.request as _ur
+
+        rec_calls = []
+
+        class _MockPage(_hs.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/p":
+                    b = b"<html><title>BridgeSniff</title><video src='/v.mp4'></video></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                elif self.path == "/v.mp4":
+                    mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"0" * 1024
+                    self.send_response(206)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Range", f"bytes 0-{len(mp4)-1}/{len(mp4)}")
+                    self.send_header("Content-Length", str(len(mp4)))
+                    self.end_headers()
+                    self.wfile.write(mp4)
+                else:
+                    self.send_error(404)
+            def log_message(self, *a): pass
+
+        page_srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _MockPage)
+        page_port = page_srv.server_address[1]
+        _th.Thread(target=page_srv.serve_forever, daemon=True).start()
+
+        srv = LP.BridgeServer(
+            on_record=lambda act: (rec_calls.append(act), {"recording": True})[1],
+            get_status=lambda: {"playing": True, "platform": "虎牙", "quality": "蓝光4M", "recording": False},
+            port=0,
+        )
+        self.assertTrue(srv.start())
+        opener = _ur.build_opener(_ur.ProxyHandler({}))
+        web_sniffer.clear_sniff_cache()
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}"
+            with opener.open(f"{base}/health", timeout=5) as r:
+                hd = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(hd["version"], LP.VERSION)
+                self.assertEqual(hd["now_playing"]["platform"], "虎牙")
+
+            # POST /sniff
+            req_sn = _ur.Request(
+                f"{base}/sniff",
+                data=json.dumps({"url": f"http://127.0.0.1:{page_port}/p"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "chrome-extension://testext"},
+                method="POST",
+            )
+            with opener.open(req_sn, timeout=10) as r:
+                sd = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(sd["ok"])
+                self.assertEqual(sd["title"], "BridgeSniff")
+                self.assertGreaterEqual(len(sd["streams"]), 1)
+
+            # POST /record
+            req_rc = _ur.Request(
+                f"{base}/record",
+                data=json.dumps({"action": "toggle"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "chrome-extension://testext"},
+                method="POST",
+            )
+            with opener.open(req_rc, timeout=5) as r:
+                rd = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(rd["ok"])
+                self.assertTrue(rd["recording"])
+                self.assertEqual(rec_calls, ["toggle"])
+        finally:
+            srv.stop()
+            page_srv.shutdown()
+            page_srv.server_close()
             web_sniffer.clear_sniff_cache()
 
 

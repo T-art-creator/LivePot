@@ -6,9 +6,9 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      width: 320px;
+      width: 348px;
       padding: 14px;
-      background: #181A1F;
+      background: #161922;
       color: #E8ECF2;
       font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
       font-size: 13px;
@@ -29,36 +29,50 @@
     }
     .pill.ok { background: #14532D; color: #86EFAC; }
     .pill.off { background: #7C2D12; color: #FDBA74; }
+    .now-bar {
+      display: none;
+      margin-bottom: 9px;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: #1E2534;
+      border: 1px solid #2D384D;
+      font-size: 11px;
+      color: #93C5FD;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .now-bar.show { display: block; }
     .url-box {
       width: 100%;
       padding: 7px 9px;
       border-radius: 6px;
       border: 1px solid #303643;
-      background: #222630;
+      background: #202531;
       color: #D1D5DB;
       font-size: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 9px;
     }
     .row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 10px;
+      margin-bottom: 9px;
     }
     select {
       flex: 1;
       padding: 6px 8px;
       border-radius: 6px;
       border: 1px solid #303643;
-      background: #222630;
+      background: #202531;
       color: #E8ECF2;
       font-size: 12px;
     }
     .checks {
       display: flex;
       gap: 14px;
-      margin-bottom: 12px;
+      margin-bottom: 11px;
       font-size: 12px;
       color: #CBD5E1;
     }
@@ -76,9 +90,41 @@
     }
     .btn:hover { background: #1D4ED8; }
     .btn:disabled { background: #374151; color: #9CA3AF; cursor: not-allowed; }
+    .sub-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr 0.85fr;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .sbtn {
+      padding: 6px 6px;
+      border: 1px solid #30384A;
+      border-radius: 6px;
+      background: #202531;
+      color: #D8E0EB;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .sbtn:hover { background: #2A3142; }
+    .sbtn.active { border-color: #2563EB; background: #1E3A8A; color: #DBEAFE; }
+    .sbtn.rec { border-color: #DC2626; background: #7F1D1D; color: #FECACA; }
+    .sniff-box {
+      display: none;
+      margin-top: 9px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: #1B202C;
+      border: 1px solid #2D3648;
+    }
+    .sniff-box.show { display: block; }
+    .sniff-hdr {
+      font-size: 11px;
+      color: #94A3B8;
+      margin-bottom: 6px;
+    }
     .msg {
       margin-top: 9px;
-      font-size: 12px;
+      font-size: 11.5px;
       line-height: 1.45;
       min-height: 18px;
       color: #9CA3AF;
@@ -92,6 +138,7 @@
     <div class="title">⚡ LivePot</div>
     <div id="statusPill" class="pill">检测桌面端…</div>
   </div>
+  <div id="nowBar" class="now-bar"></div>
   <input id="urlInput" class="url-box" type="text" placeholder="自动读取当前标签页链接…">
   <div class="row">
     <label for="qualSel">画质</label>
@@ -104,11 +151,24 @@
     </select>
   </div>
   <div class="checks">
-    <label><input id="chkTrans" type="checkbox"> 开启实时翻译</label>
-    <label><input id="chkDm" type="checkbox"> 开启直播弹幕</label>
+    <label><input id="chkTrans" type="checkbox"> 实时翻译</label>
+    <label><input id="chkDm" type="checkbox"> 直播弹幕</label>
+    <label><input id="chkProxy" type="checkbox"> 走代理</label>
   </div>
-  <button id="playBtn" class="btn">▶ 立即在 PotPlayer 播放</button>
-  <div id="msgBox" class="msg">右键任意视频/直播链接也可直接发送到 LivePot。</div>
+  <button id="playBtn" class="btn">▶ 立即在 PotPlayer 播放（Alt+Shift+P）</button>
+  <div class="sub-actions">
+    <button id="sniffBtn" class="sbtn" title="嗅探不知名第三方网页里的真实 .m3u8/.mp4 视频流">🔍 嗅探本页流</button>
+    <button id="splitBtn" class="sbtn" title="先点设为左屏，换标签页再点启动左右双屏">📺 设为左屏</button>
+    <button id="recBtn" class="sbtn" title="启停桌面端当前直播无损录制">● 录制</button>
+  </div>
+  <div id="sniffBox" class="sniff-box">
+    <div id="sniffHdr" class="sniff-hdr">已发现第三方视频流：</div>
+    <div class="row" style="margin-bottom: 0;">
+      <select id="sniffSel"></select>
+      <button id="sniffPlayBtn" class="sbtn active" style="padding: 6px 10px;">播此流</button>
+    </div>
+  </div>
+  <div id="msgBox" class="msg">支持主流直播/点播与任意第三方网页；右键链接或按 Alt+Shift+P 也可直投。</div>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -70,6 +70,11 @@ try:
 except Exception:
     web_sniffer = None
 
+try:
+    import hud_bar
+except Exception:
+    hud_bar = None
+
 FAV_FILE = BASE / "favorites.json"
 HISTORY_FILE = BASE / "history.json"
 HISTORY_LIMIT = 30
@@ -80,7 +85,7 @@ RECORDINGS_DIR = BASE / "recordings"
 
 APP_NAME = "LivePot"
 APP_TITLE = "LivePot — 直播间 / 视频 一键 PotPlayer"
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 
 # 便携目录：把 ffmpeg.exe 放进 tools/ 也能被找到（发布包默认做法）
 TOOLS_DIR = BASE / "tools"
@@ -280,6 +285,7 @@ def _ui_cfg():
         "live_monitor_interval": 120,
         "auto_record_on_live": False,
         "auto_remux_mp4": False,
+        "hud_enabled": True,
         "live_low_latency": True,
         "pot_preset": "balanced",
         "theme": "light",

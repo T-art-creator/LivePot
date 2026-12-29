@@ -77,7 +77,7 @@ def cli_main():
                         choices=["status", "balanced", "lowlatency", "quality", "restore"],
                         help="PotPlayer 画质/硬解/低延迟调优：status 体检 / balanced 均衡 / lowlatency 电竞低延迟 / quality 影院高画质 / restore 还原原版")
     parser.add_argument("--split", nargs=2, metavar=("LEFT_URL", "RIGHT_URL"),
-                        help="赛事多视角左右分屏同看：同时开启两个 PotPlayer 并自动左右 50% 对齐")
+                        help="赛事多视角左右分屏同看：同时开启两个 PotPlayer 并自动左右 50%% 对齐")
     parser.add_argument("--check-update", action="store_true",
                         help="检查 GitHub / Gitee 是否有 LivePot 新版本发布")
     parser.add_argument("--sniff", metavar="URL",
@@ -195,36 +195,6 @@ def cli_main():
             print(f"调优后评分：{info_after['score']} / 100", flush=True)
         if not args.url and not getattr(args, "split", None) and not getattr(args, "check_update", False):
             return
-
-    if getattr(args, "check_update", False):
-        res = env.check_for_updates(timeout=6.0)
-        print(res["msg"], flush=True)
-        if not args.url and not getattr(args, "split", None) and not getattr(args, "sniff", None):
-            return
-
-    if getattr(args, "sniff", None):
-        if config.web_sniffer is None:
-            print("未加载 web_sniffer 模块。", flush=True)
-            sys.exit(2)
-        px = config.DEFAULT_PROXY if args.proxy else None
-        try:
-            sn = config.web_sniffer.sniff(args.sniff, proxy=px)
-        except Exception as exc:
-            print(f"嗅探失败：{exc}", flush=True)
-            sys.exit(1)
-        print(f"网页标题：{sn.get('title') or '(无)'}｜方式：{sn.get('source')}｜发现 {len(sn.get('streams') or [])} 条可播流：", flush=True)
-        for i, st in enumerate(sn.get("streams") or [], 1):
-            print(f"  [{i}] {st.get('label')} -> {config.sanitize(st.get('url', ''))}", flush=True)
-        return
-
-    if getattr(args, "split", None):
-        u_l, u_r = args.split
-        p_l = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_l)) else None
-        p_r = config.DEFAULT_PROXY if (args.proxy or router.needs_proxy(u_r)) else None
-        res = players.play_split_screen(u_l, u_r, quality_name=args.quality, proxy_left=p_l, proxy_right=p_r)
-        config.drain_log()
-        print(f"分屏同看已启动：左={res['routes'][0]} ｜ 右={res['routes'][1]}", flush=True)
-        return
 
     if getattr(args, "queue_file", None):
         q_urls = positions.load_queue_urls(args.queue_file)

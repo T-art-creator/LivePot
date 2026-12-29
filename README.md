@@ -4,13 +4,14 @@
 
 **把任意直播间与点播视频，一键送进调优到极致的 PotPlayer。**
 
-*虎牙 · B站 · 斗鱼 · 抖音 · YouTube · Twitch · 零转码无损录制 · 四平台弹幕 · 离线/LLM 双语实时翻译 · PotPlayer 画质与低延迟一键调优*
+*虎牙 · B站 · 斗鱼 · 抖音 · YouTube · Twitch · 万能第三方网页嗅探 · 全屏悬浮控制条 · Chrome/Edge 扩展 2.0 · 零转码无损录制 · 四平台弹幕 · 离线/LLM 双语实时翻译 · PotPlayer 一键调优*
 
-[![Version](https://img.shields.io/badge/version-v3.2.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.3.0-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
+[![Release](https://github.com/T-art-creator/LivePot/actions/workflows/release.yml/badge.svg)](https://github.com/T-art-creator/LivePot/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-56%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-60%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**使用手册**](使用说明.md) · [**更新日志**](CHANGELOG.md) · [**参与贡献**](CONTRIBUTING.md)
@@ -24,33 +25,34 @@
 网页看直播和视频往往伴随着**浏览器高 CPU/内存占用、广告与弹窗干扰、强制降码率、切全屏掉帧、没有硬件超分（RTX VSR / madVR）**。
 **LivePot** 把各平台的「取流、画质选择、Cookie 登录、弹幕、实时字幕翻译、无损录制、PotPlayer 硬件加速调优」融进一个纯本地 Windows 桌面工具——无云服务、无账号体系、数据与 Cookie 100% 留在你本机。
 
-| 对比维度 | 浏览器网页观看 | 纯命令行 `streamlink`/`yt-dlp` | **LivePot v3.0.0** |
+| 对比维度 | 浏览器网页观看 | 纯命令行 `streamlink`/`yt-dlp` | **LivePot v3.3.0** |
 |---|---|---|---|
-| **粘贴到出画速度** | 加载整页脚本/广告 3~8s | 每次手敲命令与参数 | **⚡ 一键「粘贴并秒播」**（B站 `0.2s`、抖音纯 HTTP `1.1s`、复用窗口 `1.5s` 秒切） |
+| **粘贴到出画速度** | 加载整页脚本/广告 3~8s | 每次手敲命令与参数 | **⚡ 扩展 `Alt+Shift+P` /「粘贴并秒播」**（B站 `0.2s`、抖音纯 HTTP `1.1s`、复用窗口 `1.5s` 秒切） |
 | **画质与硬件渲染** | 受限于浏览器软解/降码率 | 需自行配 PotPlayer/LAV/madVR | **一键开启 LAV D3D11 硬解 + 800ms 探流**，原生支持 4K/60帧/HDR/madVR/RTX VSR |
+| **全屏控制体验** | 网页广告弹窗干扰 | 切画质/录制需切回终端 | **全屏边缘自动隐藏悬浮控制条**（不切屏直接开关翻译/弹幕/录制/一键换台） |
 | **外语直播/生肉视频** | 无实时字幕 | 无 | **多语→中双语置顶浮窗**（8线程速译、全屏常显、500条检索、一键导 `.srt`） |
-| **弹幕与无损录播** | 网页卡顿、无原生录制 | 需另搭脚本 | **四平台弹幕浮窗 + `-c copy` 零转码 `.ts/.mp4` + 同名滚动 `.ass`** |
-| **抖音 / B站多P / 续播** | 抖音网页无清晰度选择 | 抖音报错需新鲜 Cookie | **抖音免 Cookie 无水印秒开**、B站大会员扫码、多P连播、PotPlayer 续播 |
+| **弹幕与无损录播** | 网页卡顿、无原生录制 | 需另搭脚本 | **四平台弹幕浮窗 + `-c copy` 零转码 `.ts/.mp4` + 同名滚动 `.ass` + 开播自动录制** |
+| **小众网页 & 分屏** | 无第三方统一收口 | 不知名小站直接报错 | **三层万能网页视频嗅探 + `/hls` 防盗链反代**、抖音免 Cookie 秒开、一键左右 50% 双屏同看 |
 
 ---
 
 ## 界面预览
 
 <p align="center">
-  <img src="docs/screenshots/main_dark.png" alt="LivePot v3.0.0 深色主题主界面" width="92%">
+  <img src="docs/screenshots/main_dark.png" alt="LivePot v3.3.0 深色主题主界面" width="92%">
 </p>
 
 <details>
-<summary><b>点击展开更多截图：PotPlayer 调优中心 / 全屏双语字幕与弹幕浮窗 / 浅色主题</b></summary>
+<summary><b>点击展开更多截图：全屏三联浮窗（顶部悬浮条 + 字幕 + 弹幕）/ PotPlayer 调优中心 / 浅色主题</b></summary>
 
-#### 1. PotPlayer 画质、硬解与低延迟调优中心（0~100 体检评分 + 自动备份 + 一键还原）
+#### 1. 全屏 PotPlayer 三联实景浮窗（顶部自动隐藏悬浮控制条 + 底部双语实时翻译 + 右侧四平台实时弹幕）
 <p align="center">
-  <img src="docs/screenshots/tuner_dark.png" alt="PotPlayer 调优中心" width="84%">
+  <img src="docs/screenshots/overlays_demo.png" alt="全屏悬浮控制条、双语字幕与实时弹幕浮窗" width="92%">
 </p>
 
-#### 2. 全屏 PotPlayer 实景悬浮效果（底部双语实时翻译 + 右侧四平台实时弹幕，250ms 非抢焦置顶保活）
+#### 2. PotPlayer 画质、硬解与低延迟调优中心（0~100 体检评分 + 自动永久备份 + 一键还原）
 <p align="center">
-  <img src="docs/screenshots/overlays_demo.png" alt="双语字幕与实时弹幕浮窗" width="92%">
+  <img src="docs/screenshots/tuner_dark.png" alt="PotPlayer 调优中心" width="84%">
 </p>
 
 #### 3. 浅色高 DPI 主题（`Ctrl+D` 一键无重启切换）
@@ -66,21 +68,24 @@
 
 ```mermaid
 flowchart LR
-    U["粘贴链接 / 分享口令 / Ctrl+Alt+P"] --> R["智能路由与归一化<br/>livepot/router.py"]
+    U["Chrome/Edge 扩展 2.0 (Alt+Shift+P)<br/>粘贴口令 / 全局热键 Ctrl+Alt+P"] --> R["智能路由与回环唤起桥<br/>router.py + bridge.py (127.0.0.1:17866)"]
     R -->|"虎牙直播"| H["自研签名取流<br/>huya.py + 低延迟 -c copy 管道"]
     R -->|"B站/斗鱼/抖音/Twitch 直播"| SL["进程内 Streamlink<br/>HLS 边缘低延迟"]
     R -->|"B站/YouTube 点播"| QD["B站直连 0.2s / yt-dlp<br/>排除 AV1 · 内嵌多P"]
     R -->|"抖音视频/主页"| DY["纯 HTTP 1.1s 秒解<br/>失败回退常驻 Edge 池"]
-    QD -->|"极速秒开 stream"| NP["本地代理 127.0.0.1<br/>MPEG-DASH .mpd + 首包 1MB 内存预缓冲 + TCP_NODELAY"]
+    R -->|"不知名第三方网页"| SN["三层万能网页视频嗅探<br/>web_sniffer.py (直链→HTTP/iframe→无头Edge)"]
+    QD -->|"极速秒开 stream"| NP["本地代理 127.0.0.1<br/>MPEG-DASH .mpd · /hls 防盗链重写 · 首包 1MB 预缓冲"]
     DY --> NP
+    SN --> NP
     QD -->|"离线缓存 cache"| DL["8 线程 Range 下载<br/>-c copy 无损封装 + 续播"]
-    H --> POT["PotPlayer 2026<br/>复用窗口 1.5s 秒切 · LAV D3D11 硬解 · madVR / RTX VSR"]
+    H --> POT["PotPlayer 2026<br/>复用窗口 1.5s 秒切 · LAV D3D11 硬解 · 左右 50% 分屏"]
     SL --> POT
     NP --> POT
     DL --> POT
+    POT -.-> HUD["全屏自动隐藏悬浮控制条<br/>hud_bar.py · 不切屏换台/翻译/弹幕/录制"]
     POT -.-> CAP["双语实时翻译浮窗<br/>Whisper 8线程 + Ollama/API/Argos · 全屏 250ms 置顶"]
     POT -.-> DM["四平台直播弹幕浮窗<br/>屏蔽/节流/点击穿透 + 滚动 .ass 录制"]
-    POT -.-> REC["零转码无损录制<br/>ffmpeg -c copy .ts / .mp4"]
+    POT -.-> REC["零转码无损录制<br/>ffmpeg -c copy .ts / .mp4 · 开播自动录制"]
 ```
 
 ---
@@ -95,7 +100,8 @@ flowchart LR
 | **🎬 点播三模式 + 续播** | 默认 `stream`（本地 MPEG-DASH `.mpd` 极速秒开且可拖进度条；若本地已有缓存 `<1ms` 自动走本地文件并启用 PotPlayer 续播）；可选 `cache`（8线程离线缓存 + 跨次续播 + 自动导 `.srt`）与 `pipe` 兜底 |
 | **🌐 多语实时翻译字幕** | 支持英 / 日 / 韩 / 自动源语；启动前 `<5ms` 探测 CUDA 12 缺库防崩、优先离线直载本地 Whisper 模型（CPU 自动 8 线程提速 ~32%）+ 内存缓存与后台预热（热启 **`0.0ms`**）+ 四级翻译回退（Ollama→API→Argos离线→仅英文）；500 条历史搜索与 `.srt`/`.txt` 一键导出 |
 | **💬 四平台弹幕与自动无损录播** | B站 / 抖音 / 斗鱼（零依赖 WSS）/ 虎牙 直播弹幕右侧浮窗（屏蔽/防刷屏/点击穿透/全屏 250ms 置顶）；一键 `ffmpeg -c copy` 零转码录制 `.ts`/`.mp4` + 同名滚动 `.ass`，支持收藏主播 **「开播自动无损录制」** |
-| **浏览器一键发送 & 分屏同看** | 附带 Chrome/Edge Manifest V3 扩展（`browser-extension/`）+ 本机回环唤起桥 `127.0.0.1:17866`，逛网页点图标或右键链接**免复制粘贴**直发 PotPlayer；内置「📺 分屏」（`--split URL1 URL2`）一键双开主副舞台自动左右 50% 贴边对齐 |
+| **浏览器扩展 2.0 & 分屏同看** | 附带 Chrome/Edge Manifest V3 扩展 2.0（`browser-extension/`，便携包内已自带，主界面「🧩 浏览器扩展」一键引导安装）：支持 **`Alt+Shift+P` 快捷键直投**、右键视频/链接秒播、弹窗内 **「🔍 嗅探本页流」**、**两步左右分屏** 与 **远程一键录制**；内置「📺 分屏」（`--split URL1 URL2`）一键双开自动左右 50% 贴边对齐 |
+| **🕹️ 全屏智能悬浮控制条** | 全新 `hud_bar.py`：播放时自动收起为屏幕正上方仅 `6px` 极细半透明把手，鼠标移至顶部边缘自动展开——在 PotPlayer 全屏下**不用 Alt+Tab** 即可一键开关翻译/弹幕/录制、打开收藏与历史 **「📺 换台」** 菜单直接切频道、或点 📌 固定展开 |
 | **🖥️ 现代桌面体验与工具链** | Windows 11 Per-Monitor DPI v2 + 原生深色标题栏 + 深色/浅色一键瞬切（`Ctrl+D`）；系统托盘 + 全局热键 `Ctrl+Alt+P`；收藏开播雷达与后台上线弹窗提醒；`--doctor`（16项体检）、`--bench`（7线路测速）、`--stats` 统计、`--check-update` 双源检查更新 |
 
 ---
@@ -104,9 +110,10 @@ flowchart LR
 
 ### 方式 A：绿色便携版（推荐，免装 Python，1 秒启动）
 
-下载 [Releases](../../releases) 中任意版本解压，把 `ffmpeg.exe` / `ffprobe.exe` 放进同目录 `tools\` 文件夹，双击 `LivePot.exe` 即可：
+下载 [Releases](../../releases) 中任意版本解压，把 `ffmpeg.exe` / `ffprobe.exe` 放进同目录 `tools\` 文件夹，双击 `LivePot.exe` 即可（便携包内已附带 `browser-extension/` 浏览器扩展，且附带 `SHA256SUMS.txt` 供校验）：
 - **`LivePot-portable-win64.zip`（约 181 MB）**：全功能离线版（含本地 Whisper 实时翻译与 Playwright 兜底）。
-- **`LivePot-lite-win64.zip`（约 50 MB）**：轻量极速版（不含本地 AI 与 Playwright，保留全平台播放、B站扫码、PotPlayer 调优、无损录制、B站/斗鱼弹幕、开播雷达与托盘热键）。
+- **`LivePot-lite-win64.zip`（约 50 MB）**：轻量极速版（不含本地 AI 与 Playwright，保留全平台播放、纯 HTTP 第三方网页嗅探、全屏悬浮控制条、B站扫码、PotPlayer 调优、无损录制、B站/斗鱼弹幕、开播雷达与托盘热键）。
+- **`LivePot-browser-extension.zip`**：独立 Chrome / Edge Manifest V3 扩展包（加载解压缩即用）。
 
 ### 方式 B：源码运行
 
@@ -218,7 +225,7 @@ powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -Lite -Zip   # 轻�
 
 ## 本地测试与隐私承诺
 
-- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（56 项零网络依赖离线单测 + GitHub Actions Windows CI）。
+- **自动化测试**：`python -X utf8 -m unittest discover -s tests -v`（60 项零网络依赖离线单测 + GitHub Actions Windows CI & 自动 Release 打包）。
 - **隐私与安全**：`cookies.txt` / `config.json` / `favorites.json` / `history.json` / `run.log` 全部被 `.gitignore` 屏蔽，日志自动脱敏签名与 Cookie；软件无任何遥测、无云端上报。
 - **许可证**：MIT（见 [LICENSE](LICENSE)）。`huya.py` 签名算法移植自 [streamlink](https://github.com/streamlink/streamlink)（BSD-2-Clause）。ffmpeg 与 PotPlayer 不由本项目分发。
 - **免责声明**：本工具仅用于个人本地观影体验优化，不提供任何内容源，也不绕过平台付费或版权限制，请遵守各平台服务条款与当地法律法规。

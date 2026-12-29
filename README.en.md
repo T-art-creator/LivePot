@@ -4,13 +4,14 @@
 
 **Send any live stream or video straight to a finely tuned PotPlayer in one click.**
 
-*Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Lossless `-c copy` Recording · 4-Platform Live Danmaku · Offline/LLM Bilingual Captions · 1-Click PotPlayer GPU & Low-Latency Tuner*
+*Huya · Bilibili · Douyu · Douyin · YouTube · Twitch · Generic 3rd-Party Web Video Sniffer · Auto-Hide Fullscreen HUD · Chrome/Edge Extension 2.0 · Lossless Recording · 4-Platform Danmaku · Offline/LLM Bilingual Captions · 1-Click PotPlayer GPU Tuner*
 
-[![Version](https://img.shields.io/badge/version-v3.2.0-2563EB?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.3.0-2563EB?style=flat-square)](CHANGELOG.md)
 [![CI](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml/badge.svg)](https://github.com/T-art-creator/LivePot/actions/workflows/ci.yml)
+[![Release](https://github.com/T-art-creator/LivePot/actions/workflows/release.yml/badge.svg)](https://github.com/T-art-creator/LivePot/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](README.en.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/unit%20tests-56%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
+[![Tests](https://img.shields.io/badge/unit%20tests-60%20passed-16A34A?style=flat-square)](tests/test_livepot.py)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [**中文**](README.md) · [**English**](README.en.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
@@ -25,32 +26,34 @@ Watching streams and long videos in a web browser wastes CPU/RAM on bloated web 
 
 **LivePot** combines multi-platform extraction, instant seekable streaming, PotPlayer hardware-acceleration tuning, real-time bilingual AI captions, 4-platform live danmaku overlays, and zero-transcode recording in a 100% local Windows desktop app — no cloud, no accounts, no telemetry.
 
-| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.0.0** |
+| Dimension | Web Browser | Raw `streamlink` / `yt-dlp` CLI | **LivePot v3.3.0** |
 |---|---|---|---|
-| **Paste-to-Play Speed** | Heavy web page load & ads (3–8s) | Manual commands every time | **⚡ 1-Click Paste & Play** (Bilibili `0.2s`, cookie-free Douyin `1.1s`, `1.5s` PotPlayer window reuse) |
+| **Paste-to-Play Speed** | Heavy web page load & ads (3–8s) | Manual commands every time | **⚡ `Alt+Shift+P` Extension / 1-Click Paste & Play** (Bilibili `0.2s`, cookie-free Douyin `1.1s`, `1.5s` PotPlayer window reuse) |
 | **Picture Quality & Latency** | Software decode / browser throttling | Manual PotPlayer/LAV setup | **1-Click LAV D3D11 HW Decode + 800ms probe tuning**, 4K/60fps/HDR, madVR & RTX VSR ready |
+| **Fullscreen Controls** | Popups & tab switching | Alt+Tab to terminal | **Auto-hiding top-edge Fullscreen HUD Bar** (toggle captions/danmaku/recording & channel-surf without leaving fullscreen) |
 | **Foreign Streams & VODs** | No live translation | None | **Fullscreen-persistent bilingual overlay** (8-thread Whisper, 0ms warm start, 500-line searchable history & `.srt` export) |
-| **Danmaku & Recording** | Laggy DOM / no native lossless rec | Extra scripts required | **4-platform translucent overlay + `-c copy` `.ts/.mp4` recording + synced scrolling `.ass`** |
+| **Danmaku & Recording** | Laggy DOM / no native lossless rec | Extra scripts required | **4-platform translucent overlay + `-c copy` `.ts/.mp4` + synced scrolling `.ass` + auto-record on go-live** |
+| **Obscure Sites & Co-Stream** | Stuck in web player | Fails on unknown websites | **3-tier generic web video sniffer + `/hls` anti-hotlink proxy** + 50%/50% side-by-side split-screen |
 
 ---
 
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/main_dark.png" alt="LivePot v3.0.0 Dark Theme Main Window" width="92%">
+  <img src="docs/screenshots/main_dark.png" alt="LivePot v3.3.0 Dark Theme Main Window" width="92%">
 </p>
 
 <details>
-<summary><b>More screenshots: PotPlayer Tuner / Fullscreen Captions & Danmaku Overlays / Light Theme</b></summary>
+<summary><b>More screenshots: Fullscreen Triple Overlays (HUD + Captions + Danmaku) / PotPlayer Tuner / Light Theme</b></summary>
 
-#### 1. PotPlayer GPU Decode, Quality & Low-Latency Tuner (0–100 Health Score + Safe Auto-Backup & 1-Click Restore)
+#### 1. Fullscreen PotPlayer Triple Overlay Showcase (Auto-Hide Top HUD Bar + Bilingual Captions + 4-Platform Danmaku)
 <p align="center">
-  <img src="docs/screenshots/tuner_dark.png" alt="PotPlayer Tuner Center" width="84%">
+  <img src="docs/screenshots/overlays_demo.png" alt="Fullscreen HUD Bar, Bilingual Captions and Live Danmaku Overlays" width="92%">
 </p>
 
-#### 2. Fullscreen PotPlayer Overlay Demo (Bilingual Live Captions + 4-Platform Live Danmaku, 250ms Non-Activating Topmost Heartbeat)
+#### 2. PotPlayer GPU Decode, Quality & Low-Latency Tuner (0–100 Health Score + Safe Auto-Backup & 1-Click Restore)
 <p align="center">
-  <img src="docs/screenshots/overlays_demo.png" alt="Bilingual Captions and Live Danmaku Overlays" width="92%">
+  <img src="docs/screenshots/tuner_dark.png" alt="PotPlayer Tuner Center" width="84%">
 </p>
 
 #### 3. High-DPI Light Theme (`Ctrl+D` live switch)
@@ -66,21 +69,24 @@ Watching streams and long videos in a web browser wastes CPU/RAM on bloated web 
 
 ```mermaid
 flowchart LR
-    U["Paste URL / Share Text / Ctrl+Alt+P"] --> R["Smart Router & Normalizer<br/>livepot/router.py"]
+    U["Chrome/Edge Extension 2.0 (Alt+Shift+P)<br/>Paste URL / Global Hotkey Ctrl+Alt+P"] --> R["Smart Router & Local Bridge<br/>router.py + bridge.py (127.0.0.1:17866)"]
     R -->|"Huya Live"| H["Signed Huya Stream<br/>huya.py + Low-Latency -c copy Pipe"]
     R -->|"Bilibili/Douyu/Douyin/Twitch Live"| SL["In-Process Streamlink<br/>HLS Low-Latency Edge"]
     R -->|"Bilibili/YouTube VOD"| QD["Direct Bilibili API 0.2s / yt-dlp<br/>AV1 Excluded · Multi-P Embedded"]
     R -->|"Douyin Video / Profile"| DY["Pure-HTTP 1.1s Extractor<br/>Warm Edge Pool Fallback"]
-    QD -->|"Instant Stream Mode"| NP["Local Proxy 127.0.0.1<br/>MPEG-DASH .mpd + 1MB RAM Pre-Buffer + TCP_NODELAY"]
+    R -->|"Any 3rd-Party Website"| SN["3-Tier Generic Web Sniffer<br/>web_sniffer.py (Direct → HTTP/iframe → Headless Edge)"]
+    QD -->|"Instant Stream Mode"| NP["Local Proxy 127.0.0.1<br/>MPEG-DASH .mpd · /hls Anti-Hotlink Rewrite · 1MB Pre-Buffer"]
     DY --> NP
+    SN --> NP
     QD -->|"Offline Cache Mode"| DL["8-Thread Range Downloader<br/>-c copy Remux + Resume"]
-    H --> POT["PotPlayer 2026<br/>1.5s Window Reuse · LAV D3D11 HW Decode · madVR / RTX VSR"]
+    H --> POT["PotPlayer 2026<br/>1.5s Window Reuse · LAV D3D11 HW Decode · 50/50 Split-Screen"]
     SL --> POT
     NP --> POT
     DL --> POT
+    POT -.-> HUD["Auto-Hide Fullscreen HUD Bar<br/>hud_bar.py · Channel-Surf / Captions / Danmaku / Record"]
     POT -.-> CAP["Bilingual Live Captions<br/>8-Thread Whisper + Ollama/API/Argos · 250ms Fullscreen Topmost"]
     POT -.-> DM["4-Platform Live Danmaku<br/>Filter/Throttle/Click-Through + Scrolling .ass Recorder"]
-    POT -.-> REC["Lossless Recorder<br/>ffmpeg -c copy .ts / .mp4"]
+    POT -.-> REC["Lossless Recorder<br/>ffmpeg -c copy .ts / .mp4 · Auto-Record on Go-Live"]
 ```
 
 ---
@@ -89,9 +95,10 @@ flowchart LR
 
 ### Option A: Ready-to-Run Portable Bundles (No Python Required)
 
-Download from [Releases](../../releases), drop `ffmpeg.exe` / `ffprobe.exe` into the `tools\` folder next to `LivePot.exe`, and double-click:
+Download from [Releases](../../releases), drop `ffmpeg.exe` / `ffprobe.exe` into the `tools\` folder next to `LivePot.exe`, and double-click (all portable zips include `browser-extension/` and verified `SHA256SUMS.txt`):
 - **`LivePot-portable-win64.zip` (~181 MB)**: Full offline edition (includes local Whisper ASR & Playwright fallback).
-- **`LivePot-lite-win64.zip` (~50 MB)**: Lightweight 1-second-startup edition (full playback, Bilibili QR login, PotPlayer tuner, lossless recording, Bilibili/Douyu danmaku, live radar & tray hotkey).
+- **`LivePot-lite-win64.zip` (~50 MB)**: Lightweight 1-second-startup edition (full playback, pure-HTTP generic web sniffer, fullscreen HUD bar, Bilibili QR login, PotPlayer tuner, lossless recording, Bilibili/Douyu danmaku, live radar & tray hotkey).
+- **`LivePot-browser-extension.zip`**: Standalone Chrome / Edge Manifest V3 extension bundle.
 
 ### Option B: Run from Source
 
@@ -152,7 +159,7 @@ python LivePot.pyw --tune-pot restore      # 1-click restore original PotPlayer 
 ## Build Portable Bundles & Run Tests
 
 ```powershell
-# Run 56 zero-network offline unit tests
+# Run 60 zero-network offline unit tests
 python -X utf8 -m unittest discover -s tests -v
 
 # Build Windows portable zip bundles
