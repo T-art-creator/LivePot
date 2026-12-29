@@ -376,7 +376,10 @@ def run_gui(force_new=False):
     radar_btn.pack(side="left", padx=6)
     monitor_var = tk.BooleanVar(value=bool(config._ui_cfg().get("live_monitor_enabled", False)))
     monitor_chk = ttk.Checkbutton(fav_btns, text="后台开播提醒", variable=monitor_var)
-    monitor_chk.pack(side="left", padx=(0, 6))
+    monitor_chk.pack(side="left", padx=(0, 4))
+    auto_rec_var = tk.BooleanVar(value=bool(config._ui_cfg().get("auto_record_on_live", False)))
+    auto_rec_chk = ttk.Checkbutton(fav_btns, text="开播自动录制", variable=auto_rec_var)
+    auto_rec_chk.pack(side="left", padx=(0, 6))
     del_fav_btn = ttk.Button(fav_btns, text="删除收藏")
     del_fav_btn.pack(side="left", padx=(0, 6))
     shortcut_btn = ttk.Button(fav_btns, text="生成桌面快捷方式")
@@ -855,7 +858,59 @@ def run_gui(force_new=False):
                     tc.notify(f"主播开播啦：{name}", str(title)[:120])
                 except Exception:
                     pass
-            root.after(0, lambda: status_var.set(f"🟢 主播开播：{name}"))
+            root.after(0, lambda n=name: status_var.set(f"🟢 主播开播：{n}"))
+
+            if (
+                auto_rec_var.get()
+                and config.recorder_mod is not None
+                and (rec_state.get("rec") is None or not rec_state["rec"].is_running)
+            ):
+                fav_url = router.normalize_url(fav.get("url") or "")
+                fav_qual = fav.get("quality") or "best"
+                fav_px = config.DEFAULT_PROXY if fav.get("proxy") else None
+
+                def _auto_rec_worker(u=fav_url, q=fav_qual, px=fav_px, lbl=name):
+                    try:
+                        media_stub = {
+                            "stream_url": "",
+                            "proxy": px,
+                            "platform": router.detect_platform(u),
+                            "quality": q,
+                            "route": "auto-record",
+                            "is_vod": False,
+                            "source_url": u,
+                            "headers": {},
+                        }
+                        src = asr.resolve_caption_source(media_stub, log_fn=config.log)
+                        if not src or not src.get("src"):
+                            config.log(f"开播自动录制跳过（{lbl}）：暂未取到可录流地址。")
+                            return
+                        out_p = config.recorder_mod.default_record_path(
+                            config.RECORDINGS_DIR, platform=media_stub["platform"], label=lbl
+                        )
+                        rec = config.recorder_mod.LiveRecorder(
+                            src=src["src"],
+                            out_path=out_p,
+                            ffmpeg_path=config.FFMPEG,
+                            headers=src.get("headers") or {},
+                            proxy=src.get("proxy"),
+                            auto_remux_mp4=bool(config._ui_cfg().get("auto_remux_mp4", False)),
+                            log_fn=config.log,
+                            on_status=lambda s: root.after(0, lambda txt=s: status_var.set(txt)),
+                        )
+                        rec.start()
+                        rec_state["rec"] = rec
+                        root.after(0, lambda: rec_btn.config(text="■ 停止录制"))
+                        config.log(f"● 已自动开启无损录制：{lbl} → {out_p}")
+                        if tc is not None:
+                            try:
+                                tc.notify(f"已自动开始无损录制：{lbl}", str(out_p.name))
+                            except Exception:
+                                pass
+                    except Exception as exc_ar:
+                        config.log(f"开播自动录制失败（{lbl}）：{exc_ar}")
+
+                threading.Thread(target=_auto_rec_worker, daemon=True).start()
 
         def _on_batch(results):
             if results:
@@ -886,6 +941,18 @@ def run_gui(force_new=False):
         else:
             _stop_live_monitor()
             config.log("已关闭后台开播提醒。")
+
+    def _toggle_auto_record_live():
+        ucfg = config._ui_cfg()
+        ucfg["auto_record_on_live"] = bool(auto_rec_var.get())
+        try:
+            config._save_ui_cfg(ucfg)
+        except Exception:
+            pass
+        if auto_rec_var.get() and not monitor_var.get():
+            monitor_var.set(True)
+            _toggle_live_monitor()
+        config.log("开播自动无损录制已" + ("开启（收藏主播上线自动后台录 .ts）" if auto_rec_var.get() else "关闭"))
 
     def _play_last_went_live():
         mon = live_monitor_state.get("mon")
@@ -1835,7 +1902,9 @@ def run_gui(force_new=False):
             if ext:
                 return router.normalize_url(ext)
         norm = router.normalize_url(raw.strip())
-        if router.detect_platform(norm) != "other":
+        if router.detect_platform(norm) != "other" or router.is_direct_media(norm):
+            return norm
+        if norm.startswith(("http://", "https://")) and " " not in norm and len(norm) <= 1024:
             return norm
         return ""
 
@@ -2355,6 +2424,7 @@ def run_gui(force_new=False):
     play_fav_btn.config(command=_play_favorite)
     radar_btn.config(command=_check_fav_live_status)
     monitor_chk.config(command=_toggle_live_monitor)
+    auto_rec_chk.config(command=_toggle_auto_record_live)
     del_fav_btn.config(command=_del_favorite)
     shortcut_btn.config(command=_make_shortcut)
     export_fav_btn.config(command=_export_favorites_gui)

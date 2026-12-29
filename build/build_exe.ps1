@@ -62,6 +62,7 @@ hiddenimports = [
     "danmaku",
     "recorder",
     "potplayer_tuner",
+    "web_sniffer",
     "qrcode",
     "PIL.Image",
     "PIL.ImageTk",

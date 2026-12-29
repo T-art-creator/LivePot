@@ -28,6 +28,7 @@ import douyin
 import live_radar
 import potplayer_tuner
 import recorder
+import web_sniffer
 import win_tray
 
 
@@ -382,7 +383,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("int8", res["recommended_device"]) if not res["cuda_ready"] else self.assertIn("cuda", res["recommended_device"])
 
     def test_livepot_facade_version_and_doctor_16_items(self):
-        self.assertEqual(LP.VERSION, "3.1.0")
+        self.assertEqual(LP.VERSION, "3.2.0")
         with mock.patch.object(LP.quality, "bili_login_check", return_value={"ok": False, "msg": "mock"}), \
              mock.patch.object(asr_engine, "probe_acceleration", return_value={
                  "cuda_devices": 1, "cublas_ok": False, "cudnn_ok": False, "cuda_ready": False,
@@ -635,7 +636,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
 
     def test_v200_complete_exports_and_invariants(self):
         import livepot as pkg
-        self.assertEqual(LP.VERSION, "3.1.0")
+        self.assertEqual(LP.VERSION, "3.2.0")
         for sym in pkg.__all__:
             self.assertTrue(hasattr(LP, sym), f"Missing facade export: {sym}")
         # 不变量 2：各档均严禁 av01
@@ -1070,7 +1071,7 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "chrome-extension://abcdef123456")
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(body["ok"])
-                self.assertEqual(body["version"], "3.1.0")
+                self.assertEqual(body["version"], LP.VERSION)
 
             # 2) POST /play 归一化 B站追踪链接并回调 on_play
             payload = json.dumps({
@@ -1151,6 +1152,104 @@ class TestDouyinAndLiveRadarOffline(unittest.TestCase):
         self.assertIn("http://127.0.0.1:17866/*", mf["host_permissions"])
         for fn in ("background.js", "popup.html", "popup.js", "icon16.png", "icon48.png", "icon128.png"):
             self.assertTrue((ext_dir / fn).is_file(), f"缺少扩展文件：{fn}")
+
+    def test_v320_web_sniffer_html_extraction_scoring_and_direct_urls(self):
+        self.assertTrue(web_sniffer.is_direct_media_url("https://cdn.site.example/live/stream.m3u8?token=abc"))
+        self.assertTrue(web_sniffer.is_direct_media_url("https://cdn.site.example/movies/ep01.mp4"))
+        self.assertFalse(web_sniffer.is_direct_media_url("https://example.com/watch/123"))
+
+        sample_html = r'''
+        <html><head><title>某小众影视站 - 第1集</title>
+        <meta property="og:video" content="https://media.example.org/videos/ep1_720p.mp4"/>
+        </head><body>
+        <script>
+          var playerCfg = {"url":"https:\/\/hls.example.org\/play\/master.m3u8?sign=xyz", "ad":"https://ads.example.org/doubleclick/ad.mp4"};
+        </script>
+        <video src="/local/preview.webm"></video>
+        <iframe src="https://embed.example.org/player?id=99"></iframe>
+        </body></html>
+        '''
+        cands, iframes, title = web_sniffer.extract_media_candidates_from_html(sample_html, "https://indie.example.org/watch/1")
+        self.assertEqual(title, "某小众影视站 - 第1集")
+        self.assertEqual(cands[0], "https://hls.example.org/play/master.m3u8?sign=xyz")  # HLS 主清单得分最高
+        self.assertIn("https://media.example.org/videos/ep1_720p.mp4", cands)
+        self.assertIn("https://indie.example.org/local/preview.webm", cands)
+        self.assertFalse(any("doubleclick" in u for u in cands))  # 广告流被自动过滤
+        self.assertEqual(iframes, ["https://embed.example.org/player?id=99"])
+
+    def test_v320_netproxy_hls_playlist_rewrite_anti_hotlink(self):
+        m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key"\n'
+            "#EXTINF:6.0,\n"
+            "seg_0001.ts\n"
+            "#EXTINF:6.0,\n"
+            "https://cdn2.example.org/sub/variant.m3u8\n"
+        )
+        out = LP.rewrite_hls_playlist(
+            m3u8,
+            base_url="https://hls.example.org/v1/index.m3u8",
+            referer="https://indie.example.org/",
+        )
+        self.assertIn('/p?', out)
+        self.assertIn('keys%2Fenc.key', out)
+        self.assertIn('seg_0001.ts', out)
+        self.assertIn('/hls?', out)
+        self.assertIn('variant.m3u8', out)
+        self.assertIn('ref=https%3A%2F%2Findie.example.org%2F', out)
+
+    def test_v320_third_party_routing_and_local_http_sniff_e2e(self):
+        import http.server as _hs
+        import threading as _th
+
+        # 启动一个本地模拟「不知名的第三方视频网页」（内嵌 <video> + 真实 MP4 ftyp 字节）做零外网端到端实测！
+        class _FakeIndieSite(_hs.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/watch/demo":
+                    body = (
+                        '<html><head><title>小众自建站演示视频</title></head>'
+                        '<body><video src="/media/demo_1080p.mp4"></video></body></html>'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/media/demo_1080p.mp4":
+                    mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"0" * 2048
+                    self.send_response(206)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Range", f"bytes 0-{len(mp4)-1}/{len(mp4)}")
+                    self.send_header("Content-Length", str(len(mp4)))
+                    self.end_headers()
+                    self.wfile.write(mp4)
+                else:
+                    self.send_error(404)
+            def log_message(self, *a): pass
+
+        srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _FakeIndieSite)
+        port = srv.server_address[1]
+        t = _th.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        web_sniffer.clear_sniff_cache()
+        try:
+            page_url = f"http://127.0.0.1:{port}/watch/demo"
+            sn = web_sniffer.sniff(page_url, allow_browser=False)
+            self.assertEqual(sn["title"], "小众自建站演示视频")
+            self.assertEqual(sn["source"], "http-html-sniff")
+            self.assertEqual(sn["streams"][0]["kind"], "mp4")
+            self.assertTrue(sn["streams"][0]["url"].endswith("/media/demo_1080p.mp4"))
+
+            # list_qualities 在 yt-dlp 不支持时应自动接力 web_sniffer 返回嗅探流
+            with mock.patch.object(LP.quality, "_ytdlp_info", side_effect=RuntimeError("Unsupported URL")):
+                items, meta = LP.list_qualities(page_url)
+            self.assertEqual(meta["title"], "小众自建站演示视频")
+            self.assertTrue(any(it["name"] == "sniff:0" for it in items))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            web_sniffer.clear_sniff_cache()
 
 
 if __name__ == "__main__":

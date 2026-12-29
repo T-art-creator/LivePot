@@ -600,6 +600,15 @@ def list_qualities(url, proxy=None):
     best = {"name": "best", "label": "自动（best）"}
     smart = {"name": "smart", "label": "智能（按本机带宽/硬件自动选）"}
 
+    # 第三方直链流（.m3u8 / .mp4 / .flv / .mpd / .webm / .mkv）：<1ms 秒识
+    if router.is_direct_media(url):
+        kind = config.web_sniffer.media_kind(url).upper() if config.web_sniffer is not None else "MEDIA"
+        items = [best, {"name": "sniff:0", "label": f"直链流（{kind}）"}]
+        meta = {"platform": "other", "plugin": "direct-media",
+                "author": urllib.parse.urlparse(url).netloc,
+                "title": config.web_sniffer.Path_stem_from_url(url) if config.web_sniffer is not None else url}
+        return items, meta
+
     if router.is_vod(url):
         # 抖音视频优先纯 HTTP 秒解，失败回退常驻 Edge 池，支持主页/合集解析最新一条
         if platform == "douyin" and config.douyin_mod is not None:
@@ -646,7 +655,41 @@ def list_qualities(url, proxy=None):
                 "title": info.get("introduction")}
         return items, meta
 
-    # 其他平台：优先进程内 streamlink（<0.5s），回退子进程 streamlink --json
+    # 其他平台：优先进程内 streamlink（<0.5s），回退子进程 streamlink --json；
+    # 若为不知名第三方网页（streamlink 不支持），自动接力 yt-dlp → 通用网页嗅探引擎 web_sniffer！
+    if platform == "other":
+        # 1) 先尝试 yt-dlp（原生支持 Vimeo/TED/AcFun/Twitter/Reddit 等上千站点）
+        try:
+            info = _ytdlp_info(url, proxy)
+            fmts = [f for f in (info.get("formats") or [])
+                    if f.get("height") and f.get("vcodec") not in (None, "none")]
+            groups = {}
+            for f in fmts:
+                groups.setdefault(int(f["height"]), []).append(f)
+            if groups:
+                items = [smart, best]
+                for h in sorted(groups, reverse=True):
+                    best_f = max(groups[h], key=lambda f: f.get("tbr") or f.get("vbr") or 0)
+                    items.append({"name": f"{h}p", "label": _vod_label(h, best_f)})
+                meta = {"platform": "other", "plugin": "yt-dlp",
+                        "author": info.get("uploader") or urllib.parse.urlparse(url).netloc,
+                        "title": info.get("title") or ""}
+                return items, meta
+        except Exception:
+            pass
+        # 2) 回退万能第三方网页视频嗅探（纯 HTTP HTML/iframe -> 无头 Edge 网络流捕获）
+        if config.web_sniffer is not None:
+            config.log(f"未知第三方网页，启动万能视频嗅探：{url}")
+            sn = config.web_sniffer.sniff(url, proxy=proxy)
+            items = [best]
+            for idx_s, st in enumerate(sn.get("streams") or []):
+                items.append({"name": f"sniff:{idx_s}", "label": st.get("label") or f"嗅探流 #{idx_s + 1}"})
+            meta = {"platform": "other", "plugin": sn.get("source", "web-sniffer"),
+                    "author": sn.get("host") or "",
+                    "title": sn.get("title") or ""}
+            config.log(f"第三方网页嗅探成功（来源={sn.get('source')}，发现 {len(items) - 1} 条可播流）。")
+            return items, meta
+
     t_sl = time.monotonic()
     data = _streamlink_fetch_inprocess(url, proxy)
     if data is not None:

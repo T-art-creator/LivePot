@@ -860,6 +860,69 @@ def _download_douyin(play_url, dest, duration_ms=0):
     return dest
 
 
+def _play_web_sniff(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
+    """万能第三方网页视频 / 直链流播放：三层嗅探 → 本地防盗链代理（/hls 或 /p+首包预缓冲）→ PotPlayer。"""
+    if config.web_sniffer is None:
+        raise RuntimeError("未加载 web_sniffer 模块，无法嗅探第三方网页视频。")
+
+    def _run():
+        try:
+            t0 = time.monotonic()
+            sn = config.web_sniffer.sniff(url, proxy=proxy)
+            streams = sn.get("streams") or []
+            if not streams:
+                raise RuntimeError("未找到可播放的视频流。")
+            idx = 0
+            if quality_name and str(quality_name).startswith("sniff:"):
+                try:
+                    idx = max(0, min(len(streams) - 1, int(str(quality_name).split(":", 1)[1])))
+                except ValueError:
+                    idx = 0
+            chosen = streams[idx]
+            raw_stream = chosen["url"]
+            kind = chosen.get("kind") or config.web_sniffer.media_kind(raw_stream)
+            ref = chosen.get("referer") or url
+            if kind == "hls":
+                play_target = netproxy._proxied_hls(raw_stream, referer=ref, proxy=proxy)
+                route_tag = "web-sniff-hls"
+            else:
+                play_target = netproxy._proxied(raw_stream, referer=ref, proxy=proxy)
+                netproxy.prefetch_stream_head(raw_stream, referer=ref, proxy=proxy, max_bytes=1048576)
+                route_tag = "web-sniff-proxy"
+            config.log(
+                f"第三方网页嗅探就绪（{time.monotonic() - t0:.2f}s，{sn.get('source')}，{chosen.get('label', kind.upper())}），"
+                "已挂载防盗链本地代理交给 PotPlayer 播放"
+            )
+        except Exception as exc:
+            config.log(f"第三方网页嗅探播放失败：{exc}")
+            if on_error:
+                on_error(f"第三方网页视频嗅探失败：\n{exc}")
+            if on_done:
+                on_done()
+            config._play_done.set()
+            return
+
+        _set_last_media(
+            stream_url=play_target,
+            proxy=None,
+            platform="other",
+            quality=chosen.get("label") or quality_name or "best",
+            route=route_tag,
+            is_vod_flag=(kind != "flv"),
+            source_url=url,
+            headers=chosen.get("headers") or {},
+        )
+        superseded = _launch_and_wait_potplayer(play_target, allow_reuse=allow_reuse)
+        if not superseded:
+            config.log("播放结束。")
+            if on_done:
+                on_done()
+            config._play_done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return "web-sniff-proxy"
+
+
 def _play_douyin(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse=True):
     """抖音视频：浏览器抓直链 → 本地流代理 → PotPlayer（可拖进度条、不用等下载）。"""
 
@@ -1045,6 +1108,9 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse
             pass
         return route
 
+    if router.is_direct_media(url) or str(quality_name or "").startswith("sniff:"):
+        return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+
     if router.is_vod(url):
         if platform == "douyin" and config.douyin_mod is not None:
             try:
@@ -1074,6 +1140,20 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None, allow_reuse
             except Exception as exc2:
                 config.log(f"streamlink 失败：{exc2}，改用 yt-dlp 兜底。")
                 return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
+    elif platform == "other":
+        # 不知名第三方网页：先尝试 yt-dlp（支持上千知名网站），不支持时自动接力万能网页视频嗅探！
+        try:
+            mode = str(config._load_config().get("vod_mode") or "stream").lower()
+            info = quality._ytdlp_info(url, proxy)
+            if info and (info.get("formats") or info.get("url")):
+                if mode == "cache":
+                    return _finish_play(_play_vod_cache(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+                return _finish_play(_play_vod_stream(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+        except Exception as exc_y:
+            config.log(f"第三方网页 yt-dlp 未命中（{str(exc_y)[:80]}），切换万能网页视频嗅探…")
+        if config.web_sniffer is not None:
+            return _finish_play(_play_web_sniff(url, quality_name, proxy, on_done, on_error=on_error, allow_reuse=allow_reuse))
+        return _finish_play(_play_ytdlp(url, proxy, on_done, quality_name))
     else:
         try:
             return _finish_play(_play_streamlink(url, quality_name, proxy, on_done, on_error=on_error))

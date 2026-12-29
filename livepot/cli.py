@@ -80,6 +80,8 @@ def cli_main():
                         help="赛事多视角左右分屏同看：同时开启两个 PotPlayer 并自动左右 50% 对齐")
     parser.add_argument("--check-update", action="store_true",
                         help="检查 GitHub / Gitee 是否有 LivePot 新版本发布")
+    parser.add_argument("--sniff", metavar="URL",
+                        help="对任意第三方网页执行三层视频流嗅探并输出发现的媒体直链（不拉起播放器）")
     parser.add_argument("--force-new", action="store_true",
                         help="跳过单实例检查，强制启动新 GUI 窗口（调试用）")
     args = parser.parse_args()
@@ -120,8 +122,23 @@ def cli_main():
     if getattr(args, "check_update", False):
         res = env.check_for_updates(timeout=6.0)
         print(res["msg"], flush=True)
-        if not args.url and not getattr(args, "split", None):
+        if not args.url and not getattr(args, "split", None) and not getattr(args, "sniff", None):
             return
+
+    if getattr(args, "sniff", None):
+        if config.web_sniffer is None:
+            print("未加载 web_sniffer 模块。", flush=True)
+            sys.exit(2)
+        px = config.DEFAULT_PROXY if args.proxy else None
+        try:
+            sn = config.web_sniffer.sniff(args.sniff, proxy=px)
+        except Exception as exc:
+            print(f"嗅探失败：{exc}", flush=True)
+            sys.exit(1)
+        print(f"网页标题：{sn.get('title') or '(无)'}｜方式：{sn.get('source')}｜发现 {len(sn.get('streams') or [])} 条可播流：", flush=True)
+        for i, st in enumerate(sn.get("streams") or [], 1):
+            print(f"  [{i}] {st.get('label')} -> {config.sanitize(st.get('url', ''))}", flush=True)
+        return
 
     if getattr(args, "split", None):
         u_l, u_r = args.split
@@ -182,8 +199,23 @@ def cli_main():
     if getattr(args, "check_update", False):
         res = env.check_for_updates(timeout=6.0)
         print(res["msg"], flush=True)
-        if not args.url and not getattr(args, "split", None):
+        if not args.url and not getattr(args, "split", None) and not getattr(args, "sniff", None):
             return
+
+    if getattr(args, "sniff", None):
+        if config.web_sniffer is None:
+            print("未加载 web_sniffer 模块。", flush=True)
+            sys.exit(2)
+        px = config.DEFAULT_PROXY if args.proxy else None
+        try:
+            sn = config.web_sniffer.sniff(args.sniff, proxy=px)
+        except Exception as exc:
+            print(f"嗅探失败：{exc}", flush=True)
+            sys.exit(1)
+        print(f"网页标题：{sn.get('title') or '(无)'}｜方式：{sn.get('source')}｜发现 {len(sn.get('streams') or [])} 条可播流：", flush=True)
+        for i, st in enumerate(sn.get("streams") or [], 1):
+            print(f"  [{i}] {st.get('label')} -> {config.sanitize(st.get('url', ''))}", flush=True)
+        return
 
     if getattr(args, "split", None):
         u_l, u_r = args.split

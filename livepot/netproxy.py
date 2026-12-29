@@ -2,6 +2,7 @@
 """本地 HTTP 流代理：把需要 UA/Referer 的直链包一层 127.0.0.1 转发（支持 Range 拖动与本地 MPEG-DASH MPD 秒开）。"""
 import html
 import http.server
+import re
 import secrets
 import socket
 import threading
@@ -119,6 +120,50 @@ class _StreamProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_request(self, head_only=False):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/hls":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target = (qs.get("u") or [""])[0]
+            if not target:
+                self.send_error(400, "missing u")
+                return
+            referer = (qs.get("ref") or [""])[0]
+            proxy_url = (qs.get("px") or [""])[0] or None
+            hdrs = {"User-Agent": config.UA, "Accept": "*/*"}
+            if referer:
+                hdrs["Referer"] = referer
+            try:
+                req = urllib.request.Request(target, headers=hdrs, method="GET")
+                with _opener_for_proxy(proxy_url).open(req, timeout=20) as resp:
+                    final_url = resp.geturl() or target
+                    raw_txt = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                try:
+                    self.send_response(exc.code)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except Exception:
+                    pass
+                return
+            except Exception:
+                try:
+                    self.send_error(502, "upstream hls")
+                except Exception:
+                    pass
+                return
+            rewritten = rewrite_hls_playlist(raw_txt, final_url, referer=referer, proxy=proxy_url).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+            self.send_header("Content-Length", str(len(rewritten)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                try:
+                    self.wfile.write(rewritten)
+                except Exception:
+                    pass
+            return
+
         if parsed.path.startswith("/dash/") and parsed.path.endswith(".mpd"):
             token = parsed.path[len("/dash/"):-len(".mpd")]
             with _DASH_LOCK:
@@ -282,6 +327,43 @@ def _proxied(url, referer=None, proxy=None):
     if proxy:
         params["px"] = proxy
     return _stream_proxy_base() + "/p?" + urllib.parse.urlencode(params)
+
+
+def _proxied_hls(url, referer=None, proxy=None):
+    """返回本地 /hls 防盗链重写代理地址，供 PotPlayer 顺畅播放带 Referer 校验的第三方 .m3u8 流。"""
+    params = {"u": url}
+    if referer is not None:
+        params["ref"] = referer
+    if proxy:
+        params["px"] = proxy
+    return _stream_proxy_base() + "/hls?" + urllib.parse.urlencode(params)
+
+
+_HLS_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+
+
+def rewrite_hls_playlist(playlist_text, base_url, referer=None, proxy=None):
+    """把 .m3u8 清单内的相对/绝对分片与子清单地址全部重写回本地代理，彻底解决第三方站点防盗链 403。"""
+    def _wrap(raw_target):
+        abs_u = urllib.parse.urljoin(base_url, raw_target.strip())
+        path_low = (urllib.parse.urlparse(abs_u).path or "").lower()
+        if path_low.endswith(".m3u8"):
+            return _proxied_hls(abs_u, referer=referer, proxy=proxy)
+        return _proxied(abs_u, referer=referer, proxy=proxy)
+
+    out_lines = []
+    for line in (playlist_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            out_lines.append("")
+            continue
+        if s.startswith("#"):
+            if 'URI="' in s:
+                line = _HLS_URI_ATTR_RE.sub(lambda m: f'URI="{_wrap(m.group(1))}"', line)
+            out_lines.append(line)
+            continue
+        out_lines.append(_wrap(s))
+    return "\n".join(out_lines) + "\n"
 
 
 def register_dash_mpd(video_fmt, audio_fmt, duration_sec=0.0,

@@ -142,6 +142,14 @@ def is_vod(url):
     return False
 
 
+def is_direct_media(url):
+    """判断 URL 本身是否直指 .m3u8 / .mp4 / .flv / .mpd / .webm / .mkv / .ts 流媒体地址。"""
+    if config.web_sniffer is not None and hasattr(config.web_sniffer, "is_direct_media_url"):
+        return config.web_sniffer.is_direct_media_url(url)
+    path = (urllib.parse.urlparse(url or "").path or "").lower()
+    return path.endswith((".m3u8", ".mp4", ".flv", ".mpd", ".webm", ".mkv", ".ts", ".mov"))
+
+
 def needs_proxy(url):
     host = (urllib.parse.urlparse(url).netloc or "").lower()
     return any(d in host for d in config.NEED_PROXY_DOMAINS)

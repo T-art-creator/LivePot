@@ -81,6 +81,7 @@ from .config import (
     recorder_mod,
     refresh_paths,
     sanitize,
+    web_sniffer,
     win_tray,
 )
 from .env import (
@@ -120,9 +121,11 @@ from .netproxy import (
     _StreamProxyHandler,
     _opener_for_proxy,
     _proxied,
+    _proxied_hls,
     _stream_proxy_base,
     prefetch_stream_head,
     register_dash_mpd,
+    rewrite_hls_playlist,
 )
 from .players import (
     _LAST_MEDIA_INFO,
@@ -137,6 +140,7 @@ from .players import (
     _play_streamlink,
     _play_vod_cache,
     _play_vod_stream,
+    _play_web_sniff,
     _play_ytdlp,
     _set_last_media,
     _ytdlp_format,
@@ -191,6 +195,7 @@ from .quality import (
 )
 from .router import (
     detect_platform,
+    is_direct_media,
     is_douyin_non_playable_page,
     is_vod,
     needs_proxy,
@@ -211,14 +216,14 @@ __all__ = [
     "BASE", "FAV_FILE", "HISTORY_FILE", "HISTORY_LIMIT", "LOG_FILE", "CFG_FILE", "CACHE_DIR", "RECORDINGS_DIR", "TOOLS_DIR",
     "APP_NAME", "APP_TITLE", "VERSION", "FFMPEG_NAMES", "POTPLAYER_CANDIDATES", "DEFAULT_PROXY",
     "NO_WINDOW", "UA", "NEED_PROXY_DOMAINS",
-    "huya", "bili_login", "douyin_mod", "asr_engine", "caption_window", "win_tray", "live_radar", "danmaku_mod", "recorder_mod", "potplayer_tuner",
+    "huya", "bili_login", "douyin_mod", "asr_engine", "caption_window", "win_tray", "live_radar", "danmaku_mod", "recorder_mod", "potplayer_tuner", "web_sniffer",
     "_load_config", "detect_potplayer", "_find_tool", "detect_ffmpeg", "detect_ffprobe", "detect_pythonw",
     "POTPLAYER", "FFMPEG", "FFPROBE", "PYTHONW", "refresh_paths",
     "_log_lock", "_log_queue", "_print_to_stdout", "_play_done",
     "_danmaku_cfg", "_save_danmaku_cfg", "_translate_cfg", "_save_translate_cfg", "_ui_cfg", "_save_ui_cfg",
     "_write_log", "_URL_RE", "_SECRET_RE", "sanitize", "log", "drain_log",
     # router
-    "detect_platform", "normalize_url", "is_vod", "is_douyin_non_playable_page", "needs_proxy", "platform_name",
+    "detect_platform", "normalize_url", "is_vod", "is_direct_media", "is_douyin_non_playable_page", "needs_proxy", "platform_name",
     # env
     "ENV_FILE", "ENV_TTL", "_ENV_CACHE", "RES_KBPS", "HARDWARE_PS", "SPEED_URLS",
     "_ps_json", "measure_speed", "_limits_from", "probe_env", "env_summary",
@@ -231,7 +236,7 @@ __all__ = [
     "resolve_bili_part_url", "compute_part_sequence",
     # netproxy
     "_PROXY_SRV", "_PROXY_LOCK", "_NO_PROXY_OPENER", "_opener_for_proxy",
-    "_StreamProxyHandler", "_stream_proxy_base", "_proxied", "prefetch_stream_head", "register_dash_mpd",
+    "_StreamProxyHandler", "_stream_proxy_base", "_proxied", "_proxied_hls", "rewrite_hls_playlist", "prefetch_stream_head", "register_dash_mpd",
     # positions
     "_cache_file", "_pot_ini_path", "_pot_positions", "_pot_saved_ms", "_fmt_ms",
     "load_favorites", "save_favorites", "export_favorites", "import_favorites", "load_queue_urls", "compute_watch_stats", "_HISTORY_LOCK",
@@ -240,7 +245,7 @@ __all__ = [
     # players
     "_LAST_MEDIA_LOCK", "_LAST_MEDIA_INFO", "_media_ready",
     "_set_last_media", "get_last_media", "_ytdlp_format", "_http_range_download", "_launch_and_wait_potplayer",
-    "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache", "_play_vod_stream",
+    "_play_huya", "_play_streamlink", "_download_vod", "_play_vod_cache", "_play_vod_stream", "_play_web_sniff",
     "_download_douyin", "_play_douyin", "_play_ytdlp", "get_monitor_work_area", "compute_split_rects", "play_split_screen", "play",
     # bridge
     "BRIDGE_HOST", "BRIDGE_PORT", "BridgeServer",
