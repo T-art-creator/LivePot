@@ -688,6 +688,20 @@ def run_gui(force_new=False):
         bot = ttk.Frame(frm)
         bot.pack(fill="x")
         ttk.Button(bot, text="↩ 还原原版配置", command=_restore).pack(side="left")
+        def _repair_audio():
+            try:
+                from .audio import repair_player_audio
+                result = repair_player_audio(config.POTPLAYER, config.CACHE_DIR)
+                config.log(f"音量修复完成：{result}")
+                message = "已恢复播放器应用音量。" if result["runtime"] else "已检查音量设置。"
+                if result["restart_required"]:
+                    message += "\n请退出 PotPlayer 后再点击一次，以关闭混响和旧音量规格化。"
+                else:
+                    message += "\n已关闭混响和旧音量规格化，原配置已备份。"
+                messagebox.showinfo("音量修复", message, parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("音量修复", str(exc), parent=dlg)
+        ttk.Button(bot, text="🔊 修复音量偏小", command=_repair_audio).pack(side="left", padx=(6, 0))
         ttk.Button(bot, text="📋 复制 RTX 超分 3 步指南", command=_copy_guide).pack(side="left", padx=(6, 0))
         ttk.Button(bot, text="关闭", command=dlg.destroy).pack(side="right")
 
@@ -1640,13 +1654,23 @@ def run_gui(force_new=False):
         tcfg = config._translate_cfg()
         dlg = tk.Toplevel(root)
         dlg.title("实时翻译设置（多语→中）")
-        dlg.geometry("540x695")
-        dlg.resizable(False, False)
+        dlg.geometry(f"570x{min(850, max(560, root.winfo_screenheight() - 100))}")
+        dlg.minsize(520, 480)
         dlg.transient(root)
         dlg.grab_set()
 
-        frm = ttk.Frame(dlg, padding=14)
-        frm.pack(fill="both", expand=True)
+        viewport = ttk.Frame(dlg)
+        viewport.pack(fill="both", expand=True)
+        canvas = tk.Canvas(viewport, highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        frm = ttk.Frame(canvas, padding=14)
+        form_id = canvas.create_window(0, 0, window=frm, anchor="nw")
+        frm.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(form_id, width=event.width))
+        canvas.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"))
 
         row = 0
 
@@ -1671,6 +1695,10 @@ def run_gui(force_new=False):
         _add_row("源语言：", lambda p: ttk.Combobox(
             p, textvariable=lang_var, state="readonly",
             values=list(lang_labels.values())))
+        domain_labels = {"general": "通用（访谈 / 课程 / 日常）", "gaming": "电竞（FPS / VALORANT 术语）"}
+        domain_var = tk.StringVar(value=domain_labels.get(tcfg.get("glossary_domain"), domain_labels["general"]))
+        _add_row("内容场景：", lambda p: ttk.Combobox(p, textvariable=domain_var,
+            state="readonly", values=list(domain_labels.values())))
 
         preset_labels = {
             "fast": "fast（极速低延迟 · tiny.en）",
@@ -1686,7 +1714,9 @@ def run_gui(force_new=False):
         model_var = tk.StringVar(value=str(tcfg.get("model") or "small.en"))
         _add_row("ASR 模型：", lambda p: ttk.Combobox(
             p, textvariable=model_var, state="readonly",
-            values=["tiny.en", "base.en", "small.en", "medium.en", "tiny", "base", "small", "medium"]))
+            values=["tiny.en", "base.en", "small.en", "medium.en", "large-v3-turbo", "tiny", "base", "small", "medium"]))
+        hotwords_var = tk.StringVar(value=str(tcfg.get("asr_hotwords") or ""))
+        _add_row("识别人名 / 术语：", lambda p: ttk.Entry(p, textvariable=hotwords_var))
 
         def _on_preset_pick(*_):
             key = preset_var.get().split("（", 1)[0].strip()
@@ -1747,7 +1777,7 @@ def run_gui(force_new=False):
         ttk.Checkbutton(chk_row, text="启用术语表", variable=glossary_en_var).pack(side="left")
         row += 1
 
-        ttk.Label(frm, text="自定义术语表（每行 英文=中文，覆盖内置电竞/科技词库）：",
+        ttk.Label(frm, text="自定义术语表（每行 英文=中文；电竞场景额外启用游戏词库）：",
                   font=("Microsoft YaHei UI", 9)).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
         row += 1
         gloss_text = tk.Text(frm, height=4, font=("Consolas", 9))
@@ -1813,6 +1843,8 @@ def run_gui(force_new=False):
                 "quality_preset": p_key,
                 "display_mode": m_key,
                 "model": model_var.get().strip() or "small.en",
+                "asr_hotwords": hotwords_var.get().strip(),
+                "glossary_domain": next((k for k, v in domain_labels.items() if v == domain_var.get()), "general"),
                 "device": device_var.get().strip() or "auto",
                 "translator": backend_var.get().strip() or "ollama",
                 "ollama_url": ollama_url_var.get().strip() or "http://127.0.0.1:11434",
@@ -1873,8 +1905,8 @@ def run_gui(force_new=False):
         test_btn.config(command=lambda: _run_backend_test(show_popup=True))
         dlg.after(100, lambda: _run_backend_test(show_popup=False))
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=row, column=0, columnspan=2, sticky="e")
+        btns = ttk.Frame(dlg, padding=(14, 8))
+        btns.pack(side="bottom", fill="x")
 
         def _save():
             new_cfg = _collect_cfg()

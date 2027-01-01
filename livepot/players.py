@@ -1200,6 +1200,9 @@ def play(url, quality_name, proxy=None, on_done=None, on_error=None,
         config.log(f"智能选档：{why}")
 
     def _finish_play(route):
+        if (config._load_config().get("audio") or {}).get("repair_on_play", True):
+            from .audio import schedule_volume_repair
+            schedule_volume_repair(active_player_exe(b), config._play_done, config.log)
         try:
             pos_ms = 0
             if router.is_vod(url) and route == "vod-cache-file":

@@ -9,3 +9,5 @@ faster-whisper>=1.0.0
 numpy
 # 离线英译中回退后端（可选；装不上或无网络时自动降级为仅英文字幕）
 argostranslate
+# Windows application volume repair (does not change source audio).
+pycaw>=20240210; sys_platform == "win32"

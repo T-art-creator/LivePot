@@ -31,6 +31,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+from runtime_support import register_cuda_dlls
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
@@ -43,25 +44,29 @@ QUALITY_PRESETS = {
         "model": "tiny.en",
         "beam_size": 1,
         "silence_ms": 300,
-        "max_sec": 8.0,
+        "max_sec": 3.5,
     },
     "balanced": {
         "label": "均衡（推荐）",
         "model": "small.en",
-        "beam_size": 1,
-        "silence_ms": 400,
-        "max_sec": 12.0,
+        "beam_size": 3,
+        "silence_ms": 350,
+        "max_sec": 5.0,
     },
     "accurate": {
         "label": "高精度",
         "model": "small.en",
         "beam_size": 3,
         "silence_ms": 500,
-        "max_sec": 12.0,
+        "max_sec": 7.0,
     },
 }
 
 DEFAULT_GLOSSARY = {
+    "plant the spike": "安放爆能器",
+    "spike": "爆能器",
+    "save the rifle": "保枪",
+    "peek": "拉身位",
     "deagle": "沙鹰",
     "no scope": "盲狙",
     "noscope": "盲狙",
@@ -94,6 +99,10 @@ DEFAULT_GLOSSARY = {
 
 # 离线翻译（argos）针对专业术语常见的字面直译修正（仅当对应英文术语确在原文中出现时生效）
 _LITERAL_MISTRANSLATIONS = {
+    "plant the spike": ("种下这个钉子", "种下钉子", "种植尖刺", "种植尖峰", "种下这个尖峰"),
+    "spike": ("钉子", "尖峰", "尖刺"),
+    "save the rifle": ("省省枪去", "省省枪", "保存步枪", "保存来复枪", "救步枪"),
+    "peek": ("偷看", "窥视", "窥探"),
     "no scope": ("无瞄准镜", "没有瞄准镜", "无范围", "没有范围", "无作用域"),
     "noscope": ("无瞄准镜", "没有瞄准镜", "无范围", "没有范围", "无作用域"),
     "deagle": ("迪格尔", "迪戈尔", "德格尔", "戴格尔", "迪格勒", "迪格"),
@@ -162,8 +171,14 @@ DEFAULT_TRANSLATE_CFG = {
     "quality_preset": "balanced",
     "display_mode": "bilingual",   # bilingual | zh | en
     "glossary_enabled": True,
+    "glossary_domain": "general",  # Gaming terms are ambiguous outside esports.
     "glossary": {},                # user overrides {"en term": "中文译名"}
     "auto_export_srt": False,
+    "max_pending_segments": 3,
+    "max_caption_age_sec": 8.0,
+    "translation_timeout_sec": 5.0,
+    "context_sentences": 2,
+    "asr_hotwords": "",
     "win_x": None,
     "win_y": None,
     "win_w": None,
@@ -207,6 +222,7 @@ def _cuda_runtime_ready(force=False):
     返回 (ready: bool, detail: str)。
     """
     global _CUDA_READY_CACHE
+    register_cuda_dlls()
     with _CUDA_READY_LOCK:
         if not force and _CUDA_READY_CACHE is not None:
             return _CUDA_READY_CACHE
@@ -224,14 +240,14 @@ def _cuda_runtime_ready(force=False):
         import ctypes
         cublas_ok = False
         cudnn_ok = False
-        for dll in ("cublas64_12.dll", "cublasLt64_12.dll"):
+        for dll in ("cublas64_12.dll",):
             try:
                 ctypes.WinDLL(dll)
                 cublas_ok = True
                 break
             except OSError:
                 pass
-        for dll in ("cudnn_ops64_9.dll", "cudnn_ops_infer64_8.dll", "cudnn64_9.dll", "cudnn64_8.dll"):
+        for dll in ("cudnn64_9.dll",):
             try:
                 ctypes.WinDLL(dll)
                 cudnn_ok = True
@@ -336,12 +352,12 @@ def _resolve_effective_cfg(cfg):
     return merged
 
 
-def _build_glossary_map(custom_glossary=None, enabled=True):
+def _build_glossary_map(custom_glossary=None, enabled=True, include_builtin=True):
     if not enabled:
         return {}
     merged = {}
     lower_to_key = {}
-    for k, v in DEFAULT_GLOSSARY.items():
+    for k, v in (DEFAULT_GLOSSARY.items() if include_builtin else ()):
         ks = str(k).strip()
         vs = str(v).strip()
         if ks and vs:
@@ -506,6 +522,8 @@ class AudioTap:
         self.proc = None
         self._lock = threading.Lock()
         self._stopped = False
+        self._stderr_lines = collections.deque(maxlen=20)
+        self._stderr_thread = None
 
     def build_cmd(self):
         cmd = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -513,10 +531,12 @@ class AudioTap:
         is_local = _is_local_url(self.url)
 
         if is_http:
-            cmd += ["-rw_timeout", "20000000"]
+            cmd += ["-rw_timeout", "8000000"]
             if not is_local:
                 cmd += ["-reconnect", "1", "-reconnect_streamed", "1",
                         "-reconnect_delay_max", "3"]
+                if not self.realtime:
+                    cmd += ["-reconnect_at_eof", "1"]
             ua = self.headers.get("User-Agent") or UA
             cmd += ["-user_agent", ua]
             ref = self.headers.get("Referer")
@@ -558,7 +578,19 @@ class AudioTap:
                 env=env,
                 creationflags=NO_WINDOW,
             )
+            self._stderr_thread = threading.Thread(target=self._drain_stderr,
+                args=(self.proc,), name="LivePot-Audio-Stderr", daemon=True)
+            self._stderr_thread.start()
             return self.proc
+
+    def _drain_stderr(self, proc):
+        try:
+            for line in proc.stderr:
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self._stderr_lines.append(re.sub(r"https?://\S+", "[media URL]", text))
+        except (OSError, ValueError):
+            pass
 
     def read(self, nbytes=1600):
         proc = self.proc
@@ -571,6 +603,8 @@ class AudioTap:
 
     def read_stderr_tail(self, limit=400, timeout=0.8):
         """非阻塞上限读 stderr 尾部，避免异常子进程未关管道导致卡死。"""
+        if self._stderr_thread is not None:
+            return "\n".join(tuple(self._stderr_lines))[-limit:]
         proc = self.proc
         if proc is None or proc.stderr is None:
             return ""
@@ -710,11 +744,12 @@ class Segmenter:
                     self._silence_count += 1
                     self._noise_floor = 0.98 * self._noise_floor + 0.02 * min(rms, 0.03)
 
-                # 条件 1：达到最长 12s，强制切分
+                # Bound continuous commentary latency and retain the boundary phoneme.
                 if len(self._frames) >= self.max_frames:
                     seg = np.concatenate(self._frames)
                     dur = len(seg) / self.sample_rate
                     out.append((seg, now, dur))
+                    self._preroll.extend(self._frames[-4:])
                     self._frames = []
                     self._in_speech = False
                     self._silence_count = 0
@@ -755,7 +790,7 @@ class Transcriber:
     """faster-whisper 多语语音转写封装（懒加载、CUDA 失败单行警告自动回退 CPU int8）。"""
 
     def __init__(self, model_name="small.en", device="auto", log_fn=None, beam_size=1,
-                 source_lang="en", task="transcribe"):
+                 source_lang="en", task="transcribe", hotwords=""):
         eff_model, whisper_lang, eff_task = resolve_asr_model_and_lang(
             model_name or "small.en",
             source_lang=source_lang,
@@ -772,6 +807,7 @@ class Transcriber:
         self._lock = threading.Lock()
         self.device_used = None
         self.compute_type = None
+        self.hotwords = str(hotwords or "").strip()[:400]
 
     def _cuda_available(self):
         ready, detail = _cuda_runtime_ready()
@@ -881,6 +917,9 @@ class Transcriber:
             beam_size=self.beam_size,
             best_of=1,
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 250, "speech_pad_ms": 180},
+            hotwords=self.hotwords or None,
+            temperature=0.0,
             condition_on_previous_text=False,
             no_speech_threshold=0.6,
         )
@@ -900,6 +939,9 @@ class Transcriber:
             beam_size=self.beam_size,
             best_of=1,
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 250, "speech_pad_ms": 180},
+            hotwords=self.hotwords or None,
+            temperature=0.0,
             condition_on_previous_text=False,
             no_speech_threshold=0.6,
         )
@@ -985,14 +1027,12 @@ class _DirectArgosEngine:
             batch,
             beam_size=2,
             max_decoding_length=256,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=4,
         )
         out_parts = []
         for res in results:
             if res.hypotheses:
                 toks = res.hypotheses[0]
-                out_parts.append("".join(toks).replace("\u2581", " ").strip())
+                out_parts.append(self._sp.decode(toks).strip())
         return " ".join(p for p in out_parts if p).strip()
 
 
@@ -1009,6 +1049,10 @@ class Translator:
         self.cache_dir = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
         self.argos_ready_file = self.cache_dir / "argos_ready.json"
         self.force_probe = bool(force_probe)
+        self._context = collections.deque(maxlen=max(0, min(4, int(self.cfg.get("context_sentences", 2)))))
+        self._translation_cache = collections.OrderedDict()
+        self._context_time = 0.0
+        self.request_timeout = max(1.0, min(15.0, float(self.cfg.get("translation_timeout_sec", 5))))
 
         self.backend = "none"
         self.backend_detail = ""
@@ -1319,22 +1363,23 @@ class Translator:
         src_key = str(self.cfg.get("source_lang") or "en").strip().lower()
         lang_en = _SOURCE_LANG_PROMPT_NAME.get(src_key, "English")
         sys_prompt = f"Translate {lang_en} speech to concise Simplified Chinese subtitles. Output ONLY the Chinese translation."
-        hint = _glossary_prompt_hint(
-            text,
-            custom_glossary=self.cfg.get("glossary"),
-            enabled=self.cfg.get("glossary_enabled", True),
-        )
+        terms = _match_glossary_terms(text, self._glossary())
+        hint = "Glossary hints: " + ", ".join(f"{term}={zh}" for term, zh in terms) if terms else ""
         if hint:
             sys_prompt = f"{sys_prompt}\n{hint}"
+        sys_prompt += " Preserve names, negation, numbers and repeated words. Do not invent missing speech or explain the translation."
+        if self._context and time.monotonic() - self._context_time < 30:
+            context = "\n".join(f"Source: {src}\nChinese: {zh}" for src, zh in self._context)
+            sys_prompt += f"\nPrevious subtitles are context only; translate ONLY the next user message:\n{context}"
         return sys_prompt
 
     def _post_glossary(self, en_text, zh_text):
-        return apply_glossary(
-            en_text,
-            zh_text,
-            custom_glossary=self.cfg.get("glossary"),
+        return apply_glossary_to_translation(en_text, zh_text, self._glossary())
+
+    def _glossary(self):
+        return _build_glossary_map(self.cfg.get("glossary"),
             enabled=self.cfg.get("glossary_enabled", True),
-        )
+            include_builtin=self.cfg.get("glossary_domain") == "gaming")
 
     def _call_ollama(self, text):
         base = (self.cfg.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
@@ -1342,6 +1387,8 @@ class Translator:
         payload = json.dumps({
             "model": model,
             "stream": False,
+            "keep_alive": "10m",
+            "options": {"temperature": 0, "num_predict": 192, "num_ctx": 2048},
             "messages": [
                 {"role": "system", "content": self._system_prompt_for(text)},
                 {"role": "user", "content": text},
@@ -1353,7 +1400,7 @@ class Translator:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with self._opener_for(base).open(req, timeout=12.0) as resp:
+        with self._opener_for(base).open(req, timeout=self.request_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = (data.get("message") or {}).get("content") or data.get("response") or ""
         return self._post_glossary(text, msg.strip())
@@ -1365,14 +1412,14 @@ class Translator:
         endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         payload = json.dumps({
             "model": model,
-            "temperature": 0.2,
+            "temperature": 0,
             "messages": [
                 {"role": "system", "content": self._system_prompt_for(text)},
                 {"role": "user", "content": text},
             ],
         }).encode("utf-8")
         last_exc = None
-        for attempt in range(3):  # 初次 + 重试 2 次（§11.7）
+        for attempt in range(1):  # Live subtitles must not wait 3 x 12 seconds per sentence.
             try:
                 req = urllib.request.Request(
                     endpoint,
@@ -1383,7 +1430,7 @@ class Translator:
                     },
                     method="POST",
                 )
-                with self._opener_for(endpoint).open(req, timeout=12.0) as resp:
+                with self._opener_for(endpoint).open(req, timeout=self.request_timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 choices = data.get("choices") or []
                 if choices:
@@ -1392,9 +1439,7 @@ class Translator:
                 return ""
             except Exception as exc:
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.6 * (attempt + 1))
-        self.log(f"HTTP 翻译失败（已重试 2 次，回落原文）：{last_exc}")
+        self.log(f"HTTP 翻译失败（回落原文，继续下一句）：{type(last_exc).__name__}")
         return ""
 
     def _call_argos(self, text):
@@ -1405,6 +1450,22 @@ class Translator:
         return self._post_glossary(text, cleaned)
 
     def translate(self, en_text):
+        key = " ".join(str(en_text or "").split())
+        if key in self._translation_cache and self.backend in {"argos", "custom"}:
+            return self._translation_cache[key], 0.0
+        zh, elapsed = self._translate_uncached(en_text)
+        if zh:
+            self._context.append((str(en_text)[:300], zh[:300]))
+            self._context_time = time.monotonic()
+            # Only context-free engines can safely reuse sentence translations.
+            if self.backend in {"argos", "custom"}:
+                self._translation_cache[key] = zh
+                self._translation_cache.move_to_end(key)
+                while len(self._translation_cache) > 128:
+                    self._translation_cache.popitem(last=False)
+        return zh, elapsed
+
+    def _translate_uncached(self, en_text):
         """翻译英文到中文，返回 (zh_text, trans_elapsed_sec)。失败回落空串（仅展示英文）。"""
         if not en_text:
             return "", 0.0
@@ -1720,7 +1781,7 @@ class CaptionController:
 
     def __init__(self, url, proxy=None, cfg=None, on_caption=None, on_status=None,
                  log_fn=None, resolve_fn=None, realtime=False, headers=None,
-                 ffmpeg_path=None, translator_override=None, retry_delay=30.0,
+                 ffmpeg_path=None, translator_override=None, retry_delay=2.0,
                  translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual",
                  start_sec=0.0):
         self.url = url
@@ -1743,7 +1804,11 @@ class CaptionController:
 
         self._stop_event = threading.Event()
         self._model_ready = threading.Event()
-        self._seg_queue = queue.Queue(maxsize=16)
+        pending = max(1, min(8, int(self.cfg.get("max_pending_segments", 3))))
+        self._seg_queue = queue.Queue(maxsize=pending)
+        self._translation_queue = queue.Queue(maxsize=pending)
+        self._reader_done = threading.Event()
+        self._asr_done = threading.Event()
         self._tap = None
         self._tap_lock = threading.Lock()
         self._threads = []
@@ -1764,6 +1829,7 @@ class CaptionController:
             log_fn=self.log,
             beam_size=self.cfg.get("beam_size", 1),
             source_lang=src_lang,
+            hotwords=self.cfg.get("asr_hotwords", ""),
         )
         self.translator = Translator(
             cfg=self.cfg,
@@ -1775,11 +1841,12 @@ class CaptionController:
         self._stats_lock = threading.Lock()
         self._stats = {
             "count": 0,
-            "asr_ms": [],
-            "trans_ms": [],
-            "total_ms": [],
+            "asr_ms": collections.deque(maxlen=500),
+            "trans_ms": collections.deque(maxlen=500),
+            "total_ms": collections.deque(maxlen=500),
             "first_caption_sec": None,
             "dropped_empty": 0,
+            "dropped_stale": 0,
             "errors": 0,
             "backend": "none",
             "device": None,
@@ -1793,7 +1860,9 @@ class CaptionController:
         self._started_at = time.monotonic()
         t_worker = threading.Thread(target=self._worker_loop, name="LivePot-ASR-Worker", daemon=True)
         t_reader = threading.Thread(target=self._reader_loop, name="LivePot-Audio-Tap", daemon=True)
-        self._threads = [t_reader, t_worker]
+        t_translate = threading.Thread(target=self._translation_loop, name="LivePot-Translate", daemon=True)
+        self._threads = [t_reader, t_worker, t_translate]
+        t_translate.start()
         t_worker.start()
         t_reader.start()
         return self
@@ -1843,19 +1912,25 @@ class CaptionController:
 
     def _enqueue_segments(self, segs):
         for item in segs:
-            if self._stop_event.is_set():
-                return
+            self._enqueue(self._seg_queue, item)
+
+    def _enqueue(self, target_queue, item):
+        while not self._stop_event.is_set():
             try:
-                self._seg_queue.put(item, timeout=0.5)
+                target_queue.put(item, timeout=0.1 if self.realtime else 0)
+                return
             except queue.Full:
+                if self.realtime:  # Paced VOD must retain all subtitles.
+                    continue
                 try:
-                    self._seg_queue.get_nowait()
+                    target_queue.get_nowait()
+                    with self._stats_lock:
+                        self._stats["dropped_stale"] += 1
                 except queue.Empty:
                     pass
-                try:
-                    self._seg_queue.put_nowait(item)
-                except queue.Full:
-                    pass
+
+    def _too_old(self, end_ts):
+        return not self.realtime and time.monotonic() - end_ts > float(self.cfg.get("max_caption_age_sec", 8))
 
     def _reader_loop(self):
         # 直播模式下等 ASR 与翻译器加载完成后再贴着直播前沿拉流，避免首句在队列积压
@@ -1873,10 +1948,10 @@ class CaptionController:
                     fail_count += 1
                     self.log(f"翻译拉流失败（{fail_count}/3）：{exc}")
                     self.on_status(f"字幕拉流失败（{fail_count}/3）")
-                    if fail_count >= 3:
+                    if fail_count >= 3 and self.realtime:
                         self.log("翻译拉流连续失败 3 次，停止字幕。")
                         break
-                    if self._stop_event.wait(self.retry_delay):
+                    if self._stop_event.wait(min(10, self.retry_delay * fail_count)):
                         break
                     continue
 
@@ -1911,7 +1986,7 @@ class CaptionController:
                         if not chunk:
                             break
                         got_bytes += len(chunk)
-                        if fail_count > 0 and got_bytes > 32000:
+                        if fail_count > 0 and got_bytes > 960000:
                             fail_count = 0
                         ready = seg.feed(chunk)
                         if ready:
@@ -1938,18 +2013,16 @@ class CaptionController:
                 fail_count += 1
                 self.log(f"字幕音频流中断（已收 {got_bytes}B, rc={rc}, {fail_count}/3）"
                          + (f"：{err_tail}" if err_tail else ""))
-                if fail_count >= 3:
+                if fail_count >= 3 and realtime:
                     self.log("字幕音频流连续中断 3 次，已停止实时翻译。")
                     self.on_status("字幕拉流失败，已停止")
                     break
-                self.on_status(f"音频流中断，{int(self.retry_delay)} 秒后重试（{fail_count}/3）…")
-                if self._stop_event.wait(self.retry_delay):
+                delay = min(10, self.retry_delay * fail_count)
+                self.on_status(f"音频流中断，{delay:g} 秒后重连（第{fail_count}次）…")
+                if self._stop_event.wait(delay):
                     break
         finally:
-            try:
-                self._seg_queue.put_nowait(None)
-            except Exception:
-                pass
+            self._reader_done.set()
 
     def _worker_loop(self):
         # 并发加载语音模型 + 探测翻译后端，把串行冷启动压缩为 max(ASR, 翻译)
@@ -1999,10 +2072,16 @@ class CaptionController:
             try:
                 item = self._seg_queue.get(timeout=0.3)
             except queue.Empty:
+                if self._reader_done.is_set():
+                    break
                 continue
             if item is None:
                 break
             audio_f32, seg_end_ts, dur_sec = item
+            if self._too_old(seg_end_ts):
+                with self._stats_lock:
+                    self._stats["dropped_stale"] += 1
+                continue
             if self._stop_event.is_set():
                 break
             try:
@@ -2019,7 +2098,30 @@ class CaptionController:
                     continue
                 if self._stop_event.is_set():
                     break
+                self._enqueue(self._translation_queue, (en_text, asr_sec, seg_end_ts, dur_sec))
+            except Exception as exc:
+                with self._stats_lock:
+                    self._stats["errors"] += 1
+                self.log(f"语音识别出错：{exc}")
+        self._asr_done.set()
+
+    def _translation_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                item = self._translation_queue.get(timeout=0.2)
+            except queue.Empty:
+                if self._asr_done.is_set():
+                    break
+                continue
+            en_text, asr_sec, seg_end_ts, dur_sec = item
+            if self._too_old(seg_end_ts):
+                with self._stats_lock:
+                    self._stats["dropped_stale"] += 1
+                continue
+            try:
                 zh_text, trans_sec = self.translator.translate(en_text)
+                if self._stop_event.is_set():
+                    break
                 now = time.monotonic()
                 total_ms = (now - seg_end_ts) * 1000.0
                 asr_ms = asr_sec * 1000.0
@@ -2042,6 +2144,7 @@ class CaptionController:
                     "asr_ms": asr_ms,
                     "trans_ms": trans_ms,
                     "total_ms": total_ms,
+                    "queue_ms": max(0.0, total_ms - asr_ms - trans_ms),
                     "backend": self.translator.backend,
                     "device": self.transcriber.device_used,
                 }
@@ -2097,7 +2200,7 @@ class CaptionController:
 
 def start_caption(url, proxy=None, cfg=None, on_caption=None, on_status=None,
                   log_fn=None, resolve_fn=None, realtime=False, headers=None,
-                  ffmpeg_path=None, translator_override=None, retry_delay=30.0,
+                  ffmpeg_path=None, translator_override=None, retry_delay=2.0,
                   translator_init_timeout=20.0, srt_out=None, subtitle_mode="bilingual",
                   start_sec=0.0):
     """启动实时英译中字幕流水线，返回 CaptionController（调用 .stop() 回收全部资源）。"""
@@ -2165,6 +2268,7 @@ def prewarm_models(cfg=None, log_fn=None):
 
 def probe_acceleration(ollama_url="http://127.0.0.1:11434", timeout=0.6):
     """快速只读探测 GPU/CUDA 运行库就绪度与本地 Ollama 服务状态（<0.5s，绕系统代理）。"""
+    register_cuda_dlls()
     cuda_devices = 0
     try:
         import ctranslate2
